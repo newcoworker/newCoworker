@@ -288,7 +288,8 @@ export async function pollBusinessSocialEngagement(businessId: string): Promise<
 export async function approveSocialReply(
   businessId: string,
   id: string,
-  text?: string
+  text?: string,
+  opts?: { confirmUncertain?: boolean }
 ): Promise<SocialReplyPublishOutcome> {
   if (text !== undefined) {
     const trimmed = text.trim();
@@ -298,7 +299,12 @@ export async function approveSocialReply(
     const updated = await updateSocialEngagementDraft(businessId, id, trimmed);
     if (!updated) return { ok: false, reason: "not_claimed" };
   }
-  return publishSocialEngagementReply(businessId, id, { auto: false }, publishDeps());
+  return publishSocialEngagementReply(
+    businessId,
+    id,
+    { auto: false, confirmUncertain: opts?.confirmUncertain === true }, // pragma: allowlist secret
+    publishDeps()
+  );
 }
 
 export async function dismissSocialReply(businessId: string, id: string): Promise<boolean> {

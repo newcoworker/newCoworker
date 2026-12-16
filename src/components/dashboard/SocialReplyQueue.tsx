@@ -10,6 +10,7 @@ export type SocialReplyQueueItem = {
   body: string;
   draft_text: string;
   classification: string;
+  status: "pending_review" | "failed";
   last_error: string | null;
 };
 
@@ -21,6 +22,7 @@ export type SocialReplyCopy = {
   saveFailed: string;
   empty: string;
   approve: string;
+  confirmSend: string;
   dismiss: string;
   commentLabel: string;
   reviewLabel: string;
@@ -116,7 +118,7 @@ export function SocialReplyQueue({
     }
   }
 
-  async function act(id: string, action: "approve" | "dismiss") {
+  async function act(id: string, action: "approve" | "dismiss", confirmUncertain = false) {
     setRowError(null);
     setBusyId(id);
     try {
@@ -127,7 +129,9 @@ export function SocialReplyQueue({
           businessId,
           action,
           id,
-          ...(action === "approve" ? { text: texts[id] ?? "" } : {})
+          ...(action === "approve"
+            ? { text: texts[id] ?? "", ...(confirmUncertain ? { confirmUncertain } : {}) }
+            : {})
         })
       });
       if (!res.ok) {
@@ -179,6 +183,7 @@ export function SocialReplyQueue({
           {drafts.map((draft) => {
             const platform = draft.platform === "instagram" ? copy.instagram : copy.facebook;
             const kind = draft.kind === "review" ? copy.reviewLabel : copy.commentLabel;
+            const uncertain = draft.status === "failed";
             return (
               <li key={draft.id} className="space-y-2 border-t border-parchment/10 pt-3">
                 <p className="text-[11px] text-parchment/50">
@@ -205,10 +210,10 @@ export function SocialReplyQueue({
                   <button
                     type="button"
                     disabled={busyId === draft.id}
-                    onClick={() => act(draft.id, "approve")}
+                    onClick={() => act(draft.id, "approve", uncertain)}
                     className="rounded-md bg-claw-green px-3 py-1 text-xs font-semibold text-deep-ink disabled:opacity-50"
                   >
-                    {copy.approve}
+                    {uncertain ? copy.confirmSend : copy.approve}
                   </button>
                   <button
                     type="button"

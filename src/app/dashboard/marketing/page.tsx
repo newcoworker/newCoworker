@@ -119,6 +119,7 @@ export default async function MarketingPage() {
     saveFailed: replyCopy("saveFailed"),
     empty: replyCopy("empty"),
     approve: replyCopy("approve"),
+    confirmSend: replyCopy("confirmSend"),
     dismiss: replyCopy("dismiss"),
     commentLabel: replyCopy("commentLabel"),
     reviewLabel: replyCopy("reviewLabel"),
@@ -186,6 +187,7 @@ export default async function MarketingPage() {
       body: row.body,
       draft_text: row.draft_text,
       classification: row.classification,
+      status: row.status === "failed" ? "failed" : "pending_review",
       last_error: row.last_error
     }));
   }

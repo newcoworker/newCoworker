@@ -610,9 +610,11 @@ export function draftSocialReply(input: {
 
 /**
  * An enabled flow posts a public reply on this comment surface when its
- * definition names that trigger source and a reply_to_comment step that is
- * not private. Missing replyMode counts as public, so an old row cannot
- * slip past the check.
+ * definition pins that trigger and has a reply_to_comment step that is
+ * not private. Saved flows pin the source with a from_matches condition
+ * value (instagram_comment or facebook_comment), not a source field.
+ * A bare source field still counts. Missing replyMode counts as public,
+ * so an old row cannot slip past the check.
  */
 export function definitionPostsPublicCommentReply(
   definition: unknown,
@@ -627,7 +629,9 @@ export function definitionPostsPublicCommentReply(
       return;
     }
     const record = node as Record<string, unknown>;
-    if (record.source === source) hasSource = true; // pragma: allowlist secret
+    const pinned =
+      record.type === "from_matches" && typeof record.value === "string" ? record.value.trim() : "";
+    if (record.source === source || pinned === source) hasSource = true; // pragma: allowlist secret
     if (record.type === "reply_to_comment" && record.replyMode !== "private") {
       hasPublicReply = true; // pragma: allowlist secret
     }

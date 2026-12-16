@@ -300,6 +300,36 @@ describe("definitionPostsPublicCommentReply", () => {
     expect(definitionPostsPublicCommentReply(null, "instagram_comment")).toBe(false);
     expect(
       definitionPostsPublicCommentReply(
+        {
+          trigger: {
+            channel: "webhook",
+            conditions: [{ type: "from_matches", value: " instagram_comment " }]
+          },
+          steps: [{ type: "reply_to_comment", replyMode: "public", body: "Thanks" }]
+        },
+        "instagram_comment"
+      )
+    ).toBe(true); // pragma: allowlist secret
+    expect(
+      definitionPostsPublicCommentReply(
+        {
+          triggers: [{ conditions: [{ type: "from_matches", value: "facebook_comment" }] }],
+          steps: [{ type: "reply_to_comment", replyMode: "public" }]
+        },
+        "instagram_comment"
+      )
+    ).toBe(false);
+    expect(
+      definitionPostsPublicCommentReply(
+        {
+          trigger: { conditions: [{ type: "from_matches", value: 12 }, { type: "keyword", value: "instagram_comment" }] },
+          steps: [{ type: "reply_to_comment" }]
+        },
+        "instagram_comment"
+      )
+    ).toBe(false);
+    expect(
+      definitionPostsPublicCommentReply(
         { trigger: { source: "facebook_comment" }, steps: [{ type: "reply_to_comment" }] },
         "facebook_comment"
       )

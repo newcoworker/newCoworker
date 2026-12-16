@@ -254,6 +254,56 @@ describe("engagement poll parsers", () => {
       ).map((item) => item.externalId)
     ).toEqual(["82"]);
 
+    const many = Array.from({ length: 5 }, (_, index) => ({ from: { id: `v${index}` } }));
+    expect(
+      engagementsFromFacebookFeed(
+        {
+          data: [
+            {
+              id: "post",
+              comments: { data: [{ id: "83", message: "hello", from: { id: "9" }, comments: { data: many } }] }
+            }
+          ]
+        },
+        "10"
+      )
+    ).toEqual([]);
+
+    expect(
+      engagementsFromInstagramMedia(
+        {
+          data: [
+            {
+              id: "m2",
+              comments: {
+                data: [
+                  {
+                    id: "84",
+                    text: "nice",
+                    from: { id: "4" },
+                    replies: { data: [{ from: { id: "visitor" } }], summary: { total_count: 4 } }
+                  },
+                  {
+                    id: "85",
+                    text: "ok",
+                    from: { id: "5" },
+                    replies: { data: [{ from: { id: "visitor" } }], summary: { total_count: 1 } }
+                  },
+                  {
+                    id: "86",
+                    text: "yo",
+                    from: { id: "6" },
+                    replies: { summary: { total_count: "nope" } }
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        "ig"
+      ).map((item) => item.externalId)
+    ).toEqual(["85", "86"]);
+
     expect(
       engagementsFromInstagramMedia(
         {

@@ -393,11 +393,23 @@ describe("publishSocialEngagementReply", () => {
     expect(stamp.release).toHaveBeenCalledWith(BIZ, ID, "stamp down");
   });
 
-  it("posts a failed row when the owner tries again", async () => {
+  it("posts a failed row only after the owner confirms the post is clear", async () => {
+    const blocked = deps({
+      get: vi.fn(async () => row({ status: "failed", send_started_at: "2026-01-01T00:00:00.000Z" }))
+    });
+    await expect(publishSocialEngagementReply(BIZ, ID, { auto: false }, blocked)).resolves.toEqual({
+      ok: false,
+      reason: "needs_confirm"
+    });
+    expect(blocked.claim).not.toHaveBeenCalled();
+    expect(blocked.send).not.toHaveBeenCalled();
+
     const again = deps({
       get: vi.fn(async () => row({ status: "failed" }))
     });
-    await expect(publishSocialEngagementReply(BIZ, ID, { auto: false }, again)).resolves.toMatchObject({
+    await expect(
+      publishSocialEngagementReply(BIZ, ID, { auto: false, confirmUncertain: true }, again) // pragma: allowlist secret
+    ).resolves.toMatchObject({
       ok: true, // pragma: allowlist secret
       graphReplyId: "reply-1"
     });

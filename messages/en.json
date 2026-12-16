@@ -2879,6 +2879,7 @@
       "saveFailed": "Could not save that setting. Try again.",
       "empty": "Nothing is waiting for a reply.",
       "approve": "Post reply",
+      "confirmSend": "I checked the post. Send again.",
       "dismiss": "Dismiss",
       "commentLabel": "Comment",
       "reviewLabel": "Review",

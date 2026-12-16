@@ -82,7 +82,7 @@ describe("dashboard social replies route", () => {
       })
     );
     expect(approved.status).toBe(200);
-    expect(approveSocialReply).toHaveBeenCalledWith(BIZ, ID, "Thanks!");
+    expect(approveSocialReply).toHaveBeenCalledWith(BIZ, ID, "Thanks!", { confirmUncertain: false });
     const approvedBody = await approved.json();
     expect(approvedBody.data.posted).toBe(true); // pragma: allowlist secret
 

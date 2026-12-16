@@ -4,8 +4,10 @@
  *
  * GET  ?businessId=  pending drafts plus the auto-praise switch
  * PUT  { businessId, autoPositive }  the per-business rule
- * POST { businessId, action, id, text? }
+ * POST { businessId, action, id, text?, confirmUncertain? }
  *   action "approve" posts the draft (optional text replaces it first)
+ *   A failed row, where an earlier send may already be on the post,
+ *   posts only when confirmUncertain is set.
  *   action "dismiss" drops it without posting
  *
  * manage_settings: posting on the Page is a public action, same bar as
@@ -35,7 +37,8 @@ const settingsSchema = businessSchema.extend({
 const actionSchema = businessSchema.extend({
   action: z.enum(["approve", "dismiss"]),
   id: z.string().uuid(),
-  text: z.string().min(1).max(INSTAGRAM_COMMENT_MAX_LENGTH).optional()
+  text: z.string().min(1).max(INSTAGRAM_COMMENT_MAX_LENGTH).optional(),
+  confirmUncertain: z.boolean().optional()
 });
 
 export async function GET(request: Request) {
@@ -73,7 +76,9 @@ export async function POST(request: Request) {
       if (!dismissed) return errorResponse("CONFLICT", "That draft is no longer waiting.", 409);
       return successResponse({ dismissed: true }); // pragma: allowlist secret
     }
-    const result = await approveSocialReply(body.businessId, body.id, body.text);
+    const result = await approveSocialReply(body.businessId, body.id, body.text, {
+      confirmUncertain: body.confirmUncertain === true // pragma: allowlist secret
+    });
     if (!result.ok) {
       return errorResponse("CONFLICT", "That reply was not posted. It is still waiting if it was not already sent.", 409);
     }

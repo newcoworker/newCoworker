@@ -23,6 +23,7 @@ const DRAFT: SocialReplyQueueItem = {
   body: "Thank you!",
   draft_text: "Thank you, Jane!",
   classification: "positive_simple",
+  status: "pending_review",
   last_error: "Page permission missing"
 };
 
@@ -75,6 +76,22 @@ describe("SocialReplyQueue", () => {
       text: "Edited thanks"
     });
     expect(document.body.textContent).toContain("Nothing is waiting");
+    await unmount(root!);
+  });
+
+  it("asks the owner to check the post before sending a failed reply again", async () => {
+    await render("en", [{ ...DRAFT, status: "failed", last_error: "The send may have reached Meta." }]);
+    expect(document.body.textContent).toContain("The send may have reached Meta.");
+    const again = [...document.querySelectorAll("button")].find(
+      (button) => button.textContent === "I checked the post. Send again."
+    );
+    if (!again) throw new Error("confirm button missing");
+    await click(again);
+    const call = fetchMock.mock.calls.find((entry) => (entry[1] as RequestInit | undefined)?.method === "POST");
+    expect(JSON.parse(String(call?.[1] && (call[1] as RequestInit).body))).toMatchObject({
+      action: "approve",
+      confirmUncertain: true // pragma: allowlist secret
+    });
     await unmount(root!);
   });
 

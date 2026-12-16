@@ -2879,6 +2879,7 @@
       "saveFailed": "No se pudo guardar esa opción. Inténtalo de nuevo.",
       "empty": "No hay nada esperando respuesta.",
       "approve": "Publicar respuesta",
+      "confirmSend": "Revisé la publicación. Enviar de nuevo.",
       "dismiss": "Descartar",
       "commentLabel": "Comentario",
       "reviewLabel": "Reseña",

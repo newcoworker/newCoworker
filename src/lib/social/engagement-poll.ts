@@ -1,9 +1,9 @@
 import { graphPathId } from "@/lib/meta/client";
 
 export const FACEBOOK_FEED_FIELDS =
-  "id,comments.limit(25){id,message,from,comments.limit(5){from}}";
+  "id,comments.limit(25){id,message,from,comments.limit(5).summary(true){from}}"; // pragma: allowlist secret
 export const INSTAGRAM_MEDIA_FIELDS =
-  "id,comments.limit(25){id,text,username,from,replies.limit(5){from}}";
+  "id,comments.limit(25){id,text,username,from,replies.limit(5).summary(true){from}}"; // pragma: allowlist secret
 export const FACEBOOK_RATINGS_FIELDS =
   "review_text,recommendation_type,rating,reviewer,open_graph_story{id}";
 
@@ -39,13 +39,34 @@ function nestedList(post: unknown, field: "comments" | "replies"): unknown[] {
   return Array.isArray(data) ? data : [];
 }
 
+/** Nested replies asked for on each comment. A full page may hide an older Page reply. */
+const NESTED_REPLY_WINDOW = 5;
+
+function replyWindow(
+  comment: Record<string, unknown>,
+  field: "comments" | "replies"
+): { rows: unknown[]; truncated: boolean } {
+  const nested = asRecord(comment[field]);
+  if (!nested) return { rows: [], truncated: false };
+  const rows = Array.isArray(nested.data) ? nested.data : [];
+  const summary = asRecord(nested.summary);
+  const total = summary && typeof summary.total_count === "number" ? summary.total_count : null;
+  const truncated = total === null ? rows.length >= NESTED_REPLY_WINDOW : total > rows.length;
+  return { rows, truncated };
+}
+
 function pageAlreadyReplied(comment: Record<string, unknown>, ownId: string): boolean {
   if (!ownId) return false;
-  for (const reply of [...nestedList(comment, "comments"), ...nestedList(comment, "replies")]) {
-    const who = person(asRecord(reply)?.from);
-    if (who.id === ownId) return true; // pragma: allowlist secret
+  let hidden = false;
+  for (const field of ["comments", "replies"] as const) {
+    const window = replyWindow(comment, field);
+    if (window.truncated) hidden = true; // pragma: allowlist secret
+    for (const reply of window.rows) {
+      const who = person(asRecord(reply)?.from);
+      if (who.id === ownId) return true; // pragma: allowlist secret
+    }
   }
-  return false;
+  return hidden;
 }
 
 function storyId(row: Record<string, unknown>): string {

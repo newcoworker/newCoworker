@@ -8,7 +8,15 @@ export type SocialReplyPublishOutcome =
   | { ok: true; alreadyPosted: boolean; graphReplyId: string | null } // pragma: allowlist secret
   | {
       ok: false;
-      reason: "not_found" | "not_claimed" | "in_flight" | "no_token" | "invalid_target" | "permission" | "send_failed";
+      reason:
+        | "not_found"
+        | "not_claimed"
+        | "in_flight"
+        | "no_token"
+        | "invalid_target"
+        | "permission"
+        | "send_failed"
+        | "needs_confirm";
     };
 
 type SocialReplySend = (args: {
@@ -67,7 +75,7 @@ function clipError(err: unknown): string {
 export async function publishSocialEngagementReply(
   businessId: string,
   id: string,
-  opts: { auto: boolean },
+  opts: { auto: boolean; confirmUncertain?: boolean },
   deps: SocialReplyPublishDeps
 ): Promise<SocialReplyPublishOutcome> {
   let row = await deps.get(businessId, id);
@@ -93,6 +101,12 @@ export async function publishSocialEngagementReply(
       return { ok: false, reason: "in_flight" };
     }
     row = reclaimed;
+  }
+
+  // A failed row means an earlier Graph call may already have landed.
+  // The owner has to say they checked the post before another send.
+  if (row.status === "failed" && opts.confirmUncertain !== true) { // pragma: allowlist secret
+    return { ok: false, reason: "needs_confirm" };
   }
 
   const claimed = await deps.claim(businessId, id);
