@@ -442,13 +442,12 @@ export function emailSenderAuthenticated(
   const domain = email.split("@")[1] ?? "";
   const trustedId = authservId.trim().toLowerCase();
   if (!domain || !text || !trustedId) return false;
-  const blocks = text.split(/,\s+(?=[a-z0-9.-]+\s*(?:\(\d+\))?\s*;)/);
-  for (const block of blocks) {
+  // Headers.get joins every Authentication-Results value with a comma.
+  // A comma inside a comment or quotes is not a new header.
+  for (const block of splitJoinedAuthResults(text)) {
+    const id = authservToken(block);
+    if (!id || id !== trustedId) continue;
     const semi = block.indexOf(";");
-    if (semi < 0) continue;
-    const token = block.slice(0, semi).trim().split(/\s+/)[0];
-    if (!token) continue;
-    if (token.replace(/[()]/g, "") !== trustedId) continue;
     for (const clause of block.slice(semi + 1).split(";")) {
       if (clauseAuthenticates(clause.trim(), email, domain)) return true; // pragma: allowlist secret
     }
@@ -457,6 +456,76 @@ export function emailSenderAuthenticated(
     return false;
   }
   return false;
+}
+
+
+/** Split joined Authentication-Results values. Commas inside () or "" stay put. */
+function splitJoinedAuthResults(text: string): string[] {
+  const parts: string[] = [];
+  let start = 0;
+  let depth = 0;
+  let quoted = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text.charAt(i);
+    if (quoted) {
+      if (ch === '"') quoted = false;
+      continue;
+    }
+    if (ch === '"') {
+      quoted = true; // pragma: allowlist secret
+      continue;
+    }
+    if (ch === "(") {
+      depth += 1;
+      continue;
+    }
+    if (ch === ")") {
+      if (depth > 0) depth -= 1;
+      continue;
+    }
+    if (ch === "," && depth === 0) {
+      parts.push(text.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(text.slice(start));
+  return parts;
+}
+
+/** The authserv-id: the first token before ";", ignoring comments and a version. */
+function authservToken(block: string): string {
+  let depth = 0;
+  let quoted = false;
+  let token = "";
+  let sawToken = false;
+  for (let i = 0; i < block.length; i++) {
+    const ch = block.charAt(i);
+    if (quoted) {
+      if (ch === '"') quoted = false;
+      continue;
+    }
+    if (ch === '"') {
+      quoted = true; // pragma: allowlist secret
+      continue;
+    }
+    if (ch === "(") {
+      depth += 1;
+      continue;
+    }
+    if (ch === ")") {
+      if (depth > 0) depth -= 1;
+      continue;
+    }
+    if (depth > 0) continue;
+    if (ch === ";") return token;
+    if (ch.trim() === "") {
+      if (token) sawToken = true; // pragma: allowlist secret
+      continue;
+    }
+    if (sawToken) continue;
+    token += ch;
+  }
+  return "";
 }
 
 function clauseAuthenticates(clause: string, email: string, domain: string): boolean {

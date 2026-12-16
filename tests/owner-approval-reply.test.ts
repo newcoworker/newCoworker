@@ -363,7 +363,7 @@ describe("email sender authentication", () => {
     expect(emailSenderAuthenticated(`other.example; spf=pass smtp.mailfrom=ada@example.com`, "ada@example.com")).toBe(false);
     expect(emailSenderAuthenticated(trusted("spf=pass smtp.mailfrom=ada@example.com"), "ada@example.com")).toBe(true); // pragma: allowlist secret
     expect(emailSenderAuthenticated(`${INBOUND_AUTHSERV_ID} (1); spf=pass smtp.mailfrom=ada@example.com`, "ada@example.com")).toBe(true); // pragma: allowlist secret
-    expect(emailSenderAuthenticated(`(mx.cloudflare.net); spf=pass smtp.mailfrom=ada@example.com`, "ada@example.com")).toBe(true); // pragma: allowlist secret
+    expect(emailSenderAuthenticated(`(mx.cloudflare.net); spf=pass smtp.mailfrom=ada@example.com`, "ada@example.com")).toBe(false);
     expect(emailSenderAuthenticated(trusted("spf=pass smtp.mailfrom=<ada@example.com>"), "ada@example.com")).toBe(true); // pragma: allowlist secret
     expect(
       emailSenderAuthenticated(
@@ -392,6 +392,18 @@ describe("email sender authentication", () => {
     expect(emailSenderAuthenticated(`not a result, ${trusted("spf=pass smtp.mailfrom=ada@example.com")}`, "ada@example.com")).toBe(true); // pragma: allowlist secret
     expect(emailSenderAuthenticated(`; ignored, ${trusted("spf=pass smtp.mailfrom=ada@example.com")}`, "ada@example.com")).toBe(true); // pragma: allowlist secret
     expect(emailSenderAuthenticated("no semicolon here", "ada@example.com")).toBe(false);
+
+    expect(emailSenderAuthenticated(`${INBOUND_AUTHSERV_ID} 1; spf=pass smtp.mailfrom=ada@example.com`, "ada@example.com")).toBe(true); // pragma: allowlist secret
+    expect(emailSenderAuthenticated(`(note) ${INBOUND_AUTHSERV_ID}; spf=pass smtp.mailfrom=ada@example.com`, "ada@example.com")).toBe(true); // pragma: allowlist secret
+    expect(emailSenderAuthenticated(`) ${INBOUND_AUTHSERV_ID}; spf=pass smtp.mailfrom=ada@example.com`, "ada@example.com")).toBe(true); // pragma: allowlist secret
+    expect(emailSenderAuthenticated(trusted("spf=pass (ok, designated) smtp.mailfrom=ada@example.com"), "ada@example.com")).toBe(true); // pragma: allowlist secret
+    expect(emailSenderAuthenticated(trusted('spf=pass smtp.mailfrom=ada@example.com "note, still"'), "ada@example.com")).toBe(true); // pragma: allowlist secret
+    expect(emailSenderAuthenticated(`${INBOUND_AUTHSERV_ID}; spf=fail smtp.mailfrom=ada@example.com, evil_mta; spf=pass smtp.mailfrom=ada@example.com`, "ada@example.com")).toBe(false);
+    expect(emailSenderAuthenticated(`${INBOUND_AUTHSERV_ID}; spf=fail smtp.mailfrom=ada@example.com, other.example (not ours); spf=pass smtp.mailfrom=ada@example.com`, "ada@example.com")).toBe(false);
+    expect(emailSenderAuthenticated(`${INBOUND_AUTHSERV_ID}; spf=fail smtp.mailfrom=ada@example.com, other.example 1; spf=pass smtp.mailfrom=ada@example.com`, "ada@example.com")).toBe(false);
+    expect(emailSenderAuthenticated('"mx.cloudflare.net"; spf=pass smtp.mailfrom=ada@example.com', "ada@example.com")).toBe(false);
+    expect(emailSenderAuthenticated(`${INBOUND_AUTHSERV_ID} spf=pass smtp.mailfrom=ada@example.com`, "ada@example.com")).toBe(false);
+
     expect(emailSenderAuthenticated(trusted("dkim=pass header.d=example.com"), "ada@example.com")).toBe(true); // pragma: allowlist secret
     expect(emailSenderAuthenticated(trusted("dkim=pass header.d=other.test header.i=@example.com"), "ada@example.com")).toBe(true); // pragma: allowlist secret
     expect(emailSenderAuthenticated(trusted("dkim=pass header.i=example.com"), "ada@example.com")).toBe(true); // pragma: allowlist secret
