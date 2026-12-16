@@ -183,6 +183,19 @@ export function looksLikeApprovalCommand(raw: string): boolean {
   return parseApprovalCommand(raw) !== null;
 }
 
+/**
+ * "1 please" is the same decision as "1". The SMS digit block only matches a
+ * bare 1-9, so a courtesy word has to come off before that block runs.
+ * A name, a yes/no, or a two-digit reply stays as written.
+ */
+export function bareApprovalDigit(raw: string): string | null {
+  const tokens = ownerCommandText(raw).toLowerCase().split(" ").map(cleanToken).filter(Boolean);
+  const lead = tokens[0] ?? "";
+  if (!/^[1-9]$/.test(lead)) return null;
+  if (stripCourtesy(tokens.slice(1)).length > 0) return null;
+  return lead;
+}
+
 function fold(value: string): string {
   return value
     .normalize("NFKD")

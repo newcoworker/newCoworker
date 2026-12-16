@@ -5698,7 +5698,8 @@ serve(async (req: Request) => {
       if (!looksLikeApprovalCommand(body) || !businessId || !from) return null;
       // Bare digits stay in the offer/approval digit block. That block already
       // yields when a knowledge-conflict prompt owns the digit. Handling the
-      // digit again here would approve an older gate instead.
+      // digit again here would approve an older gate instead. "1 please" is
+      // folded to "1" by normalizeOfferReply, so it reaches that block too.
       const parsed = parseApprovalCommand(body);
       if (parsed && parsed.digit != null && parsed.optionWord == null && !parsed.remainder && !parsed.alwaysAllow) {
         return null;

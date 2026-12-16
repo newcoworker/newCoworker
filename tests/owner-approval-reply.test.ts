@@ -11,6 +11,7 @@ import {
   bareEmailAddress,
   emailSenderAuthenticated,
   emailThreadKey,
+  bareApprovalDigit,
   looksLikeApprovalCommand,
   openApprovalGates,
   ownerCommandText,
@@ -329,6 +330,23 @@ describe("openApprovalGates", () => {
       gate({ id: "new", promptedAtMs: NOW })
     ]);
     expect(sorted.map((row) => row.id)).toEqual(["new", "old", "none"]);
+  });
+});
+
+describe("courtesy digits", () => {
+  it("folds a lone digit plus courtesy into that digit", () => {
+    expect(bareApprovalDigit("1 please")).toBe("1");
+    expect(bareApprovalDigit("  *2 thanks* ")).toBe("2");
+    expect(bareApprovalDigit("9 thank you")).toBe("9");
+    expect(bareApprovalDigit("1")).toBe("1");
+    expect(bareApprovalDigit("")).toBeNull();
+    expect(bareApprovalDigit("please")).toBeNull();
+    expect(bareApprovalDigit("10 please")).toBeNull();
+    expect(bareApprovalDigit("0")).toBeNull();
+    expect(bareApprovalDigit("1 yes")).toBeNull();
+    expect(bareApprovalDigit("1 Kimberly")).toBeNull();
+    expect(bareApprovalDigit("yes please")).toBeNull();
+    expect(bareApprovalDigit("always allow")).toBeNull();
   });
 });
 

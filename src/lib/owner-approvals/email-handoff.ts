@@ -104,7 +104,7 @@ function taskAsk(label: string): string {
 }
 
 /** Tell the owner a task is waiting. Failures never drop the task row. */
-export async function announceOwnerEmailTask(
+async function announceOwnerEmailTask(
   db: SupabaseClient,
   businessId: string,
   label: string,
@@ -113,6 +113,8 @@ export async function announceOwnerEmailTask(
   const text = taskAsk(label);
   try {
     const noted = await db.from("notifications").insert({
+      // notifications.id is a primary key with no default.
+      id: crypto.randomUUID(),
       business_id: businessId,
       delivery_channel: "dashboard",
       status: "sent",

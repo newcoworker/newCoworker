@@ -178,15 +178,23 @@ describe("ingestOwnerDelegatedEmail", () => {
   it("texts the owner about a task that still needs approval", async () => {
     roleMock.mockResolvedValue("owner");
     const sendSms = vi.fn(async () => undefined);
-    const db = mockDb({
-      owner_always_allow_rules: [{ data: [], error: null }],
-      owner_delegated_tasks: [{ data: { id: "task-1", status: "needs_approval" }, error: null }],
-      notifications: [{ data: null, error: null }],
-      business_telnyx_settings: [{ data: [{ forward_to_e164: "+15555550100" }], error: null }]
-    });
+    const writes: { table: string; op: string; row: unknown }[] = [];
+    const db = mockDb(
+      {
+        owner_always_allow_rules: [{ data: [], error: null }],
+        owner_delegated_tasks: [{ data: { id: "task-1", status: "needs_approval" }, error: null }],
+        notifications: [{ data: null, error: null }],
+        business_telnyx_settings: [{ data: [{ forward_to_e164: "+15555550100" }], error: null }] // pragma: allowlist secret
+      },
+      writes
+    );
     const result = await ingestOwnerDelegatedEmail("biz", PAYLOAD, db as never, { sendSms });
     expect(result).toMatchObject({ handled: true, status: "needs_approval", duplicate: false }); // pragma: allowlist secret
     expect(sendSms).toHaveBeenCalledWith("+15555550100", expect.stringContaining("Reply yes"));
+    const note = writes.find((write) => write.table === "notifications")?.row as { id?: string; kind?: string };
+    expect(note.kind).toBe("owner_email_task");
+    expect(note.id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
+
     const viaTelnyx = mockDb({
       owner_always_allow_rules: [{ data: [], error: null }],
       owner_delegated_tasks: [{ data: { id: "task-1", status: "needs_approval" }, error: null }],
