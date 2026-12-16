@@ -10,7 +10,7 @@
  *     click would double-submit a claim that already landed.
  *   - A missing control may be replaced by one equivalent control, and only
  *     when the label is the same intent (exact label, a known synonym, or
- *     the same phrase with no new destructive verb).
+ *     the same phrase with no new destructive verb and no added negation).
  *   - After the action list has already run (an expect_text miss), a
  *     destructive control is never clicked. Navigation synonyms only.
  *   - A vision or Computer Use hint is just another candidate label. It
@@ -251,6 +251,34 @@ export function actionWantedLabel(action) {
   return { label: "", mode: "none" };
 }
 
+const NEGATION_WORDS = new Set(["not", "no", "never", "cannot", "cant", "dont", "wont"]);
+const NEGATION_PAIRS = [
+  "don t",
+  "can t",
+  "won t",
+  "isn t",
+  "aren t",
+  "wasn t",
+  "weren t",
+  "didn t",
+  "doesn t",
+  "wouldn t",
+  "shouldn t",
+  "couldn t"
+];
+
+/** The candidate adds a "not" / "don't" / "can't" the wanted label does not have. */
+function addsNegation(want, got) {
+  const wantWords = new Set(wordsOf(want));
+  const gotWords = wordsOf(got);
+  if (gotWords.some((word) => NEGATION_WORDS.has(word) && !wantWords.has(word))) {
+    return true; // pragma: allowlist secret
+  }
+  const wantText = wordsOf(want).join(" ");
+  const gotText = gotWords.join(" ");
+  return NEGATION_PAIRS.some((pair) => gotText.includes(pair) && !wantText.includes(pair));
+}
+
 function phraseContains(hay, needle) {
   if (needle.length < 4) return false;
   return (
@@ -282,8 +310,12 @@ export function classifyControlMatch(wanted, candidateName, mode) {
     }
     return { kind: "none" };
   }
-  if (sameSynonymGroup(want, got)) return { kind: "click", confidence: "synonym" };
+  if (sameSynonymGroup(want, got)) {
+    if (addsNegation(want, got)) return { kind: "suggestion", to: candidateName };
+    return { kind: "click", confidence: "synonym" };
+  }
   if (phraseContains(got, want) || phraseContains(want, got)) {
+    if (addsNegation(want, got)) return { kind: "suggestion", to: candidateName };
     return { kind: "click", confidence: "synonym" };
   }
   const shared = wordsOf(want).filter((word) => word.length >= 5 && wordsOf(got).includes(word));

@@ -176,6 +176,22 @@ describe("browse heal decisions", () => {
       "suggestion"
     );
     expect(classifyControlMatch("ok", "ok please", "synonym").kind).toBe("none");
+    expect(classifyControlMatch("Accept", "Don't accept", "synonym").kind).toBe("suggestion");
+    expect(classifyControlMatch("Accept", "Do not accept", "synonym").kind).toBe("suggestion");
+    expect(classifyControlMatch("Continue", "Can't continue", "synonym").kind).toBe("suggestion");
+    expect(classifyControlMatch("Continue", "Cannot continue", "synonym").kind).toBe("suggestion");
+    expect(classifyControlMatch("Accept", "Never accept", "synonym").kind).toBe("suggestion");
+    expect(classifyControlMatch("Do not accept", "Do not accept", "synonym").kind).toBe("click");
+
+    const negated = decideBrowseHeal({
+      failure: "missing_control",
+      action: { kind: "click_text", target: "Accept" },
+      controls: [{ role: "button", name: "Don't accept" }],
+      pageText: "Still open"
+    });
+    expect(negated.decision).toBe("handoff");
+    expect(negated.healedTarget).toBe("");
+    expect(negated.suggestionTo).toBe("Don't accept");
   });
 
   it("does not invent a click for a selector with no label, and stops after the budget", () => {
