@@ -6,7 +6,9 @@
  *
  * Reads enabled browse_portal_watches, asks each tenant render sidecar
  * for a click-free label snapshot, and stores the diff. A new drift
- * leaves a dashboard notification. The same page the next day does not.
+ * leaves a dashboard notification. The same page the next day does not,
+ * unless that notification never went out. Each alert is sent on its own,
+ * and a failed send stays pending for the next sweep.
  */
 
 import { assertCronAuth } from "@/lib/cron-auth";
@@ -16,6 +18,7 @@ import { logger } from "@/lib/logger";
 import { dispatchUrgentNotification } from "@/lib/notifications/dispatch";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import {
+  clearDriftAlert,
   runPortalDriftSweep,
   type PortalDriftDb
 } from "../../../../../supabase/functions/_shared/ai_flows/portal_drift";
@@ -50,19 +53,29 @@ async function runSweep(request: Request): Promise<Response> {
       return errorResponse("INTERNAL_SERVER_ERROR", "Sweep failed", 500);
     }
     for (const alert of result.drifted) {
-      await dispatchUrgentNotification({
-        businessId: alert.businessId,
-        summary: `Portal ${alert.portalKey} changed before a lead arrived. ${alert.detail}`.slice(0, 500),
-        kind: "urgent_alert",
-        dashboardOnly: true, // pragma: allowlist secret
-        payload: {
-          watch_id: alert.watchId,
-          portal_key: alert.portalKey,
-          detail: alert.detail
-        },
-        ctaPath: "/dashboard",
-        ctaLabel: "Open dashboard"
-      });
+      try {
+        await dispatchUrgentNotification({
+          businessId: alert.businessId,
+          summary: `Portal ${alert.portalKey} changed before a lead arrived. ${alert.detail}`.slice(0, 500),
+          kind: "urgent_alert",
+          dashboardOnly: true, // pragma: allowlist secret
+          payload: {
+            watch_id: alert.watchId,
+            portal_key: alert.portalKey,
+            detail: alert.detail
+          },
+          ctaPath: "/dashboard",
+          ctaLabel: "Open dashboard"
+        });
+        await clearDriftAlert(db as unknown as PortalDriftDb, alert.watchId);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        logger.error("portal-drift-sweep: alert failed", {
+          watchId: alert.watchId,
+          portalKey: alert.portalKey,
+          error: message
+        });
+      }
     }
     if (result.drifted.length || result.errors.length) {
       logger.info("portal-drift-sweep: summary", { ...result, durationMs });

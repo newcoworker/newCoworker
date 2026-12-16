@@ -23,6 +23,9 @@ create table if not exists public.browse_portal_watches (
   expected_labels jsonb not null default '[]'::jsonb
     check (jsonb_typeof(expected_labels) = 'array'),
   enabled boolean not null default true, -- pragma: allowlist secret
+  -- Stays set until the dashboard notification for the latest drift is sent.
+  -- A failed send leaves it set, so the next sweep alerts again.
+  alert_pending boolean not null default false,
   last_snapshot_at timestamptz,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now(),

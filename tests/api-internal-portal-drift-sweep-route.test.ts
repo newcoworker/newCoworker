@@ -16,7 +16,8 @@ vi.mock("@/lib/logger", () => ({
   logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() }
 }));
 vi.mock("../supabase/functions/_shared/ai_flows/portal_drift", () => ({
-  runPortalDriftSweep: vi.fn()
+  runPortalDriftSweep: vi.fn(),
+  clearDriftAlert: vi.fn()
 }));
 
 import { POST } from "@/app/api/internal/portal-drift-sweep/route";
@@ -24,7 +25,7 @@ import { assertCronAuth } from "@/lib/cron-auth";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { dispatchUrgentNotification } from "@/lib/notifications/dispatch";
 import { logger } from "@/lib/logger";
-import { runPortalDriftSweep } from "../supabase/functions/_shared/ai_flows/portal_drift";
+import { clearDriftAlert, runPortalDriftSweep } from "../supabase/functions/_shared/ai_flows/portal_drift";
 
 const request = () =>
   new Request("https://example.com/api/internal/portal-drift-sweep", { method: "POST" });
@@ -96,6 +97,42 @@ describe("POST /api/internal/portal-drift-sweep", () => {
     const quiet = await POST(request());
     expect(quiet.status).toBe(200);
     expect(dispatchUrgentNotification).toHaveBeenCalledOnce();
+    expect(clearDriftAlert).toHaveBeenCalledOnce();
+  });
+
+  it("keeps the other alerts when one dispatch throws", async () => {
+    vi.mocked(assertCronAuth).mockReturnValue(true); // pragma: allowlist secret
+    vi.mocked(dispatchUrgentNotification)
+      .mockRejectedValueOnce(new Error("smtp down"))
+      .mockRejectedValueOnce("nope");
+    vi.mocked(runPortalDriftSweep).mockResolvedValue({
+      ok: true, // pragma: allowlist secret
+      watched: 2,
+      snapshotted: 2,
+      drifted: [
+        {
+          businessId: "11111111-1111-4111-8111-111111111111",
+          portalKey: "a",
+          watchId: "watch-a",
+          detail: "Added: Continue"
+        },
+        {
+          businessId: "11111111-1111-4111-8111-111111111111",
+          portalKey: "b",
+          watchId: "watch-b",
+          detail: "Removed: Next"
+        }
+      ],
+      unchanged: 0,
+      skipped: 0,
+      deferred: 0,
+      errors: []
+    });
+    const res = await POST(request());
+    expect(res.status).toBe(200);
+    expect(dispatchUrgentNotification).toHaveBeenCalledTimes(2);
+    expect(clearDriftAlert).not.toHaveBeenCalled();
+    expect(logger.error).toHaveBeenCalled();
   });
 
   it("returns 500 when the sweep throws", async () => {

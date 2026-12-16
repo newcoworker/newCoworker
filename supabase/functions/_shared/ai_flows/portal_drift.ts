@@ -6,7 +6,9 @@
  * labels and does not send any clicks. The first good read is the baseline.
  * A later read that adds or removes a meaningful label, or that is missing
  * a label the watch required, is drift: one row, one log, one alert. The
- * same page the next day does not alert again.
+ * same page the next day does not alert again, unless that alert never
+ * reached the dashboard. alert_pending stays set until the notification
+ * is sent, and the next sweep repeats the alert.
  */
 import { systemLog } from "../system_log.ts";
 import { tenantHostLabel } from "../tenant_host.ts";
@@ -25,6 +27,8 @@ export type PortalWatch = {
   url: string;
   integrationLabel: string | null;
   expectedLabels: string[];
+  /** The latest drift was stored and the dashboard note has not been sent. */
+  alertPending: boolean;
 };
 
 export type DriftAlert = {
@@ -211,7 +215,15 @@ function parseWatch(row: unknown): PortalWatch | null {
       if (expectedLabels.length >= 20) break;
     }
   }
-  return { id, businessId, portalKey, url, integrationLabel, expectedLabels };
+  return {
+    id,
+    businessId,
+    portalKey,
+    url,
+    integrationLabel,
+    expectedLabels,
+    alertPending: rec.alert_pending === true // pragma: allowlist secret
+  };
 }
 
 function parseLabels(raw: unknown): PortalLabel[] {
@@ -233,7 +245,7 @@ function parseLabels(raw: unknown): PortalLabel[] {
 async function loadWatches(db: PortalDriftDb): Promise<{ watches: PortalWatch[]; error: string }> {
   const { data, error } = await db
     .from("browse_portal_watches")
-    .select("id, business_id, portal_key, url, integration_label, expected_labels")
+    .select("id, business_id, portal_key, url, integration_label, expected_labels, alert_pending")
     .eq("enabled", true) // pragma: allowlist secret
     .order("last_snapshot_at", { ascending: true, nullsFirst: true }) // pragma: allowlist secret
     .limit(50);
@@ -250,10 +262,10 @@ async function loadWatches(db: PortalDriftDb): Promise<{ watches: PortalWatch[];
 async function loadPrevious(
   db: PortalDriftDb,
   watchId: string
-): Promise<{ hash: string; labels: PortalLabel[] } | null> {
+): Promise<{ hash: string; labels: PortalLabel[]; drifted: boolean; detail: string } | null> {
   const { data, error } = await db
     .from("browse_portal_snapshots")
-    .select("structure_hash, labels")
+    .select("structure_hash, labels, drifted, drift_detail")
     .eq("watch_id", watchId)
     .order("created_at", { ascending: false })
     .limit(1);
@@ -263,7 +275,12 @@ async function loadPrevious(
   const rec = row as Record<string, unknown>;
   const hash = typeof rec.structure_hash === "string" ? rec.structure_hash : "";
   if (!hash) return null;
-  return { hash, labels: parseLabels(rec.labels) };
+  return {
+    hash,
+    labels: parseLabels(rec.labels),
+    drifted: rec.drifted === true, // pragma: allowlist secret
+    detail: typeof rec.drift_detail === "string" ? rec.drift_detail : ""
+  };
 }
 
 export type SnapshotFetch =
@@ -327,12 +344,32 @@ export async function fetchPortalSnapshot(
   }
 }
 
-async function touchWatch(db: PortalDriftDb, watchId: string, nowIso: string): Promise<string> {
-  const { error } = await db
-    .from("browse_portal_watches")
-    .update({ last_snapshot_at: nowIso, updated_at: nowIso })
-    .eq("id", watchId);
+async function touchWatch(
+  db: PortalDriftDb,
+  watchId: string,
+  nowIso: string,
+  alertPending?: boolean
+): Promise<string> {
+  const row: Record<string, unknown> = { last_snapshot_at: nowIso, updated_at: nowIso };
+  if (alertPending !== undefined) row.alert_pending = alertPending;
+  const { error } = await db.from("browse_portal_watches").update(row).eq("id", watchId);
   return error ? error.message : "";
+}
+
+/**
+ * The dashboard note for this watch was sent. Clears alert_pending so the
+ * next unchanged read stays quiet. Never throws.
+ */
+export async function clearDriftAlert(db: PortalDriftDb, watchId: string): Promise<void> {
+  try {
+    const { error } = await db
+      .from("browse_portal_watches")
+      .update({ alert_pending: false, updated_at: new Date().toISOString() })
+      .eq("id", watchId);
+    if (error) console.error("portal drift alert clear", error.message);
+  } catch (err) {
+    console.error("portal drift alert clear", err);
+  }
 }
 
 function emptyOk(watched: number, error: string): PortalDriftSweepResult {
@@ -404,7 +441,16 @@ export async function runPortalDriftSweep(
     );
     snapshotted += 1;
     if (!diff.changed) {
-      unchanged += 1;
+      if (watch.alertPending && previous?.drifted) {
+        drifted.push({
+          businessId: watch.businessId,
+          portalKey: watch.portalKey,
+          watchId: watch.id,
+          detail: previous.detail || "the page changed and the dashboard note was not sent"
+        });
+      } else {
+        unchanged += 1;
+      }
       const touchError = await touchWatch(db, watch.id, nowIso);
       if (touchError) errors.push(`${watch.portalKey}: ${touchError}`);
       continue;
@@ -422,7 +468,7 @@ export async function runPortalDriftSweep(
       errors.push(`${watch.portalKey}: ${inserted.error.message}`);
       continue;
     }
-    const touchError = await touchWatch(db, watch.id, nowIso);
+    const touchError = await touchWatch(db, watch.id, nowIso, diff.drifted);
     if (touchError) errors.push(`${watch.portalKey}: ${touchError}`);
     if (!diff.drifted) continue;
     await db.from("browse_heal_events").insert({

@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  clearDriftAlert,
   PORTAL_DRIFT_BUDGET_MS,
   PORTAL_DRIFT_FETCH_MS,
   canonicalLabels,
@@ -22,6 +23,7 @@ function watch(partial: Partial<PortalWatch> = {}): PortalWatch {
     url: "https://portal.example.com/lead/1",
     integrationLabel: "Clever",
     expectedLabels: [],
+    alertPending: false,
     ...partial
   };
 }
@@ -369,6 +371,80 @@ describe("runPortalDriftSweep", () => {
     expect(sameDb.updates.length).toBeGreaterThan(0);
   });
 
+  it("repeats a stored drift whose dashboard note was not sent", async () => {
+    const next = labels("Continue");
+    const hash = portalStructureHash(next);
+    const pending = makeDb({
+      watches: {
+        data: [presentRow(watch({ id: "again", portalKey: "again", alertPending: true }))], // pragma: allowlist secret
+        error: null
+      },
+      previous: {
+        data: [{ structure_hash: hash, labels: next, drifted: true, drift_detail: "Removed: Next" }], // pragma: allowlist secret
+        error: null
+      }
+    });
+    const result = await runPortalDriftSweep(pending, {
+      ...deps,
+      fetchImpl: okFetch({ labels: next }) as typeof fetch
+    });
+    expect(result.ok).toBe(true); // pragma: allowlist secret
+    if (result.ok) {
+      expect(result.drifted).toEqual([
+        { businessId: BIZ, portalKey: "again", watchId: "again", detail: "Removed: Next" }
+      ]);
+      expect(result.unchanged).toBe(0);
+    }
+    expect(pending.inserts.some((row) => row.table === "browse_portal_snapshots")).toBe(false);
+
+    const held = makeDb({
+      watches: {
+        data: [presentRow(watch({ id: "held", portalKey: "held", alertPending: true }))], // pragma: allowlist secret
+        error: null
+      },
+      previous: {
+        data: [{ structure_hash: hash, labels: next, drifted: false, drift_detail: "" }], // pragma: allowlist secret
+        error: null
+      }
+    });
+    const quiet = await runPortalDriftSweep(held, {
+      ...deps,
+      fetchImpl: okFetch({ labels: next }) as typeof fetch
+    });
+    expect(quiet).toMatchObject({ ok: true, unchanged: 1, drifted: [] }); // pragma: allowlist secret
+
+    const blank = makeDb({
+      watches: {
+        data: [presentRow(watch({ id: "blank", portalKey: "blank", alertPending: true }))], // pragma: allowlist secret
+        error: null
+      },
+      previous: {
+        data: [{ structure_hash: hash, labels: next, drifted: true }], // pragma: allowlist secret
+        error: null
+      }
+    });
+    const blankResult = await runPortalDriftSweep(blank, {
+      ...deps,
+      fetchImpl: okFetch({ labels: next }) as typeof fetch
+    });
+    expect(blankResult.ok).toBe(true); // pragma: allowlist secret
+    if (blankResult.ok) expect(blankResult.drifted[0]?.detail).toContain("dashboard note");
+  });
+
+  it("clears a delivered alert and does not throw when the clear fails", async () => {
+    const okDb = makeDb({});
+    await clearDriftAlert(okDb, "watch-1");
+    expect(okDb.updates.some((row) => row.includes("alert_pending"))).toBe(true); // pragma: allowlist secret
+
+    const spy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const bad = makeDb({ updateError: "clear failed" });
+    await clearDriftAlert(bad, "watch-1");
+    const exploding = makeDb({ explode: "string" });
+    await clearDriftAlert(exploding, "watch-1");
+    expect(spy).toHaveBeenCalled();
+    spy.mockRestore();
+  });
+
   it("records a failed read, a bad snapshot write, and a touch failure", async () => {
     const quietFail = makeDb({ watches: { data: [presentRow(watch({ portalKey: "quiet" }))], error: null } });
     const quietFailResult = await runPortalDriftSweep(quietFail, {
@@ -530,6 +606,7 @@ function presentRow(item: PortalWatch): Record<string, unknown> {
     portal_key: item.portalKey,
     url: item.url,
     integration_label: item.integrationLabel,
-    expected_labels: item.expectedLabels
+    expected_labels: item.expectedLabels,
+    ...(item.alertPending ? { alert_pending: true } : {}) // pragma: allowlist secret
   };
 }
