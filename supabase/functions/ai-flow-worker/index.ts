@@ -16617,8 +16617,8 @@ async function matchingAlwaysAllowForGate(
       .from("owner_always_allow_rules")
       .select("id, action_kind, flow_id, revoked_at")
       .eq("business_id", run.business_id)
-      .is("revoked_at", null)
-      .limit(50);
+      .eq("action_kind", kinds[0])
+      .is("revoked_at", null);
     if (error || !data) return null;
     const match = pickAlwaysAllowRule(data as { id: string; action_kind: string; flow_id: string | null; revoked_at: string | null }[], {
       actionKind: kinds[0],

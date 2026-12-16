@@ -406,6 +406,35 @@ export function sortApprovalsNewestFirst(gates: readonly OpenApproval[]): OpenAp
   return [...gates].sort((a, b) => (b.promptedAtMs ?? 0) - (a.promptedAtMs ?? 0));
 }
 
+/**
+ * The From address is only trusted when SPF or DKIM passed for that same
+ * domain. A header that merely contains "pass" for some other domain does
+ * not count. Missing results are not authenticated.
+ */
+export function emailSenderAuthenticated(
+  authenticationResults: string | null | undefined,
+  fromEmail: string
+): boolean {
+  const text = (authenticationResults ?? "").toLowerCase();
+  const email = fromEmail.trim().toLowerCase();
+  const domain = email.split("@")[1] ?? "";
+  if (!domain || !text) return false;
+  if (text.includes("spf=pass")) {
+    for (const match of text.matchAll(/smtp\.mailfrom=<?([^>\s;]+)>?/g)) {
+      const mailfrom = match[1] as string;
+      const at = mailfrom.lastIndexOf("@");
+      const mailDomain = at >= 0 ? mailfrom.slice(at + 1) : mailfrom;
+      if (mailfrom === email || mailDomain === domain) return true; // pragma: allowlist secret
+    }
+  }
+  if (text.includes("dkim=pass")) {
+    for (const match of text.matchAll(/header\.d=([^\s;]+)/g)) {
+      if (match[1] === domain) return true; // pragma: allowlist secret
+    }
+  }
+  return false;
+}
+
 /** "Name <user@host>" or a bare address, lowercased. */
 export function bareEmailAddress(raw: string): string {
   const match = /<([^<>]+)>/.exec(raw);

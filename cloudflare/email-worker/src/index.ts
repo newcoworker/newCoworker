@@ -121,9 +121,17 @@ interface ForwardableEmailMessage {
 function headerAddresses(list: { address?: string }[] | undefined): string[] {
   const out: string[] = [];
   for (const item of list ?? []) {
-    if (typeof item?.address === "string" && item.address.trim()) out.push(item.address.trim());
+    if (typeof item?.address !== "string") continue;
+    const trimmed = item.address.trim().slice(0, 320);
+    if (!trimmed) continue;
+    out.push(trimmed);
+    if (out.length >= 50) break;
   }
   return out;
+}
+
+function capHeader(value: string | undefined, max: number): string {
+  return (value ?? "").trim().slice(0, max);
 }
 
 function domainOf(address: string): string {
@@ -186,8 +194,9 @@ export default {
       // customer email. A missing field is an older worker.
       ccAddresses: headerAddresses(email.cc),
       toAddresses: headerAddresses(email.to),
-      ...(email.inReplyTo ? { inReplyTo: email.inReplyTo } : {}),
-      ...(email.references ? { references: email.references } : {})
+      inReplyTo: capHeader(email.inReplyTo, 998),
+      references: capHeader(email.references, 4000),
+      authenticationResults: capHeader(message.headers.get("authentication-results") ?? "", 4000)
     };
 
     const res = await fetch(env.APP_INBOUND_URL, {

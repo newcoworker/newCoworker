@@ -193,6 +193,7 @@ import {
   delegatedTaskStatus,
   flowRunStatusForDecision,
   looksLikeApprovalCommand,
+  parseApprovalCommand,
   openApprovalGates,
   resolveOwnerApprovalReply,
   sortApprovalsNewestFirst,
@@ -3666,23 +3667,20 @@ async function settleOwnerApprovalReply(
   }
 ): Promise<SmsApprovalSettlement> {
   if (!looksLikeApprovalCommand(args.reply)) return { kind: "none" };
-  // A newer "what should I say?" prompt outranks an older gate, same as the
-  // modify path. Offers and waits are already in newerOtherAtMs.
+  // The latest owner-relay prompt blocks an older gate even after it was
+  // answered. Offers and waits are already in newerOtherAtMs. An answered
+  // prompt must keep counting, or a later digit would reopen a stale gate.
   let newerOtherAtMs = args.newerOtherAtMs;
   const prompt = await supabase
     .from("sms_owner_reply_prompts")
     .select("created_at")
     .eq("business_id", args.businessId)
-    .is("answered_at", null)
     .order("created_at", { ascending: false })
     .limit(1)
     .maybeSingle();
   if (!prompt.error) {
-    const createdAt = (prompt.data as { created_at?: unknown } | null)?.created_at;
-    if (typeof createdAt === "string" && isPromptFresh(createdAt, args.nowMs)) {
-      const at = timeOf(createdAt);
-      if (at != null && (newerOtherAtMs == null || at > newerOtherAtMs)) newerOtherAtMs = at;
-    }
+    const at = timeOf((prompt.data as { created_at?: unknown } | null)?.created_at);
+    if (at != null && (newerOtherAtMs == null || at > newerOtherAtMs)) newerOtherAtMs = at;
   }
   const taskQuery = await supabase
     .from("owner_delegated_tasks")
@@ -5711,6 +5709,13 @@ serve(async (req: Request) => {
     const tryOwnerApprovalWords = async (): Promise<Response | null> => {
       const body = inboundSmsBody(payload).trim();
       if (!looksLikeApprovalCommand(body) || !businessId || !from) return null;
+      // Bare digits stay in the offer/approval digit block. That block already
+      // yields when a knowledge-conflict prompt owns the digit. Handling the
+      // digit again here would approve an older gate instead.
+      const parsed = parseApprovalCommand(body);
+      if (parsed && parsed.digit != null && parsed.optionWord == null && !parsed.remainder && !parsed.alwaysAllow) {
+        return null;
+      }
       const { data: settingsRow } = await supabase
         .from("business_telnyx_settings")
         .select("forward_to_e164, telnyx_messaging_profile_id, telnyx_sms_from_e164")

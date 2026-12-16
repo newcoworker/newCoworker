@@ -8,6 +8,7 @@ import {
   approvalReplyAck,
   authorizedSenderRole,
   bareEmailAddress,
+  emailSenderAuthenticated,
   emailThreadKey,
   looksLikeApprovalCommand,
   openApprovalGates,
@@ -327,6 +328,25 @@ describe("openApprovalGates", () => {
       gate({ id: "new", promptedAtMs: NOW })
     ]);
     expect(sorted.map((row) => row.id)).toEqual(["new", "old", "none"]);
+  });
+});
+
+describe("email sender authentication", () => {
+  it("accepts SPF or DKIM only when they pass for the sender domain", () => {
+    expect(emailSenderAuthenticated(null, "ada@example.com")).toBe(false);
+    expect(emailSenderAuthenticated(undefined, "ada@example.com")).toBe(false);
+    expect(emailSenderAuthenticated("", "ada@example.com")).toBe(false);
+    expect(emailSenderAuthenticated("spf=pass", "not-an-email")).toBe(false);
+    expect(emailSenderAuthenticated("spf=pass smtp.mailfrom=ada@example.com", "ada@example.com")).toBe(true); // pragma: allowlist secret
+    expect(emailSenderAuthenticated("spf=pass smtp.mailfrom=a@", "ada@example.com")).toBe(false);
+    expect(emailSenderAuthenticated("spf=pass smtp.mailfrom=example.com", "ada@example.com")).toBe(true); // pragma: allowlist secret
+    expect(emailSenderAuthenticated("spf=pass smtp.mailfrom=bounce@example.com", "ada@example.com")).toBe(true); // pragma: allowlist secret
+    expect(emailSenderAuthenticated("spf=pass smtp.mailfrom=evil@other.test", "ada@example.com")).toBe(false);
+    expect(emailSenderAuthenticated("spf=pass", "ada@example.com")).toBe(false);
+    expect(emailSenderAuthenticated("dkim=pass header.d=example.com", "ada@example.com")).toBe(true); // pragma: allowlist secret
+    expect(emailSenderAuthenticated("dkim=pass header.d=other.test", "ada@example.com")).toBe(false);
+    expect(emailSenderAuthenticated("dkim=pass", "ada@example.com")).toBe(false);
+    expect(emailSenderAuthenticated("dmarc=pass", "ada@example.com")).toBe(false);
   });
 });
 

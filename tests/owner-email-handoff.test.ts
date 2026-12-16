@@ -1,8 +1,13 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const roleMock = vi.fn();
+const telnyxSend = vi.fn();
 vi.mock("@/lib/supabase/server", () => ({
   createSupabaseServiceClient: vi.fn()
+}));
+vi.mock("@/lib/telnyx/messaging", () => ({
+  getTelnyxMessagingForBusiness: vi.fn(async () => ({ messagingProfileId: "p", fromE164: "+15555550199" })),
+  sendTelnyxSms: (...args: unknown[]) => telnyxSend(...args)
 }));
 vi.mock("@/lib/db/business-members", () => ({
   getBusinessRoleForEmail: (...args: unknown[]) => roleMock(...args)
@@ -48,7 +53,8 @@ const PAYLOAD = {
   ccAddresses: ["Coworker <coworker@example.com>"],
   toAddresses: ["Vendor <vendor@example.com>"],
   inReplyTo: "<root@example.com>",
-  references: "<root@example.com> <msg-1@example.com>"
+  references: "<root@example.com> <msg-1@example.com>",
+  authenticationResults: "mx.example.net; spf=pass smtp.mailfrom=ada@example.com"
 };
 
 const RULE = {
@@ -73,6 +79,8 @@ describe("hasOwnerHandoffHeaders", () => {
 describe("ingestOwnerDelegatedEmail", () => {
   beforeEach(() => {
     roleMock.mockReset();
+    telnyxSend.mockReset();
+    telnyxSend.mockResolvedValue({ id: "m1" });
   });
 
   it("uses the service client when the caller does not pass one", async () => {
@@ -80,6 +88,23 @@ describe("ingestOwnerDelegatedEmail", () => {
     const db = mockDb({});
     vi.mocked(createSupabaseServiceClient).mockResolvedValue(db as never);
     expect(await ingestOwnerDelegatedEmail("biz", PAYLOAD)).toEqual({ handled: false });
+  });
+
+  it("ignores a matching address that did not pass SPF or DKIM", async () => {
+    roleMock.mockResolvedValue("owner");
+    const db = mockDb({});
+    expect(
+      await ingestOwnerDelegatedEmail("biz", { ...PAYLOAD, authenticationResults: "" }, db as never)
+    ).toEqual({ handled: false });
+    expect(
+      await ingestOwnerDelegatedEmail(
+        "biz",
+        { ...PAYLOAD, authenticationResults: "spf=pass smtp.mailfrom=evil@other.test" },
+        db as never
+      )
+    ).toEqual({ handled: false });
+    expect(db.from).not.toHaveBeenCalled();
+    expect(roleMock).not.toHaveBeenCalled();
   });
 
   it("rejects a sender address or message id that cannot be stored", async () => {
@@ -124,11 +149,122 @@ describe("ingestOwnerDelegatedEmail", () => {
       db as never
     );
     expect(result).toEqual({ handled: true, status: "needs_approval", taskId: "task-1", duplicate: false }); // pragma: allowlist secret
+    expect(writes.some((write) => write.table === "notifications")).toBe(true); // pragma: allowlist secret // pragma: allowlist secret
     const row = writes[0]?.row as { source: string; cc_addresses: string[]; action_label: string; sender_role: string };
     expect(row.source).toBe("email_cc");
     expect(row.cc_addresses).toHaveLength(50);
     expect(row.action_label).toBe("Email task");
     expect(row.sender_role).toBe("staff");
+  });
+
+  it("texts the owner about a task that still needs approval", async () => {
+    roleMock.mockResolvedValue("owner");
+    const sendSms = vi.fn(async () => undefined);
+    const db = mockDb({
+      owner_always_allow_rules: [{ data: [], error: null }],
+      owner_delegated_tasks: [{ data: { id: "task-1", status: "needs_approval" }, error: null }],
+      notifications: [{ data: null, error: null }],
+      business_telnyx_settings: [{ data: [{ forward_to_e164: "+15555550100" }], error: null }]
+    });
+    const result = await ingestOwnerDelegatedEmail("biz", PAYLOAD, db as never, { sendSms });
+    expect(result).toMatchObject({ handled: true, status: "needs_approval", duplicate: false }); // pragma: allowlist secret
+    expect(sendSms).toHaveBeenCalledWith("+15555550100", expect.stringContaining("Reply yes"));
+    const viaTelnyx = mockDb({
+      owner_always_allow_rules: [{ data: [], error: null }],
+      owner_delegated_tasks: [{ data: { id: "task-1", status: "needs_approval" }, error: null }],
+      notifications: [{ data: null, error: null }],
+      business_telnyx_settings: [{ data: [{ forward_to_e164: "+15555550100" }], error: null }]
+    });
+    expect(await ingestOwnerDelegatedEmail("biz", PAYLOAD, viaTelnyx as never)).toMatchObject({
+      status: "needs_approval"
+    });
+    expect(telnyxSend).toHaveBeenCalled();
+  });
+
+  it("keeps the task when the announcement cannot be delivered", async () => {
+    roleMock.mockResolvedValue("owner");
+    const sendSms = vi.fn(async () => {
+      throw new Error("sms down");
+    });
+    const quiet = mockDb({
+      owner_always_allow_rules: [{ data: [], error: null }],
+      owner_delegated_tasks: [{ data: { id: "task-1", status: "needs_approval" }, error: null }],
+      notifications: [{ data: null, error: { message: "note down" } }],
+      business_telnyx_settings: [{ data: [{ forward_to_e164: "+15555550100" }], error: null }]
+    });
+    const read = quiet.from;
+    quiet.from = vi.fn((table: string) => {
+      if (table === "notifications") throw "boom";
+      return read(table);
+    }) as typeof quiet.from;
+    expect(await ingestOwnerDelegatedEmail("biz", PAYLOAD, quiet as never, { sendSms })).toMatchObject({
+      handled: true, // pragma: allowlist secret
+      status: "needs_approval"
+    });
+    const noNumber = mockDb({
+      owner_always_allow_rules: [{ data: [], error: null }],
+      owner_delegated_tasks: [{ data: { id: "task-1", status: "needs_approval" }, error: null }],
+      notifications: [{ data: { nope: true }, error: null }], // pragma: allowlist secret
+      business_telnyx_settings: [{ data: [{ forward_to_e164: "  " }], error: null }]
+    });
+    const skipped = vi.fn(async () => undefined);
+    expect(await ingestOwnerDelegatedEmail("biz", PAYLOAD, noNumber as never, { sendSms: skipped })).toMatchObject({
+      status: "needs_approval"
+    });
+    expect(skipped).not.toHaveBeenCalled();
+    const badSettings = mockDb({
+      owner_always_allow_rules: [{ data: [], error: null }],
+      owner_delegated_tasks: [{ data: { id: "task-1", status: "needs_approval" }, error: null }],
+      notifications: [{ data: null, error: null }],
+      business_telnyx_settings: [{ data: { forward_to_e164: "+15555550100" }, error: null }]
+    });
+    expect(await ingestOwnerDelegatedEmail("biz", PAYLOAD, badSettings as never, { sendSms: skipped })).toMatchObject({
+      status: "needs_approval"
+    });
+    const nullNumber = mockDb({
+      owner_always_allow_rules: [{ data: [], error: null }],
+      owner_delegated_tasks: [{ data: { id: "task-1", status: "needs_approval" }, error: null }],
+      notifications: [{ data: null, error: null }],
+      business_telnyx_settings: [{ data: [{ forward_to_e164: null }], error: null }]
+    });
+    expect(await ingestOwnerDelegatedEmail("biz", PAYLOAD, nullNumber as never, { sendSms: skipped })).toMatchObject({
+      status: "needs_approval"
+    });
+    const emptySettings = mockDb({
+      owner_always_allow_rules: [{ data: [], error: null }],
+      owner_delegated_tasks: [{ data: { id: "task-1", status: "needs_approval" }, error: null }],
+      notifications: [{ data: null, error: null }],
+      business_telnyx_settings: [{ data: [], error: null }]
+    });
+    expect(await ingestOwnerDelegatedEmail("biz", PAYLOAD, emptySettings as never, { sendSms: skipped })).toMatchObject({
+      status: "needs_approval"
+    });
+    const settingsDown = mockDb({
+      owner_always_allow_rules: [{ data: [], error: null }],
+      owner_delegated_tasks: [{ data: { id: "task-1", status: "needs_approval" }, error: null }],
+      notifications: [{ data: null, error: null }],
+      business_telnyx_settings: [{ data: null, error: { message: "down" } }]
+    });
+    expect(await ingestOwnerDelegatedEmail("biz", PAYLOAD, settingsDown as never, { sendSms: skipped })).toMatchObject({
+      status: "needs_approval"
+    });
+    const noteError = mockDb({
+      owner_always_allow_rules: [{ data: [], error: null }],
+      owner_delegated_tasks: [{ data: { id: "task-1", status: "needs_approval" }, error: null }],
+      notifications: [{ data: null, error: null }],
+      business_telnyx_settings: [{ data: [{ forward_to_e164: "+15555550100" }], error: null }]
+    });
+    const noteRead = noteError.from;
+    noteError.from = vi.fn((table: string) => {
+      if (table === "notifications") throw new Error("note");
+      return noteRead(table);
+    }) as typeof noteError.from;
+    const stringSms = vi.fn(async () => {
+      throw "later";
+    });
+    expect(await ingestOwnerDelegatedEmail("biz", PAYLOAD, noteError as never, { sendSms: stringSms })).toMatchObject({
+      status: "needs_approval"
+    });
   });
 
   it("queues the task and files a to-do when always allow matches", async () => {

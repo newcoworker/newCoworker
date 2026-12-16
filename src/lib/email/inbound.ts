@@ -191,14 +191,10 @@ export async function processInboundTenantEmail(
     },
     db
   );
-  if (hasOwnerHandoffHeaders(payload)) {
-    const handoff = await ingestOwnerDelegatedEmail(businessId, payload, db);
-    if (handoff.handled) {
-      return { matched: true, businessId, enqueued: 0, ownerTask: handoff.status }; // pragma: allowlist secret
-    }
-  }
   // A person who emails back stops a parked follow-up the same way a text
   // does. Best-effort: a lookup failure must not drop the inbound mail.
+  // This runs before an owner-task return too: a reply from the owner or a
+  // teammate still stops or pauses follow-ups addressed to that sender.
   await stopRunsOnEmailResponse(db, businessId, fromEmail);
   // ... and pauses a pause-on-response follow-up for its pause days. The
   // email_log row id rides along as the pause trigger, so the backstop
@@ -212,6 +208,12 @@ export async function processInboundTenantEmail(
     Date.now(),
     emailLogId ?? undefined
   );
+  if (hasOwnerHandoffHeaders(payload)) {
+    const handoff = await ingestOwnerDelegatedEmail(businessId, payload, db);
+    if (handoff.handled) {
+      return { matched: true, businessId, enqueued: 0, ownerTask: handoff.status }; // pragma: allowlist secret
+    }
+  }
   // First image attachment → {{trigger.image}} (an `email-attachments:<path>`
   // ref the AiFlow worker can resolve as a generate_image edit source).
   const firstImage = ownAttachments.find((a) =>

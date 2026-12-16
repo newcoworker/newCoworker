@@ -10,10 +10,12 @@
 
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { getBusinessRoleForEmail } from "@/lib/db/business-members";
+import { logger } from "@/lib/logger";
 import { APPROVAL_SMS_TTL_MS } from "../../../supabase/functions/_shared/ai_flows/reply_binding";
 import {
   authorizedSenderRole,
   bareEmailAddress,
+  emailSenderAuthenticated,
   emailThreadKey,
   ownerEmailSource
 } from "../../../supabase/functions/_shared/ai_flows/owner_approval_reply";
@@ -31,6 +33,13 @@ export type OwnerEmailHandoffInput = {
   toAddresses?: string[];
   inReplyTo?: string | null;
   references?: string | null;
+  /** Authentication-Results header. Owner handoff requires SPF or DKIM pass. */
+  authenticationResults?: string | null;
+};
+
+export type OwnerEmailHandoffDeps = {
+  /** Text the owner. Tests inject this. Production sends through Telnyx. */
+  sendSms?: (to: string, text: string) => Promise<void>;
 };
 
 export type OwnerEmailHandoffResult =
@@ -90,13 +99,73 @@ async function rememberTodo(
   await db.from("owner_delegated_tasks").update({ todo_id: todoId }).eq("id", taskId).eq("business_id", businessId);
 }
 
+function taskAsk(label: string): string {
+  return `Email task waiting: ${label}. Reply yes to take it on, or no to cancel.`.slice(0, 320);
+}
+
+/** Tell the owner a task is waiting. Failures never drop the task row. */
+export async function announceOwnerEmailTask(
+  db: SupabaseClient,
+  businessId: string,
+  label: string,
+  sendSms?: (to: string, text: string) => Promise<void>
+): Promise<void> {
+  const text = taskAsk(label);
+  try {
+    const noted = await db.from("notifications").insert({
+      business_id: businessId,
+      delivery_channel: "dashboard",
+      status: "sent",
+      payload: { source: "owner_email_task", label },
+      kind: "owner_email_task",
+      summary: text
+    });
+    if (noted.error) {
+      logger.warn("owner email task notification failed", { businessId, error: noted.error.message });
+    }
+  } catch (err) {
+    logger.warn("owner email task notification threw", {
+      businessId,
+      error: err instanceof Error ? err.message : String(err)
+    });
+  }
+  try {
+    const settings = await db
+      .from("business_telnyx_settings")
+      .select("forward_to_e164")
+      .eq("business_id", businessId)
+      .limit(1);
+    if (settings.error || !Array.isArray(settings.data)) return;
+    const row = settings.data[0] as { forward_to_e164?: unknown } | undefined;
+    const to = typeof row?.forward_to_e164 === "string" ? row.forward_to_e164.trim() : "";
+    if (!to) return;
+    if (sendSms) {
+      await sendSms(to, text);
+      return;
+    }
+    const telnyx = await import("@/lib/telnyx/messaging");
+    const config = await telnyx.getTelnyxMessagingForBusiness(businessId, db);
+    await telnyx.sendTelnyxSms(config, to, text, {
+      meterBusinessId: businessId,
+      meterMode: "operational"
+    });
+  } catch (err) {
+    logger.warn("owner email task text failed", {
+      businessId,
+      error: err instanceof Error ? err.message : String(err)
+    });
+  }
+}
+
 export async function ingestOwnerDelegatedEmail(
   businessId: string,
   payload: OwnerEmailHandoffInput,
-  client?: SupabaseClient
+  client?: SupabaseClient,
+  deps?: OwnerEmailHandoffDeps
 ): Promise<OwnerEmailHandoffResult> {
   const fromEmail = bareEmailAddress(payload.from);
   if (fromEmail.length < 3 || fromEmail.length > 320) return { handled: false };
+  if (!emailSenderAuthenticated(payload.authenticationResults, fromEmail)) return { handled: false };
   const threadKey = emailThreadKey({
     messageId: payload.messageId,
     inReplyTo: payload.inReplyTo,
@@ -163,5 +232,6 @@ export async function ingestOwnerDelegatedEmail(
   if (!created || typeof created.id !== "string") return { handled: false };
   const status = created.status === "queued" || created.status === "needs_approval" ? created.status : plannedStatus;
   if (status === "queued") await rememberTodo(db, businessId, created.id, actionLabel, body);
+  if (status === "needs_approval") await announceOwnerEmailTask(db, businessId, actionLabel, deps?.sendSms);
   return { handled: true, status, taskId: created.id, duplicate: false }; // pragma: allowlist secret
 }

@@ -44,7 +44,8 @@ const bodySchema = z.object({
   ccAddresses: z.array(z.string().max(320)).max(50).optional(),
   toAddresses: z.array(z.string().max(320)).max(50).optional(),
   inReplyTo: z.string().max(998).optional(),
-  references: z.string().max(4000).optional()
+  references: z.string().max(4000).optional(),
+  authenticationResults: z.string().max(4000).optional()
 });
 
 export async function POST(request: Request): Promise<Response> {
