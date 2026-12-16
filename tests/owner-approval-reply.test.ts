@@ -342,26 +342,50 @@ describe("openApprovalGates", () => {
 });
 
 describe("unknown email tasks", () => {
-  it("treats a missing table as no waiting tasks", () => {
+  it("treats only a missing task table as no waiting tasks", () => {
     expect(taskTableMissing(null)).toBe(false);
     expect(taskTableMissing(undefined)).toBe(false);
     expect(taskTableMissing({ code: "42P01" })).toBe(true); // pragma: allowlist secret
+    expect(taskTableMissing({ code: "42P01", message: 'relation "owner_delegated_tasks" does not exist' })).toBe(true); // pragma: allowlist secret
+    expect(taskTableMissing({ code: "42P01", message: 'relation "other" does not exist' })).toBe(false);
     expect(taskTableMissing({ code: "PGRST205", message: null })).toBe(true); // pragma: allowlist secret
-    expect(taskTableMissing({ message: "relation does not exist" })).toBe(true); // pragma: allowlist secret
-    expect(taskTableMissing({ message: "not in the schema cache" })).toBe(true); // pragma: allowlist secret
+    expect(taskTableMissing({ code: "PGRST205", message: "could not find the table 'owner_delegated_tasks' in the schema cache" })).toBe(true); // pragma: allowlist secret
+    expect(taskTableMissing({ code: "PGRST205", message: "schema cache" })).toBe(false);
+    expect(taskTableMissing({ message: 'relation "owner_delegated_tasks" does not exist' })).toBe(true); // pragma: allowlist secret
+    expect(taskTableMissing({ message: "could not find the table owner_delegated_tasks in the schema cache" })).toBe(true); // pragma: allowlist secret
+    expect(taskTableMissing({ message: "relation does not exist" })).toBe(false);
+    expect(taskTableMissing({ message: "not in the schema cache" })).toBe(false);
+    expect(taskTableMissing({ message: "owner_delegated_tasks unavailable" })).toBe(false);
+    expect(taskTableMissing({ code: "42703", message: 'column "body" of relation "owner_delegated_tasks" does not exist' })).toBe(false);
+    expect(taskTableMissing({ code: "PGRST204", message: "Could not find the 'body' column of 'owner_delegated_tasks' in the schema cache" })).toBe(false);
+    expect(taskTableMissing({ code: "PGRST002", message: "Could not query the database for the schema cache" })).toBe(false);
     expect(taskTableMissing({ code: "57014", message: "timeout" })).toBe(false);
     expect(taskTableMissing({})).toBe(false);
   });
 
-  it("asks on a bare yes and still accepts a named action", () => {
+  it("asks by name and still accepts a named action", () => {
     const one = [gate({ id: "run-1" })];
-    expect(approvalWhenTasksUnknown("yes", one).kind).toBe("ask");
+    const bare = approvalWhenTasksUnknown("yes", one);
+    expect(bare.kind).toBe("ask");
+    if (bare.kind === "ask") expect(bare.text).not.toContain("1 yes");
     expect(approvalWhenTasksUnknown("yes email to Eli", one)).toMatchObject({ kind: "decide", id: "run-1" });
     expect(approvalWhenTasksUnknown("yes something else", one).kind).toBe("none");
     expect(approvalWhenTasksUnknown("hello", one).kind).toBe("none");
     expect(approvalWhenTasksUnknown("yes", []).kind).toBe("none");
-    const ask = approvalWhenTasksUnknown("yes", [gate({ id: "a" }), gate({ id: "b", actionLabel: "text to Ana" })]);
+    const many = [gate({ id: "a" }), gate({ id: "b", actionLabel: "text to Ana" })];
+    const ask = approvalWhenTasksUnknown("yes", many);
     expect(ask.kind).toBe("ask");
+    if (ask.kind === "ask") {
+      expect(ask.text).toContain("text to Ana");
+      expect(ask.text).toContain("action name");
+      expect(ask.text).not.toContain("1 yes");
+    }
+    const numbered = approvalWhenTasksUnknown("1 yes", many);
+    expect(numbered.kind).toBe("ask");
+    if (numbered.kind === "ask") expect(numbered.text).toContain("action name");
+    const unlabeled = approvalWhenTasksUnknown("yes", [gate({ id: "c", actionLabel: "  " })]);
+    expect(unlabeled.kind).toBe("ask");
+    if (unlabeled.kind === "ask") expect(unlabeled.text).toContain("a pending action");
   });
 });
 

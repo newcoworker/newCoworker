@@ -325,17 +325,30 @@ export function resolveOwnerApprovalReply(
   return decideGate(gate, option, parsed.alwaysAllow);
 }
 
-/** The task table is not created yet, so no email task can be waiting. */
+/**
+ * The task table itself is not created yet, so no email task can be waiting.
+ * A missing column, or a schema cache that is still loading, is not this case.
+ */
 export function taskTableMissing(error: { code?: string | null; message?: string | null } | null | undefined): boolean {
   if (!error) return false;
   const code = (error.code ?? "").toLowerCase();
-  if (code === "42p01" || code === "pgrst205") return true; // pragma: allowlist secret
   const message = (error.message ?? "").toLowerCase();
-  return message.includes("does not exist") || message.includes("schema cache");
+  if (message.includes("column")) return false;
+  const namesTable = message.includes("owner_delegated_tasks");
+  if (code === "42p01" || code === "pgrst205") return namesTable || message.length === 0;
+  if (code) return false;
+  if (!namesTable) return false;
+  return message.includes("does not exist") || message.includes("could not find the table");
 }
 
-const TASKS_UNKNOWN_TEXT =
-  "I couldn't check email tasks, so I didn't run anything. Reply with the action name.";
+function tasksUnknownAsk(gates: readonly OpenApproval[]): string {
+  const lines = gates.map((gate) => `- ${gate.actionLabel.trim() || "a pending action"}`);
+  return [
+    "I couldn't check email tasks, so I didn't run anything.",
+    ...lines,
+    'Reply with the action name, like "yes email to Eli".'
+  ].join("\n");
+}
 
 /** Spoken after the approval when the task was accepted but the to-do row was not stored. */
 export const TODO_FILE_FAILED_NOTE = " I approved it, but I couldn't file the to-do.";
@@ -349,8 +362,9 @@ export function approvalWhenTasksUnknown(raw: string, gates: readonly OpenApprov
   const parsed = parseApprovalCommand(raw);
   if (!parsed || gates.length === 0) return { kind: "none" };
   const named = resolveOwnerApprovalReply(raw, gates);
-  if (named.kind === "decide" && !parsed.remainder) return { kind: "ask", text: TASKS_UNKNOWN_TEXT };
-  return named;
+  if (named.kind === "decide" && parsed.remainder) return named;
+  if (named.kind === "none") return named;
+  return { kind: "ask", text: tasksUnknownAsk(gates) };
 }
 
 export function approvalReplyAck(decision: string, actionLabel: string, alwaysAllow: boolean): string {

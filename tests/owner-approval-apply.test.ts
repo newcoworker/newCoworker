@@ -108,7 +108,20 @@ describe("answerOwnerApprovalReply", () => {
     );
     const text = await answerOwnerApprovalReply({ businessId: "biz", reply: "yes", decidedBy: "dash" }, tasksDown as never);
     expect(text).toContain("couldn't check email tasks");
+    expect(text).not.toContain("1 yes");
     expect(writes).toEqual([]);
+
+    const columnMissing = mockDb({
+      ai_flow_runs: [{ data: [flowRow("run-1")], error: null }],
+      owner_delegated_tasks: [
+        {
+          data: null,
+          error: { code: "42703", message: 'column "body" of relation "owner_delegated_tasks" does not exist' }
+        }
+      ]
+    });
+    const held = await answerOwnerApprovalReply({ businessId: "biz", reply: "yes", decidedBy: "dash" }, columnMissing as never);
+    expect(held).toContain("action name");
   });
 
   it("still approves a named flow, or any flow when the task table is missing", async () => {
@@ -128,7 +141,7 @@ describe("answerOwnerApprovalReply", () => {
         { data: [flowRow("run-1")], error: null },
         { data: [{ id: "run-1" }], error: null }
       ],
-      owner_delegated_tasks: [{ data: null, error: { code: "42P01", message: "does not exist" } }]
+      owner_delegated_tasks: [{ data: null, error: { code: "42P01", message: 'relation "owner_delegated_tasks" does not exist' } }]
     });
     expect(await answerOwnerApprovalReply({ businessId: "biz", reply: "yes", decidedBy: "dash" }, missing as never)).toBe(
       "Approved: email to Eli"
