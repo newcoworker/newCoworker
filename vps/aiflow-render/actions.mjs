@@ -1047,6 +1047,14 @@ export function parseActions(raw) {
     }
     const parsed = { kind, target, value, optional: a?.optional === true && kind === "select_option" };
     if (alternateTargets.length > 0) parsed.alternateTargets = alternateTargets;
+    if (kind === "click_text_while_present") {
+      const appear = Number(a?.appearWithinMs);
+      if (Number.isFinite(appear) && appear > 0) {
+        parsed.appearWithinMs = Math.min(60000, Math.floor(appear));
+      }
+      const untilText = String(a?.untilText ?? "").trim();
+      if (untilText) parsed.untilText = untilText.slice(0, 200);
+    }
     out.push(parsed);
   }
   return out;
@@ -2722,6 +2730,49 @@ async function probeLocator(loc) {
   return "blocked";
 }
 
+const WHILE_PRESENT_APPEAR_POLL_MS = 400;
+
+async function pageHasText(page, needle) {
+  const n = String(needle ?? "").trim().toLowerCase();
+  if (!n) return false;
+  try {
+    return await page.evaluate(
+      (q) => (document.body?.innerText ?? "").toLowerCase().includes(q),
+      n
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Wait for a while-present target to become clickable, or for untilText.
+ * "satisfied" means the page is already past this click. "click" means run
+ * the loop. No budget keeps the historical immediate loop.
+ * Still reading "Claiming" when the budget ends is a hung accept request.
+ */
+export async function waitForWhilePresentCue(page, action) {
+  const budget = Number(action?.appearWithinMs);
+  if (!Number.isFinite(budget) || budget <= 0) return "click";
+  const until = String(action?.untilText ?? "").trim().toLowerCase();
+  const deadline = Date.now() + budget;
+  const targets = clickAttemptTargets(action);
+  while (Date.now() < deadline) {
+    if (until && (await pageHasText(page, until))) return "satisfied";
+    for (const target of targets) {
+      const hit = await probeClickable(page, target);
+      if (hit.state === "ready") return "click";
+    }
+    const left = deadline - Date.now();
+    if (left <= 0) break;
+    await page.waitForTimeout(Math.min(WHILE_PRESENT_APPEAR_POLL_MS, left));
+  }
+  if (await pageHasText(page, "Claiming")) {
+    throw new Error(`claim still in progress after ${Math.floor(budget)}ms`);
+  }
+  return "click";
+}
+
 async function probeClickable(page, target) {
   const loc = await resolveClickTarget(page, target, { allowExactTextAnywhere: false });
   if (!loc) return { state: "absent", loc: null };
@@ -2774,6 +2825,10 @@ export async function runAction(page, a, opts = {}) {
     await loc.click({ timeout: clickMs });
     noteDispatch(opts);
   } else if (a.kind === "click_text_while_present") {
+    // A label that is not on the page yet is not "done". Clever's accept GET
+    // keeps the button on "Claiming…" for up to 30s, and Continue does not
+    // exist until that request finishes. Opt-in via appearWithinMs.
+    if ((await waitForWhilePresentCue(page, a)) === "satisfied") return;
     // Wizard-style "Next" loop: click the control as long as it can TAKE a
     // click, bounded by MAX_WHILE_PRESENT_CLICKS. Resolves ONLY to real
     // controls (no substring fallback) so it can't latch onto prose that

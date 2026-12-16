@@ -8927,6 +8927,7 @@ async function browseActionStepAttempt(
         // the actions and reports action_failed when it never appears, so the
         // marker classification below applies to expectation misses unchanged.
         ...(action.expectText ? { expectText: action.expectText } : {}),
+        ...(action.expectTimeoutMs ? { expectTimeoutMs: action.expectTimeoutMs } : {}),
         // Old renderers ignore this. A new one uses it only after a referrals
         // row click has already failed.
         ...(referralId ? { referralId } : {})

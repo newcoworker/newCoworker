@@ -4,8 +4,11 @@ import { planStep, type StepScope } from "../supabase/functions/_shared/ai_flows
 import type { FlowStep } from "../supabase/functions/_shared/ai_flows/types";
 import {
   CLEVER_ACCEPT_MARKER,
+  CLEVER_ACCEPT_SETTLE_MS,
+  CLEVER_ACCEPT_UNTIL_TEXT,
   CLEVER_BRIEFING_CONTINUE,
   CLEVER_BRIEFING_INTRO,
+  cleverAcceptExpectTimeoutMs,
   withCleverAcceptBriefing
 } from "../supabase/functions/_shared/ai_flows/clever_accept_briefing";
 
@@ -24,6 +27,12 @@ const CLAIM_CLICK = {
   alternateTargets: ["Claim this referral"]
 };
 const NEXT = { kind: "click_text_while_present" as const, target: "Next" };
+const CONTINUE = {
+  kind: "click_text_while_present" as const,
+  target: CLEVER_BRIEFING_CONTINUE,
+  appearWithinMs: CLEVER_ACCEPT_SETTLE_MS,
+  untilText: CLEVER_ACCEPT_UNTIL_TEXT
+};
 
 function acceptStep(extra: Record<string, unknown> = {}): FlowStep {
   return {
@@ -44,7 +53,7 @@ describe("withCleverAcceptBriefing", () => {
     ).toEqual([
       CLAIM_CLICK,
       NEXT,
-      { kind: "click_text_while_present", target: CLEVER_BRIEFING_CONTINUE },
+      CONTINUE,
       { kind: "click_text_while_present", target: CLEVER_BRIEFING_INTRO },
       { kind: "click_text", target: "Later" }
     ]);
@@ -58,7 +67,7 @@ describe("withCleverAcceptBriefing", () => {
       )
     ).toEqual([
       CLAIM_CLICK,
-      { kind: "click_text_while_present", target: CLEVER_BRIEFING_CONTINUE },
+      CONTINUE,
       { kind: "click_text_while_present", target: CLEVER_BRIEFING_INTRO }
     ]);
   });
@@ -86,7 +95,12 @@ describe("withCleverAcceptBriefing", () => {
       withCleverAcceptBriefing({ type: "browse_action", expectText: " YOU JUST ACCEPTED " }, actions)
     ).toEqual([
       NEXT,
-      { kind: "click_text_while_present", target: "  continue " },
+      {
+        kind: "click_text_while_present",
+        target: "  continue ",
+        appearWithinMs: CLEVER_ACCEPT_SETTLE_MS,
+        untilText: CLEVER_ACCEPT_UNTIL_TEXT
+      },
       { kind: "click_text_while_present", target: CLEVER_BRIEFING_INTRO },
       { kind: "click_text", target: "Later" }
     ]);
@@ -102,14 +116,14 @@ describe("withCleverAcceptBriefing", () => {
     ).toEqual([
       { kind: "click_text_while_present", target: "I AGREE, INTRODUCE ME" },
       NEXT,
-      { kind: "click_text_while_present", target: CLEVER_BRIEFING_CONTINUE }
+      CONTINUE
     ]);
   });
 
   it("returns the same action list when both briefing clicks are already present", () => {
     const actions = [
       NEXT,
-      { kind: "click_text_while_present", target: CLEVER_BRIEFING_CONTINUE },
+      CONTINUE,
       { kind: "click_text_while_present", target: CLEVER_BRIEFING_INTRO }
     ];
     expect(
@@ -121,7 +135,7 @@ describe("withCleverAcceptBriefing", () => {
     expect(
       withCleverAcceptBriefing({ type: "browse_action", expectText: "You just accepted" }, [])
     ).toEqual([
-      { kind: "click_text_while_present", target: CLEVER_BRIEFING_CONTINUE },
+      CONTINUE,
       { kind: "click_text_while_present", target: CLEVER_BRIEFING_INTRO }
     ]);
   });
@@ -155,11 +169,13 @@ describe("planStep Clever accept briefing", () => {
     expect(planned.action.actions).toEqual([
       { ...CLAIM_CLICK, value: "" },
       { ...NEXT, value: "" },
-      { kind: "click_text_while_present", target: CLEVER_BRIEFING_CONTINUE, value: "" },
+      { ...CONTINUE, value: "" },
       { kind: "click_text_while_present", target: CLEVER_BRIEFING_INTRO, value: "" }
     ]);
     expect(planned.action.expectText).toBe("You just accepted");
     expect(planned.action.expectText?.toLowerCase()).toContain(CLEVER_ACCEPT_MARKER);
+    expect(planned.action.expectTimeoutMs).toBe(CLEVER_ACCEPT_SETTLE_MS);
+    expect(cleverAcceptExpectTimeoutMs({ type: "browse_extract" })).toBe(0);
   });
 
   it("does not duplicate briefing clicks the definition already stored", () => {
@@ -168,7 +184,7 @@ describe("planStep Clever accept briefing", () => {
         actions: [
           CLAIM_CLICK,
           NEXT,
-          { kind: "click_text_while_present", target: CLEVER_BRIEFING_CONTINUE },
+          CONTINUE,
           { kind: "click_text_while_present", target: CLEVER_BRIEFING_INTRO }
         ]
       }),
@@ -191,6 +207,23 @@ describe("planStep Clever accept briefing", () => {
     );
     if (!planned.ok || planned.action.kind !== "browse_action") throw new Error("expected browse");
     expect(planned.action.actions).toEqual([{ ...NEXT, value: "" }]);
+  });
+});
+
+describe("the settle migration stamps the Continue wait", () => {
+  const sql = readFileSync(
+    new URL(
+      "../supabase/migrations/20261216110515_clever_accept_wait_for_claim.sql",
+      import.meta.url
+    ),
+    "utf8"
+  );
+
+  it("uses the same wait and the same heading the planner sends", () => {
+    expect(sql).toContain(String(CLEVER_ACCEPT_SETTLE_MS));
+    expect(sql).toContain(CLEVER_ACCEPT_UNTIL_TEXT);
+    expect(sql).toContain("drop function public.patch_clever_accept_settle(jsonb)");
+    expect(sql).toContain("-- grants: none (patch_clever_accept_settle):");
   });
 });
 

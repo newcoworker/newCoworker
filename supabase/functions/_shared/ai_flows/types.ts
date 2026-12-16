@@ -478,6 +478,17 @@ export type BrowseActionItem = {
    * The primary target still uses the full appear wait.
    */
   alternateTargets?: string[];
+  /**
+   * click_text_while_present only. Wait up to this many milliseconds for the
+   * target to become clickable before the loop. 0 or absent keeps the old
+   * behavior: a missing label is an immediate zero-click success.
+   */
+  appearWithinMs?: number;
+  /**
+   * click_text_while_present only. If the page already shows this text, skip
+   * the clicks. Used so a finished claim is not asked to press Continue.
+   */
+  untilText?: string;
 };
 
 /**

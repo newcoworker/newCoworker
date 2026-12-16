@@ -28,7 +28,10 @@ import { resolveNotificationMessage } from "./extract_recovery.ts";
 import { applyStandardLeadHeader } from "./lead_alert_header.ts";
 import { classifyNotifyOwnerForBatch } from "./notify_batch.ts";
 import { withUntextableSmsNote } from "./untextable_sms.ts";
-import { withCleverAcceptBriefing } from "./clever_accept_briefing.ts";
+import {
+  cleverAcceptExpectTimeoutMs,
+  withCleverAcceptBriefing
+} from "./clever_accept_briefing.ts";
 import { emailContactKey } from "../contact_key.ts";
 import { isPlausibleEmail } from "../email_shape.ts";
 import { normalizeIanaTimezone, resolveTimezone } from "../timezone.ts";
@@ -259,6 +262,10 @@ export type BrowseActionPlanned = {
   optional?: boolean;
   /** Other controls to click when `target` is not on the page. */
   alternateTargets?: string[];
+  /** Wait this long for a while-present target before treating it as absent. */
+  appearWithinMs?: number;
+  /** Skip the while-present clicks when the page already shows this text. */
+  untilText?: string;
 };
 
 /** Hard ceiling on any wait (sleep / wait_for_reply): 30 days, in minutes. */
@@ -955,6 +962,12 @@ export type StepAction =
        * failure (and the markers above classify it), see FlowStep.expectText.
        */
       expectText?: string;
+      /**
+       * How long the render service waits for expectText, in milliseconds.
+       * Absent keeps the service default. Clever's accept GET can outlast
+       * that default while the button still says it is working.
+       */
+      expectTimeoutMs?: number;
       /** Blank-parse guard, see FlowStep (browse_action).failWhenBlank. */
       failWhenBlank?: string[];
     }
@@ -1313,12 +1326,19 @@ function renderBrowseActionItems(
         error: `browse_action: ${what} target "${a.target}" rendered an empty :has-text(), which matches every row`
       };
     }
+    const untilText = typeof a.untilText === "string" ? a.untilText.trim() : "";
+    const appearWithinMs =
+      typeof a.appearWithinMs === "number" && a.appearWithinMs > 0
+        ? Math.min(60000, Math.floor(a.appearWithinMs))
+        : 0;
     actions.push({
       kind: a.kind,
       target,
       value: a.valueTemplate ? renderTemplate(a.valueTemplate, scope).trim() : "",
       ...(a.optional === true ? { optional: true } : {}),
-      ...(alternates.length > 0 ? { alternateTargets: alternates } : {})
+      ...(alternates.length > 0 ? { alternateTargets: alternates } : {}),
+      ...(appearWithinMs > 0 ? { appearWithinMs } : {}),
+      ...(untilText ? { untilText } : {})
     });
   }
   return { ok: true, actions };
@@ -2410,6 +2430,7 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
       // itself extracts can serve as the key.
       const skipMarker = normalizeMarkerValue(step.skipWhenText);
       const continueMarker = normalizeMarkerValue(step.continueWhenText);
+      const expectTimeoutMs = cleverAcceptExpectTimeoutMs(step);
       return {
         ok: true,
         action: {
@@ -2434,6 +2455,7 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
           ...(step.expectText && step.expectText.trim()
             ? { expectText: step.expectText.trim() }
             : {}),
+          ...(expectTimeoutMs > 0 ? { expectTimeoutMs } : {}),
           ...(step.failWhenBlank && step.failWhenBlank.length > 0
             ? { failWhenBlank: step.failWhenBlank }
             : {})
