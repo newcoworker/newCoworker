@@ -79,45 +79,59 @@ export async function publishSocialEngagementReply(
   const claimed = await deps.claim(businessId, id);
   if (!claimed) return { ok: false, reason: "not_claimed" };
 
-  if (claimed.platform === "instagram" && claimed.kind === "review") {
-    await deps.release(businessId, id, "invalid_target");
-    return { ok: false, reason: "invalid_target" };
-  }
-  if (!GRAPH_PATH_ID_PATTERN.test(claimed.external_id)) {
-    await deps.release(businessId, id, "invalid_target");
-    return { ok: false, reason: "invalid_target" };
-  }
-  if (!claimed.meta_connection_id) {
-    await deps.release(businessId, id, "no_token");
-    return { ok: false, reason: "no_token" };
-  }
-  const token = await deps.loadToken(claimed.meta_connection_id);
-  if (!token) {
-    await deps.release(businessId, id, "no_token");
-    return { ok: false, reason: "no_token" };
-  }
-
+  // Everything after the claim must put the row back to pending_review if
+  // it throws. A token read that throws used to leave the row in
+  // publishing, which the owner queue does not list, and a webhook
+  // redelivery is a duplicate so it never calls publish again.
   try {
-    const sent = await deps.send({
-      businessId,
-      connectionId: claimed.meta_connection_id,
-      platform: claimed.platform,
-      kind: claimed.kind,
-      externalId: claimed.external_id,
-      pageToken: token,
-      text: claimed.draft_text
-    });
-    try {
-      await deps.markPosted(businessId, id, sent.commentId, opts.auto);
-    } catch {
-      // Graph accepted the reply. Leave the row in publishing so a second
-      // claim does not fire another comment while the id is still unstored.
-      return { ok: false, reason: "send_failed" };
+    if (claimed.platform === "instagram" && claimed.kind === "review") {
+      await deps.release(businessId, id, "invalid_target");
+      return { ok: false, reason: "invalid_target" };
     }
-    return { ok: true, alreadyPosted: false, graphReplyId: sent.commentId }; // pragma: allowlist secret
+    if (!GRAPH_PATH_ID_PATTERN.test(claimed.external_id)) {
+      await deps.release(businessId, id, "invalid_target");
+      return { ok: false, reason: "invalid_target" };
+    }
+    if (!claimed.meta_connection_id) {
+      await deps.release(businessId, id, "no_token");
+      return { ok: false, reason: "no_token" };
+    }
+    const token = await deps.loadToken(claimed.meta_connection_id);
+    if (!token) {
+      await deps.release(businessId, id, "no_token");
+      return { ok: false, reason: "no_token" };
+    }
+
+    try {
+      const sent = await deps.send({
+        businessId,
+        connectionId: claimed.meta_connection_id,
+        platform: claimed.platform,
+        kind: claimed.kind,
+        externalId: claimed.external_id,
+        pageToken: token,
+        text: claimed.draft_text
+      });
+      try {
+        await deps.markPosted(businessId, id, sent.commentId, opts.auto);
+      } catch {
+        // Graph accepted the reply. Leave the row in publishing so a second
+        // claim does not fire another comment while the id is still unstored.
+        return { ok: false, reason: "send_failed" };
+      }
+      return { ok: true, alreadyPosted: false, graphReplyId: sent.commentId }; // pragma: allowlist secret
+    } catch (err) {
+      const reason = isMetaPermissionDenied(err) ? "permission" : "send_failed";
+      await deps.release(businessId, id, clipError(err));
+      return { ok: false, reason };
+    }
   } catch (err) {
-    const reason = isMetaPermissionDenied(err) ? "permission" : "send_failed";
-    await deps.release(businessId, id, clipError(err));
-    return { ok: false, reason };
+    try {
+      await deps.release(businessId, id, clipError(err));
+    } catch {
+      // The row stays publishing only when the database will not take the
+      // release either. The caller still hears that nothing was posted.
+    }
+    return { ok: false, reason: "send_failed" };
   }
 }

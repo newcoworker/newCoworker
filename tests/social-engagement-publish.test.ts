@@ -225,6 +225,34 @@ describe("publishSocialEngagementReply", () => {
     expect(markFail.release).not.toHaveBeenCalled();
   });
 
+  it("returns the claim to the queue when loading the token throws", async () => {
+    const thrown = deps({
+      loadToken: vi.fn(async () => {
+        throw new Error("token read down");
+      })
+    });
+    await expect(publishSocialEngagementReply(BIZ, ID, { auto: false }, thrown)).resolves.toEqual({
+      ok: false,
+      reason: "send_failed"
+    });
+    expect(thrown.send).not.toHaveBeenCalled();
+    expect(thrown.release).toHaveBeenCalledWith(BIZ, ID, "token read down");
+
+    const releaseDown = deps({
+      loadToken: vi.fn(async () => null),
+      release: vi
+        .fn()
+        .mockRejectedValueOnce(new Error("release down"))
+        .mockRejectedValueOnce("release down")
+    });
+    await expect(publishSocialEngagementReply(BIZ, ID, { auto: false }, releaseDown)).resolves.toEqual({
+      ok: false,
+      reason: "send_failed"
+    });
+    expect(releaseDown.send).not.toHaveBeenCalled();
+    expect(releaseDown.release).toHaveBeenCalledTimes(2);
+  });
+
   it("stores a null Graph id when Meta omits one", async () => {
     const sent = deps({ send: vi.fn(async () => ({ commentId: null })) });
     await expect(publishSocialEngagementReply(BIZ, ID, { auto: false }, sent)).resolves.toEqual({
