@@ -1442,9 +1442,12 @@ function placeTokenFrom(raw: string): string | null {
  * Places in one clause. A longer phrase wins when it overlaps a shorter
  * one ("at the east downtown location" is one place, not also downtown).
  */
-function placesIn(sentence: string): Array<{ index: number; end: number; token: string }> {
+function placesIn(
+  sentence: string,
+  patterns: RegExp[] = [NAMED_PLACE_RE, SHORT_PLACE_RE]
+): Array<{ index: number; end: number; token: string }> {
   const found: Array<{ index: number; end: number; token: string }> = [];
-  for (const pattern of [NAMED_PLACE_RE, SHORT_PLACE_RE]) {
+  for (const pattern of patterns) {
     const re = new RegExp(pattern.source, "gi");
     let match: RegExpExecArray | null;
     while ((match = re.exec(sentence)) !== null) {
@@ -1522,18 +1525,22 @@ function hoursPlaceToken(text: string, at: number): string | null {
   const own = placesIn(clause.text);
   if (own.length === 1) return (own[0] as { token: string }).token;
   if (own.length > 1) return null;
-  // A place named before these hours wins. A later mention of another
-  // place does not replace it ("Downtown, open 9am-5pm, the north studio is nearby").
-  const earlier = placeNamedBefore(clauses, clauseIndex);
-  if (earlier) return earlier;
   const next = clauses[clauseIndex + 1];
-  // "9am-5pm, at the north studio": the place sits in the next clause
-  // and that clause has no hours of its own.
+  // "9am-5pm, at the downtown location" is an explicit attachment, so it
+  // wins over a place merely mentioned earlier. A bare later mention
+  // ("the north studio is nearby") does not.
   if (next && !clauseHasHours(next.text)) {
-    const trailing = placesIn(next.text);
-    if (trailing.length === 1) return (trailing[0] as { token: string }).token;
+    const trailing = explicitPlace(next.text);
+    if (trailing) return trailing;
   }
-  return null;
+  return placeNamedBefore(clauses, clauseIndex);
+}
+
+/** One "at" or "for" place, or null when the clause does not attach that way. */
+function explicitPlace(text: string): string | null {
+  const places = placesIn(text, [NAMED_PLACE_RE]);
+  if (places.length !== 1) return null;
+  return (places[0] as { token: string }).token;
 }
 
 /** One place in `text`, or null when it names none or more than one. */
@@ -1580,6 +1587,11 @@ function placeNamedBefore(clauses: HourClause[], clauseIndex: number): string | 
   if (clauseIndex < 2) return null;
   const lead = clauses[clauseIndex - 2] as HourClause;
   if (clauseHasHours(lead.text)) return null;
+  // A place-only clause that trails an earlier range ("9am-5pm, at the
+  // north studio, 10am-6pm, Saturday 11am-3pm") is not a lead-in for
+  // the range after that.
+  const beforeLead = clauseIndex >= 3 ? (clauses[clauseIndex - 3] as HourClause) : undefined;
+  if (beforeLead && clauseHasHours(beforeLead.text) && placesIn(beforeLead.text).length === 0) return null;
   return onePlace(lead.text);
 }
 
