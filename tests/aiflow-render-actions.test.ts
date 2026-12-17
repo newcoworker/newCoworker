@@ -16,6 +16,7 @@ import {
   waitForWhilePresentCue,
   samePortalApiHost,
   clipFailedApiBody,
+  withFailedApiBody,
   flushDiagnosticBodies,
   API_FAILURE_BODY_MAX,
   condenseError,
@@ -248,6 +249,14 @@ describe("failed portal API bodies", () => {
     expect(clipFailedApiBody(null)).toBe("");
   });
 
+  it("keeps the body when the status line already filled the cap", () => {
+    const combined = withFailedApiBody(`HTTP 400 GET ${"a".repeat(400)}`, '{"code":3}', 300);
+    expect(combined).toContain("body:");
+    expect(combined).toContain('{"code":3}');
+    expect(combined.length).toBeLessThanOrEqual(300);
+    expect(withFailedApiBody("HTTP 400 GET /accept/", "")).toBe("HTTP 400 GET /accept/");
+  });
+
   it("waits for a body read that is still in flight", async () => {
     let settled = 0;
     const diag = {
@@ -263,6 +272,30 @@ describe("failed portal API bodies", () => {
     await flushDiagnosticBodies(null);
     await flushDiagnosticBodies({});
     await flushDiagnosticBodies({ pendingBodies: [] });
+  });
+
+  it("abandons a body that never arrives and still records one that starts during the wait", async () => {
+    let second = 0;
+    const chained = {
+      pendingBodies: [
+        Promise.resolve().then(() => {
+          chained.pendingBodies.push(
+            Promise.resolve().then(() => {
+              second += 1;
+            })
+          );
+        })
+      ]
+    };
+    await flushDiagnosticBodies(chained, 200);
+    expect(second).toBe(1);
+    expect(chained.pendingBodies).toEqual([]);
+
+    const hung = { pendingBodies: [new Promise<void>(() => {})] };
+    const started = Date.now();
+    await flushDiagnosticBodies(hung, 30);
+    expect(Date.now() - started).toBeLessThan(400);
+    expect(hung.pendingBodies).toEqual([]);
   });
 });
 

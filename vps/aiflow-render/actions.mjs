@@ -105,6 +105,10 @@ export const DEBUG_CAPTURE_TIMEOUT_MS = 3000;
 
 /** How much of a failed portal API body is kept on the step error. */
 export const API_FAILURE_BODY_MAX = 180;
+/** How many body reads one render will start. The rest stay a status line. */
+export const API_FAILURE_BODY_CAP = 8;
+/** How long a render will wait for those bodies before answering anyway. */
+export const API_FAILURE_BODY_WAIT_MS = 1500;
 
 /**
  * Whether a request is on the same site as the page the browser is showing.
@@ -132,10 +136,39 @@ export function samePortalApiHost(pageUrl, requestUrl) {
   return reqHost === root || reqHost.endsWith(`.${root}`);
 }
 
-/** Wait for failed-API body reads started by the response listener. */
-export async function flushDiagnosticBodies(diag) {
+function settleWithin(promise, ms) {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    Promise.resolve(promise).then(
+      () => {
+        clearTimeout(timer);
+        resolve();
+      },
+      () => {
+        clearTimeout(timer);
+        resolve();
+      }
+    );
+  });
+}
+
+/**
+ * Wait for body reads already started. A read that is still going when the
+ * budget ends is abandoned, so a stalled body cannot hold the render until
+ * the worker times out. Reads that start during the wait are included while
+ * the budget remains. Anything left after the budget is dropped.
+ */
+export async function flushDiagnosticBodies(diag, waitMs = API_FAILURE_BODY_WAIT_MS) {
   if (!diag || !Array.isArray(diag.pendingBodies) || diag.pendingBodies.length === 0) return;
-  await Promise.all(diag.pendingBodies);
+  const budget = Number(waitMs);
+  const limit = Number.isFinite(budget) && budget > 0 ? budget : API_FAILURE_BODY_WAIT_MS;
+  const started = Date.now();
+  while (diag.pendingBodies.length > 0) {
+    const left = limit - (Date.now() - started);
+    if (left <= 0) break;
+    const batch = diag.pendingBodies.splice(0, diag.pendingBodies.length);
+    await Promise.all(batch.map((pending) => settleWithin(pending, left)));
+  }
   diag.pendingBodies = [];
 }
 
@@ -145,6 +178,19 @@ export function clipFailedApiBody(raw) {
     .replace(/\s+/g, " ")
     .trim()
     .slice(0, API_FAILURE_BODY_MAX);
+}
+
+/**
+ * Put the body on the status line and keep the body when the line is long.
+ * The status line is clipped first so ` body: ...` still fits in `max`.
+ */
+export function withFailedApiBody(statusLine, body, max = 300) {
+  const line = String(statusLine ?? "");
+  const clipped = clipFailedApiBody(body);
+  if (!clipped) return line;
+  const suffix = ` body: ${clipped}`;
+  const room = Math.max(0, max - suffix.length);
+  return `${line.slice(0, room)}${suffix}`.slice(0, max);
 }
 
 /**

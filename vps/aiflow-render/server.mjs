@@ -120,8 +120,9 @@ import {
   readHealPageText,
   recoverExpectText,
   samePortalApiHost,
-  clipFailedApiBody,
-  flushDiagnosticBodies
+  withFailedApiBody,
+  flushDiagnosticBodies,
+  API_FAILURE_BODY_CAP
 } from "./actions.mjs";
 // Same reasoning for the login form: see the Clever 2026-08-17 incident in
 // login.mjs for why the submit control needs an enabled check and a blur, and
@@ -415,8 +416,9 @@ function attachDiagnostics(page) {
   });
   page.on("response", (res) => {
     if (res.status() >= 400) {
+      const before = diag.failedRequests.length;
       push(diag.failedRequests, `HTTP ${res.status()} ${res.request().method()} ${res.url()}`);
-      noteFailedApiBody(page, diag, res);
+      if (diag.failedRequests.length > before) noteFailedApiBody(page, diag, res);
       return;
     }
     // A SCRIPT that comes back as markup is always a bug, and it is invisible
@@ -490,18 +492,17 @@ function noteFailedApiBody(page, diag, res) {
     return;
   }
   if (!samePortalApiHost(pageUrl, res.url())) return;
+  if (!Array.isArray(diag.pendingBodies)) diag.pendingBodies = [];
+  if (diag.pendingBodies.length >= API_FAILURE_BODY_CAP) return;
   const index = diag.failedRequests.length - 1;
   const pending = res
     .text()
     .then((raw) => {
-      const body = clipFailedApiBody(raw);
-      if (!body) return;
       const current = diag.failedRequests[index];
       if (typeof current !== "string" || current.includes(" body: ")) return;
-      diag.failedRequests[index] = `${current} body: ${body}`.slice(0, DIAG_TEXT_MAX);
+      diag.failedRequests[index] = withFailedApiBody(current, raw, DIAG_TEXT_MAX);
     })
     .catch(() => {});
-  if (!Array.isArray(diag.pendingBodies)) diag.pendingBodies = [];
   diag.pendingBodies.push(pending);
 }
 
