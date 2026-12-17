@@ -30,7 +30,8 @@ import { classifyNotifyOwnerForBatch } from "./notify_batch.ts";
 import { withUntextableSmsNote } from "./untextable_sms.ts";
 import {
   cleverAcceptExpectTimeoutMs,
-  withCleverAcceptBriefing
+  withCleverAcceptBriefing,
+  withCleverTakenMarkers
 } from "./clever_accept_briefing.ts";
 import { emailContactKey } from "../contact_key.ts";
 import { isPlausibleEmail } from "../email_shape.ts";
@@ -1365,7 +1366,7 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
       if (typeof url !== "string" || !url) {
         return { ok: false, error: `browse_extract: urlVar "${step.urlVar}" is not set` };
       }
-      const skipMarker = normalizeMarkerValue(step.skipWhenText);
+      const skipMarker = withCleverTakenMarkers(normalizeMarkerValue(step.skipWhenText));
       const continueMarker = normalizeMarkerValue(step.continueWhenText);
       return {
         ok: true,
@@ -2428,7 +2429,7 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
       // Pass the remember-key VAR NAME (not a resolved value): the worker reads
       // and normalizes it AFTER any same-pass extraction, so a phone this step
       // itself extracts can serve as the key.
-      const skipMarker = normalizeMarkerValue(step.skipWhenText);
+      const skipMarker = withCleverTakenMarkers(normalizeMarkerValue(step.skipWhenText));
       const continueMarker = normalizeMarkerValue(step.continueWhenText);
       const expectTimeoutMs = cleverAcceptExpectTimeoutMs(step);
       return {

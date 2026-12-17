@@ -103,6 +103,96 @@ const DEBUG_MASK_SELECTOR = "input, textarea, select, [contenteditable]";
  */
 export const DEBUG_CAPTURE_TIMEOUT_MS = 3000;
 
+/** How much of a failed portal API body is kept on the step error. */
+export const API_FAILURE_BODY_MAX = 180;
+/** How many body reads one render will start. The rest stay a status line. */
+export const API_FAILURE_BODY_CAP = 8;
+/** How long a render will wait for those bodies before answering anyway. */
+export const API_FAILURE_BODY_WAIT_MS = 1500;
+
+/**
+ * Whether a request is on the same site as the page the browser is showing.
+ * `api.listwithclever.com` matches a page on `agents.listwithclever.com`.
+ * Mapbox, LaunchDarkly, and Sentry do not. The last two hostname labels are
+ * the site: `example.co.uk` would be too wide, and these portals are not that.
+ */
+export function samePortalApiHost(pageUrl, requestUrl) {
+  let pageHost = "";
+  let reqHost = "";
+  try {
+    pageHost = new URL(String(pageUrl)).hostname.toLowerCase();
+    const req = new URL(String(requestUrl));
+    if (req.protocol !== "https:" && req.protocol !== "http:") return false;
+    reqHost = req.hostname.toLowerCase();
+  } catch {
+    return false;
+  }
+  if (!pageHost || !reqHost) return false;
+  const rootOf = (host) => {
+    const parts = host.split(".").filter(Boolean);
+    return parts.length >= 2 ? parts.slice(-2).join(".") : host;
+  };
+  const root = rootOf(pageHost);
+  return reqHost === root || reqHost.endsWith(`.${root}`);
+}
+
+function settleWithin(promise, ms) {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    Promise.resolve(promise).then(
+      () => {
+        clearTimeout(timer);
+        resolve();
+      },
+      () => {
+        clearTimeout(timer);
+        resolve();
+      }
+    );
+  });
+}
+
+/**
+ * Wait for body reads already started. A read that is still going when the
+ * budget ends is abandoned, so a stalled body cannot hold the render until
+ * the worker times out. Reads that start during the wait are included while
+ * the budget remains. Anything left after the budget is dropped.
+ */
+export async function flushDiagnosticBodies(diag, waitMs = API_FAILURE_BODY_WAIT_MS) {
+  if (!diag || !Array.isArray(diag.pendingBodies) || diag.pendingBodies.length === 0) return;
+  const budget = Number(waitMs);
+  const limit = Number.isFinite(budget) && budget > 0 ? budget : API_FAILURE_BODY_WAIT_MS;
+  const started = Date.now();
+  while (diag.pendingBodies.length > 0) {
+    const left = limit - (Date.now() - started);
+    if (left <= 0) break;
+    const batch = diag.pendingBodies.splice(0, diag.pendingBodies.length);
+    await Promise.all(batch.map((pending) => settleWithin(pending, left)));
+  }
+  diag.pendingBodies = [];
+}
+
+/** One line of a 4xx/5xx body: whitespace collapsed, then cut. */
+export function clipFailedApiBody(raw) {
+  return String(raw ?? "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, API_FAILURE_BODY_MAX);
+}
+
+/**
+ * Put the body on the status line and keep the body when the line is long.
+ * The status line is clipped first so ` body: ...` still fits in `max`.
+ */
+export function withFailedApiBody(statusLine, body, max = 300) {
+  const line = String(statusLine ?? "");
+  const clipped = clipFailedApiBody(body);
+  if (!clipped) return line;
+  const suffix = ` body: ${clipped}`;
+  const room = Math.max(0, max - suffix.length);
+  return `${line.slice(0, room)}${suffix}`.slice(0, max);
+}
+
 /**
  * JPEG of the page. `mask` adds the debug overlay and does not write styles.
  * Returns base64, or throws so the caller can treat a failed shot as null.

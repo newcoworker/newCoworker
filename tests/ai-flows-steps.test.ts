@@ -11,6 +11,7 @@ import {
   type StepScope
 } from "../supabase/functions/_shared/ai_flows/steps";
 import type { FlowStep } from "../supabase/functions/_shared/ai_flows/types";
+import { CLEVER_TAKEN_MARKERS } from "../supabase/functions/_shared/ai_flows/clever_accept_briefing";
 import { smsQuietDecision } from "../supabase/functions/_shared/ai_flows/quiet_hours";
 
 describe("planStep: send_whatsapp", () => {
@@ -953,9 +954,10 @@ describe("planStep: browse_extract", () => {
       skipWhenText: "  already been claimed  "
     };
     const r = planStep(withSkip, { vars: { lead_url: "https://rfrl.to/x" } });
-    expect(r.ok && r.action.kind === "browse" && r.action.skipWhenText).toBe(
-      "already been claimed"
-    );
+    expect(r.ok && r.action.kind === "browse" && r.action.skipWhenText).toEqual([
+      "already been claimed",
+      ...CLEVER_TAKEN_MARKERS
+    ]);
   });
   it("carries a skipWhenText array into the browse action, trimmed, shape kept", () => {
     const withSkip: FlowStep = {
@@ -968,7 +970,8 @@ describe("planStep: browse_extract", () => {
     const r = planStep(withSkip, { vars: { lead_url: "https://rfrl.to/x" } });
     expect(r.ok && r.action.kind === "browse" && r.action.skipWhenText).toEqual([
       "already been claimed",
-      "no longer available"
+      "no longer available",
+      ...CLEVER_TAKEN_MARKERS
     ]);
   });
   it("omits a skipWhenText array that is blank after trim", () => {
@@ -2859,9 +2862,10 @@ describe("planStep: browse_action skipWhenText", () => {
   it("carries a trimmed skipWhenText marker through to the action", () => {
     const step: FlowStep = { ...base, skipWhenText: "  already been claimed  " };
     const r = planStep(step, { vars: { lead_url: "https://x" } });
-    expect(r.ok && r.action.kind === "browse_action" && r.action.skipWhenText).toBe(
-      "already been claimed"
-    );
+    expect(r.ok && r.action.kind === "browse_action" && r.action.skipWhenText).toEqual([
+      "already been claimed",
+      ...CLEVER_TAKEN_MARKERS
+    ]);
   });
   it("carries a skipWhenText array through to the action, trimmed, shape kept", () => {
     const step: FlowStep = {
@@ -2871,7 +2875,8 @@ describe("planStep: browse_action skipWhenText", () => {
     const r = planStep(step, { vars: { lead_url: "https://x" } });
     expect(r.ok && r.action.kind === "browse_action" && r.action.skipWhenText).toEqual([
       "already been claimed",
-      "no longer available"
+      "no longer available",
+      ...CLEVER_TAKEN_MARKERS
     ]);
   });
   it("omits skipWhenText when unset", () => {
@@ -2915,9 +2920,10 @@ describe("planStep: browse_action continueWhenText", () => {
       continueWhenText: "you just accepted your"
     };
     const r = planStep(step, { vars: { lead_url: "https://x" } });
-    expect(r.ok && r.action.kind === "browse_action" && r.action.skipWhenText).toBe(
-      "already been claimed"
-    );
+    expect(r.ok && r.action.kind === "browse_action" && r.action.skipWhenText).toEqual([
+      "already been claimed",
+      ...CLEVER_TAKEN_MARKERS
+    ]);
     expect(r.ok && r.action.kind === "browse_action" && r.action.continueWhenText).toBe(
       "you just accepted your"
     );

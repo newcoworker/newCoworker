@@ -94,6 +94,37 @@ export function cleverAcceptExpectTimeoutMs(step: BriefingStep): number {
   return isCleverAcceptBrowse(step) ? CLEVER_ACCEPT_EXPECT_MS : 0;
 }
 
+/**
+ * Clever's accept GET answers HTTP 400 with a numeric code, and the page
+ * renders that code as a sentence. Codes 1, 3, and 4 are a lead we cannot
+ * take (expired, another agent at the brokerage, search ended). Code 2 is
+ * already covered by "already been claimed". Codes 5 and 6 are an account
+ * or a client-record problem, and those stay failures so the owner is paged.
+ *
+ * Matched as substrings, in this order, and only on a step that already
+ * treats "already been claimed" as terminal. A missing phrase is appended.
+ * A step that does not use that guard is left alone.
+ */
+export const CLEVER_TAKEN_MARKERS = [
+  "Another agent at your brokerage claimed",
+  "expired or been withdrawn",
+  "search has ended"
+] as const;
+
+export function withCleverTakenMarkers(
+  marker: string | string[] | undefined
+): string | string[] | undefined {
+  if (marker === undefined) return undefined;
+  const phrases = (Array.isArray(marker) ? marker : [marker])
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0);
+  const joined = phrases.join("\n").toLowerCase();
+  if (!joined.includes("already been claimed")) return marker;
+  const extra = CLEVER_TAKEN_MARKERS.filter((phrase) => !joined.includes(phrase.toLowerCase()));
+  if (extra.length === 0) return marker;
+  return [...phrases, ...extra];
+}
+
 function settledContinue<T extends BriefingAction>(action: T): T {
   if (!isWhile(action, CLEVER_BRIEFING_CONTINUE)) return action;
   if (

@@ -70,7 +70,7 @@ describe("the render service listens to the page", () => {
   it("returns them on SUCCESS too, not only on failures", () => {
     // The half-rendered page is the dangerous case: it returns 200 with real
     // html and missing controls. The page picker needs to be able to say so.
-    const successSites = server.match(/summarizeDiagnostics\(page\.__diag\)/g) ?? [];
+    const successSites = server.match(/diagnosticsField\(page\.__diag\)/g) ?? [];
     expect(successSites.length).toBeGreaterThanOrEqual(5);
   });
 
@@ -91,12 +91,12 @@ describe("the render service listens to the page", () => {
 
     // The credentialed SUCCESS return sits immediately above that catch.
     const authSuccess = server.slice(Math.max(0, at - 1200), at);
-    expect(authSuccess).toContain("summarizeDiagnostics(page.__diag)");
+    expect(authSuccess).toContain("diagnosticsField(page.__diag)");
     expect(authSuccess).toContain("finalUrl: page.url()");
 
     // And the credentialed FAILURE return sits immediately below it.
     const authCatch = server.slice(at, at + 1200);
-    expect(authCatch).toContain("summarizeDiagnostics(page.__diag)");
+    expect(authCatch).toContain("diagnosticsField(page.__diag)");
   });
 });
 
@@ -232,6 +232,12 @@ describe("data served as markup gets named", () => {
 
   it("accepts json and javascript as healthy", () => {
     expect(server).toMatch(/javascript\|ecmascript\|json/);
+  });
+
+  it("reads the body of a failed xhr on the portal API, then still returns", () => {
+    expect(server).toContain("noteFailedApiBody(page, diag, res)");
+    expect(server).toContain("samePortalApiHost");
+    expect(server).toContain("flushDiagnosticBodies");
   });
 
   it("returns early on a real HTTP error rather than double-reporting", () => {
