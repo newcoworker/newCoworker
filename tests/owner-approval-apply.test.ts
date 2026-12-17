@@ -35,8 +35,12 @@ function mockDb(queues: Record<string, Result[]>, writes: { table: string; op: s
   };
 }
 
-const RECENT = "2026-12-16T11:00:00.000Z";
-const FUTURE = "2026-12-17T11:00:00.000Z";
+// answerOwnerApprovalReply compares these to Date.now() and has no injected clock.
+// RECENT stays inside the 24 hour fallback window. FUTURE stays unexpired.
+const RECENT = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+const FUTURE = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+const EXPIRED_CREATED = new Date(Date.now() - 48 * 60 * 60 * 1000).toISOString();
+const EXPIRED_AT = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
 
 function flowRow(id: string, extra: Record<string, unknown> = {}) {
   return {
@@ -153,7 +157,7 @@ describe("answerOwnerApprovalReply", () => {
     expect(await answerOwnerApprovalReply({ businessId: "biz", reply: "yes", decidedBy: "dash" }, empty as never)).toBeNull();
     const expired = dbFor(
       { data: [], error: null },
-      { data: [taskRow("old", { created_at: "2026-12-01T00:00:00.000Z", expires_at: "2026-12-02T00:00:00.000Z" }), { id: "" }, { subject: "no id" }, { id: "noclock" }], error: null }
+      { data: [taskRow("old", { created_at: EXPIRED_CREATED, expires_at: EXPIRED_AT }), { id: "" }, { subject: "no id" }, { id: "noclock" }], error: null }
     );
     expect(await answerOwnerApprovalReply({ businessId: "biz", reply: "yes", decidedBy: "dash" }, expired as never)).toBeNull();
   });
@@ -186,7 +190,7 @@ describe("answerOwnerApprovalReply", () => {
     const approve = mockDb(
       {
         ai_flow_runs: [
-          { data: [flowRow("run-1"), { id: 9, updated_at: "2026-12-01T00:00:00.000Z", context: null }], error: null },
+          { data: [flowRow("run-1"), { id: 9, updated_at: EXPIRED_CREATED, context: null }], error: null },
           { data: [{ id: "run-1" }], error: null }
         ],
         owner_delegated_tasks: [{ data: [], error: null }]
