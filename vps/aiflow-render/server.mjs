@@ -118,7 +118,10 @@ import {
   dismissReferralExchangeAnnouncements,
   readInteractiveControls,
   readHealPageText,
-  recoverExpectText
+  recoverExpectText,
+  samePortalApiHost,
+  clipFailedApiBody,
+  flushDiagnosticBodies
 } from "./actions.mjs";
 // Same reasoning for the login form: see the Clever 2026-08-17 incident in
 // login.mjs for why the submit control needs an enabled check and a blur, and
@@ -413,6 +416,7 @@ function attachDiagnostics(page) {
   page.on("response", (res) => {
     if (res.status() >= 400) {
       push(diag.failedRequests, `HTTP ${res.status()} ${res.request().method()} ${res.url()}`);
+      noteFailedApiBody(page, diag, res);
       return;
     }
     // A SCRIPT that comes back as markup is always a bug, and it is invisible
@@ -453,11 +457,52 @@ function attachDiagnostics(page) {
 }
 
 /** Drop empty arrays so an untroubled page adds nothing to the response. */
-function summarizeDiagnostics(diag) {
+async function summarizeDiagnostics(diag) {
   if (!diag) return null;
+  await flushDiagnosticBodies(diag);
   const out = {};
-  for (const [k, v] of Object.entries(diag)) if (v.length > 0) out[k] = v;
+  for (const [k, v] of Object.entries(diag)) {
+    if (k === "pendingBodies" || !Array.isArray(v) || v.length === 0) continue;
+    out[k] = v;
+  }
   return Object.keys(out).length > 0 ? out : null;
+}
+
+async function diagnosticsField(diag) {
+  const summary = await summarizeDiagnostics(diag);
+  return summary ? { diagnostics: summary } : {};
+}
+
+/**
+ * A 4xx/5xx xhr or fetch on the portal's own API. The status line is already
+ * in failedRequests. The body is what says why (Clever's accept call answers
+ * 400 with a numeric code the page then renders). Third-party hosts are left
+ * as a status line: Mapbox and LaunchDarkly are not the claim.
+ */
+function noteFailedApiBody(page, diag, res) {
+  const req = res.request();
+  const kind = req.resourceType();
+  if (kind !== "xhr" && kind !== "fetch") return;
+  let pageUrl = "";
+  try {
+    pageUrl = page.url();
+  } catch {
+    return;
+  }
+  if (!samePortalApiHost(pageUrl, res.url())) return;
+  const index = diag.failedRequests.length - 1;
+  const pending = res
+    .text()
+    .then((raw) => {
+      const body = clipFailedApiBody(raw);
+      if (!body) return;
+      const current = diag.failedRequests[index];
+      if (typeof current !== "string" || current.includes(" body: ")) return;
+      diag.failedRequests[index] = `${current} body: ${body}`.slice(0, DIAG_TEXT_MAX);
+    })
+    .catch(() => {});
+  if (!Array.isArray(diag.pendingBodies)) diag.pendingBodies = [];
+  diag.pendingBodies.push(pending);
 }
 
 function attachSsrfGuard(page) {
@@ -577,7 +622,7 @@ async function loginFailedBody(page, detail, debugActions) {
   return {
     error: "login_failed",
     detail,
-    ...(summarizeDiagnostics(page.__diag) ? { diagnostics: summarizeDiagnostics(page.__diag) } : {}),
+    ...(await diagnosticsField(page.__diag)),
     finalUrl: page.url(),
     // Bounded: enough to spot "invalid password" / MFA / a bot challenge
     // without shipping a whole SPA back through the tunnel.
@@ -824,7 +869,7 @@ async function respondWithActionChecks(page, res, actions, wantShot) {
   const checks = await checkActions(page, actions);
   const screenshotBase64 = wantShot ? await captureScreenshot(page) : null;
   return res.json({
-    ...(summarizeDiagnostics(page.__diag) ? { diagnostics: summarizeDiagnostics(page.__diag) } : {}),
+    ...(await diagnosticsField(page.__diag)),
     finalUrl: page.url(),
     checks,
     ...(screenshotBase64 ? { screenshotBase64 } : {})
@@ -839,7 +884,7 @@ async function respondWithSnapshot(page, res) {
   const labels = await readInteractiveControls(page);
   const text = await readHealPageText(page);
   return res.json({
-    ...(summarizeDiagnostics(page.__diag) ? { diagnostics: summarizeDiagnostics(page.__diag) } : {}),
+    ...(await diagnosticsField(page.__diag)),
     finalUrl: page.url(),
     labels,
     text: text.slice(0, 2000)
@@ -923,7 +968,7 @@ async function respondWithActions(
     const listDebug = fe.items === 0 || fe.failed > 0;
     const debugActions = [...navigateFrames, ...(fe.captures ?? [])];
     return res.json({
-      ...(summarizeDiagnostics(page.__diag) ? { diagnostics: summarizeDiagnostics(page.__diag) } : {}),
+      ...(await diagnosticsField(page.__diag)),
       finalUrl: page.url(),
       actionsCompleted: fe.actionsCompleted,
       forEach: {
@@ -1003,7 +1048,7 @@ async function respondWithActions(
       // Why the page did not do what was asked, when we know: a blocked or
       // failing request explains a control that never appeared far better than
       // "no matching control on the page" does.
-      ...(summarizeDiagnostics(page.__diag) ? { diagnostics: summarizeDiagnostics(page.__diag) } : {}),
+      ...(await diagnosticsField(page.__diag)),
       ...(screenshotBase64 ? { screenshotBase64 } : {}),
       ...(pageSource ? { pageSource } : {}),
       ...(beforeBase64 ? { screenshotBeforeBase64: beforeBase64 } : {}),
@@ -1036,7 +1081,7 @@ async function respondWithActions(
     // returns REAL html with MISSING controls, which is indistinguishable from
     // a page that simply does not have them. The owner-facing page picker and
     // the worker both need to be able to tell those apart.
-    ...(summarizeDiagnostics(page.__diag) ? { diagnostics: summarizeDiagnostics(page.__diag) } : {}),
+    ...(await diagnosticsField(page.__diag)),
     finalUrl: page.url(),
     actionsCompleted: acted.completed,
     ...(acted.actionStartedAt ? { actionStartedAt: acted.actionStartedAt } : {}),
@@ -1253,7 +1298,7 @@ const renderHandler = async (req, res) => {
       const screenshotBase64 =
         wantScreenshot || wantDebug ? await captureScreenshot(page) : null;
       return res.json({
-        ...(summarizeDiagnostics(page.__diag) ? { diagnostics: summarizeDiagnostics(page.__diag) } : {}),
+        ...(await diagnosticsField(page.__diag)),
         finalUrl: page.url(),
         text,
         html,
@@ -1264,7 +1309,7 @@ const renderHandler = async (req, res) => {
       console.error(`[render] render_failed (unauthenticated) for ${safe}: ${String(e).slice(0, 300)}`);
       const evidence = await failureEvidence(page, { wantScreenshot, wantDebug, debugCapture });
       return res.status(200).json({
-        ...(page && summarizeDiagnostics(page.__diag) ? { diagnostics: summarizeDiagnostics(page.__diag) } : {}),
+        ...(page ? await diagnosticsField(page.__diag) : {}),
         error: "render_failed",
         detail: String(e).slice(0, 300),
         ...evidence,
@@ -1364,7 +1409,7 @@ const renderHandler = async (req, res) => {
       // The authenticated path is the one that matters most: every credentialed
       // tenant browse and the owner-facing page picker come through here, and a
       // logged-in portal is exactly where a half-rendered page looks healthy.
-      ...(summarizeDiagnostics(page.__diag) ? { diagnostics: summarizeDiagnostics(page.__diag) } : {}),
+      ...(await diagnosticsField(page.__diag)),
       finalUrl: page.url(),
       text,
       html,
@@ -1382,9 +1427,7 @@ const renderHandler = async (req, res) => {
     return res.status(200).json({
       error: "render_failed",
       detail: String(e).slice(0, 300),
-      ...(page && summarizeDiagnostics(page.__diag)
-        ? { diagnostics: summarizeDiagnostics(page.__diag) }
-        : {}),
+      ...(page ? await diagnosticsField(page.__diag) : {}),
       ...(Array.isArray(e?.debugFrames) && e.debugFrames.length ? { debugActions: e.debugFrames } : {}),
       ...evidence
     });
@@ -1428,6 +1471,7 @@ async function demoPageState(page, marks) {
   const html = (await capturePageSource(page)) ?? "";
   const text = (await readPageText(page)).slice(0, DEMO_TEXT_MAX_CHARS);
   const screenshotBase64 = await captureScreenshot(page);
+  await flushDiagnosticBodies(page.__diag);
   const fresh = sliceDiagnostics(page.__diag, marks ?? {});
   return {
     finalUrl: page.url(),

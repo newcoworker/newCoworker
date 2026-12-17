@@ -103,6 +103,50 @@ const DEBUG_MASK_SELECTOR = "input, textarea, select, [contenteditable]";
  */
 export const DEBUG_CAPTURE_TIMEOUT_MS = 3000;
 
+/** How much of a failed portal API body is kept on the step error. */
+export const API_FAILURE_BODY_MAX = 180;
+
+/**
+ * Whether a request is on the same site as the page the browser is showing.
+ * `api.listwithclever.com` matches a page on `agents.listwithclever.com`.
+ * Mapbox, LaunchDarkly, and Sentry do not. The last two hostname labels are
+ * the site: `example.co.uk` would be too wide, and these portals are not that.
+ */
+export function samePortalApiHost(pageUrl, requestUrl) {
+  let pageHost = "";
+  let reqHost = "";
+  try {
+    pageHost = new URL(String(pageUrl)).hostname.toLowerCase();
+    const req = new URL(String(requestUrl));
+    if (req.protocol !== "https:" && req.protocol !== "http:") return false;
+    reqHost = req.hostname.toLowerCase();
+  } catch {
+    return false;
+  }
+  if (!pageHost || !reqHost) return false;
+  const rootOf = (host) => {
+    const parts = host.split(".").filter(Boolean);
+    return parts.length >= 2 ? parts.slice(-2).join(".") : host;
+  };
+  const root = rootOf(pageHost);
+  return reqHost === root || reqHost.endsWith(`.${root}`);
+}
+
+/** Wait for failed-API body reads started by the response listener. */
+export async function flushDiagnosticBodies(diag) {
+  if (!diag || !Array.isArray(diag.pendingBodies) || diag.pendingBodies.length === 0) return;
+  await Promise.all(diag.pendingBodies);
+  diag.pendingBodies = [];
+}
+
+/** One line of a 4xx/5xx body: whitespace collapsed, then cut. */
+export function clipFailedApiBody(raw) {
+  return String(raw ?? "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, API_FAILURE_BODY_MAX);
+}
+
 /**
  * JPEG of the page. `mask` adds the debug overlay and does not write styles.
  * Returns base64, or throws so the caller can treat a failed shot as null.

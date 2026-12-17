@@ -47,6 +47,10 @@ export const MAX_FOREACH_ITEMS: number;
 export const DEBUG_MAX_RESPONSE_FRAMES: number;
 export const DEBUG_MAX_RESPONSE_BYTES: number;
 export const DEBUG_CAPTURE_TIMEOUT_MS: number;
+export const API_FAILURE_BODY_MAX: number;
+export function samePortalApiHost(pageUrl: unknown, requestUrl: unknown): boolean;
+export function clipFailedApiBody(raw: unknown): string;
+export function flushDiagnosticBodies(diag: { pendingBodies?: Promise<unknown>[] } | null | undefined): Promise<void>;
 export function debugPageHtml(root: unknown, maxChars: number): string;
 export function capturePageJpeg(
   page: RenderPage,

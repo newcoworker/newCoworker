@@ -9,8 +9,10 @@ import {
   CLEVER_ACCEPT_UNTIL_TEXT,
   CLEVER_BRIEFING_CONTINUE,
   CLEVER_BRIEFING_INTRO,
+  CLEVER_TAKEN_MARKERS,
   cleverAcceptExpectTimeoutMs,
-  withCleverAcceptBriefing
+  withCleverAcceptBriefing,
+  withCleverTakenMarkers
 } from "../supabase/functions/_shared/ai_flows/clever_accept_briefing";
 
 /**
@@ -227,6 +229,54 @@ describe("planStep Clever accept briefing", () => {
   });
 });
 
+describe("a taken or expired Clever lead ends the run", () => {
+  it("appends the 400 phrases onto a step that already skips a claimed lead", () => {
+    expect(withCleverTakenMarkers("already been claimed")).toEqual([
+      "already been claimed",
+      ...CLEVER_TAKEN_MARKERS
+    ]);
+    expect(withCleverTakenMarkers(["already been claimed", "   "])).toEqual([
+      "already been claimed",
+      ...CLEVER_TAKEN_MARKERS
+    ]);
+  });
+
+  it("leaves a list that already has every phrase", () => {
+    const marker = ["already been claimed", ...CLEVER_TAKEN_MARKERS];
+    expect(withCleverTakenMarkers(marker)).toBe(marker);
+  });
+
+  it("does not touch a step that is not the claimed-lead guard", () => {
+    expect(withCleverTakenMarkers(undefined)).toBeUndefined();
+    expect(withCleverTakenMarkers("no longer available")).toBe("no longer available");
+  });
+
+  it("plans the phrases on the accept step and on the details re-read", () => {
+    const accept = planStep(
+      acceptStep({ skipWhenText: ["already been claimed", "no longer available"] }),
+      SCOPE
+    );
+    if (!accept.ok || accept.action.kind !== "browse_action") throw new Error("expected browse");
+    expect(accept.action.skipWhenText).toEqual([
+      "already been claimed",
+      "no longer available",
+      ...CLEVER_TAKEN_MARKERS
+    ]);
+
+    const reread = planStep(
+      {
+        id: "read_details",
+        type: "browse_extract",
+        urlVar: "lead_url",
+        skipWhenText: "already been claimed"
+      } as FlowStep,
+      SCOPE
+    );
+    if (!reread.ok || reread.action.kind !== "browse") throw new Error("expected extract");
+    expect(reread.action.skipWhenText).toEqual(["already been claimed", ...CLEVER_TAKEN_MARKERS]);
+  });
+});
+
 describe("the settle migration stamps the Continue wait", () => {
   const sql = readFileSync(
     new URL(
@@ -241,6 +291,19 @@ describe("the settle migration stamps the Continue wait", () => {
     expect(sql).toContain(CLEVER_ACCEPT_UNTIL_TEXT);
     expect(sql).toContain("drop function public.patch_clever_accept_settle(jsonb)");
     expect(sql).toContain("-- grants: none (patch_clever_accept_settle):");
+  });
+
+  it("the taken-lead migration names the same phrases and drops the helper", () => {
+    const taken = readFileSync(
+      new URL(
+        "../supabase/migrations/20261217110258_clever_accept_taken_markers.sql",
+        import.meta.url
+      ),
+      "utf8"
+    );
+    for (const phrase of CLEVER_TAKEN_MARKERS) expect(taken).toContain(phrase);
+    expect(taken).toContain("drop function public.patch_clever_accept_taken(jsonb)");
+    expect(taken).toContain("-- grants: none (patch_clever_accept_taken):");
   });
 });
 

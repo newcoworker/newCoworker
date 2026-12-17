@@ -515,6 +515,7 @@ export function diagnosticsMarks(diag) {
   if (!diag) return {};
   const marks = {};
   for (const [key, value] of Object.entries(diag)) {
+    if (key === "pendingBodies") continue;
     marks[key] = Array.isArray(value) ? value.length : 0;
   }
   return marks;
@@ -525,7 +526,7 @@ export function sliceDiagnostics(diag, marks) {
   if (!diag) return null;
   const out = {};
   for (const [key, value] of Object.entries(diag)) {
-    if (!Array.isArray(value)) continue;
+    if (key === "pendingBodies" || !Array.isArray(value)) continue;
     const from = Number(marks?.[key] ?? 0);
     const fresh = value.slice(from);
     if (fresh.length > 0) out[key] = fresh;
