@@ -463,7 +463,7 @@ export const HOMELIGHT_LEAD_FULL_NAME_VAR = "lead_full_name";
 
 /**
  * The lead's whole name from a HomeLight contact email subject
- * ("Contact information for <First Last> — HomeLight"). The portal and the
+ * ("Contact information for <First Last>" from HomeLight). The portal and the
  * alert only ever show "First L.", and Amy wants first and last name on every
  * unclaimed alert. Returns "" unless the subject is this lead's contact email
  * and the name after the prefix starts with the lead's first name and carries
@@ -877,6 +877,25 @@ export function readContactRetryState(
  */
 export function contactBrowseFailureIsTerminal(error: string): boolean {
   return /shared AI budget/i.test(error) && /used up/i.test(error);
+}
+
+/**
+ * Whether a HomeLight contact-details browse miss should page
+ * `ai_flow_browse_heal_handoff`.
+ *
+ * The website attempt is stored first. The referral email and the retry
+ * window run after it. A miss that will be retried, or that the email
+ * fills in, is not a person page. The failure that ends the step is a
+ * spend-cap refusal: another pass would spend again. An exhausted window
+ * has its own error and does not also page a portal handoff. The run
+ * keeps going, and nobody is asked to click the missing control.
+ */
+export function homeLightContactBrowseHandoffLogsAsError(args: {
+  websiteKind: string;
+  websiteError?: string;
+}): boolean {
+  if (args.websiteKind !== "fail") return false;
+  return contactBrowseFailureIsTerminal(args.websiteError ?? "");
 }
 
 export function decideHomeLightContactRetry(input: {

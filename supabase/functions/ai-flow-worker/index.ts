@@ -286,7 +286,13 @@ import {
   isPartnerLeadClaimStep,
   sendClaimByHandAlert
 } from "../_shared/ai_flows/claim_failure_alert.ts";
-import { healsFromRenderBody, persistBrowseHeals } from "../_shared/ai_flows/browse_heal.ts";
+import {
+  browseHealHandoffTone,
+  browseHealsFromStepResult,
+  healsFromRenderBody,
+  pageDeferredBrowseHealHandoff,
+  persistBrowseHeals
+} from "../_shared/ai_flows/browse_heal.ts";
 import {
   findRecentReferralRun,
   flowReferralOptions,
@@ -322,6 +328,7 @@ import {
   HOMELIGHT_LATE_DETAILS_SENT_VAR,
   applyHomeLightListRowStreet,
   contactBrowseFailureIsTerminal,
+  homeLightContactBrowseHandoffLogsAsError,
   contactBrowseRequest,
   contactDetailsComplete,
   contactRetrySendsOwnerAlert,
@@ -8672,7 +8679,10 @@ async function runHomeLightContactDetails(
         // visible instead of overwriting attempt 0. Attempt 0 keeps the
         // default capture name the timeline and attach steps consume.
         captureVariant: retryState.attempt > 0 ? `attempt-${retryState.attempt}` : undefined,
-        homeLightFirstName: firstName
+        homeLightFirstName: firstName,
+        // This miss may still be retried, or filled from the referral email.
+        // The error-level handoff is promoted below only if the attempt dies.
+        deferHealHandoff: true // pragma: allowlist secret
       }
     );
   } catch (e) {
@@ -8680,7 +8690,23 @@ async function runHomeLightContactDetails(
     if (contactBrowseFailureIsTerminal(message)) throw e;
     website = { kind: "fail", error: message };
   }
-  if (website.kind === "fail" && contactBrowseFailureIsTerminal(website.error)) return website;
+  if (
+    website.kind === "fail" &&
+    homeLightContactBrowseHandoffLogsAsError({
+      websiteKind: website.kind,
+      websiteError: website.error
+    })
+  ) {
+    await pageDeferredBrowseHealHandoff(supabase, {
+      businessId: run.business_id,
+      flowId: run.flow_id,
+      runId: run.id,
+      stepId,
+      heals: browseHealsFromStepResult(website.result),
+      testMode: scope.testMode === true // pragma: allowlist secret
+    });
+    return website;
+  }
   if (website.kind !== "ok" && website.kind !== "fail") return website;
 
   if (website.kind === "ok" && contactDetailsComplete(scope.vars).complete) {
@@ -8809,7 +8835,16 @@ async function browseActionStep(
   scope: Scope,
   action: Extract<StepAction, { kind: "browse_action" }>,
   stepId: string,
-  opts?: { captureVariant?: string; homeLightFirstName?: string }
+  opts?: {
+    captureVariant?: string;
+    homeLightFirstName?: string;
+    /**
+     * Record a handoff heal without paging. HomeLight contact details still
+     * retries the portal and reads the referral email. Only a terminal
+     * failure of that step should page.
+     */
+    deferHealHandoff?: boolean;
+  }
 ): Promise<StepOutcome> {
   const outcome = await browseActionStepAttempt(supabase, run, index, scope, action, stepId, opts);
   if (outcome.kind !== "fail" || !action.forEachLink) return outcome;
@@ -8856,7 +8891,16 @@ async function browseActionStepAttempt(
   scope: Scope,
   action: Extract<StepAction, { kind: "browse_action" }>,
   stepId: string,
-  opts?: { captureVariant?: string; homeLightFirstName?: string }
+  opts?: {
+    captureVariant?: string;
+    homeLightFirstName?: string;
+    /**
+     * Record a handoff heal without paging. HomeLight contact details still
+     * retries the portal and reads the referral email. Only a terminal
+     * failure of that step should page.
+     */
+    deferHealHandoff?: boolean;
+  }
 ): Promise<StepOutcome> {
   const safe = normalizeBrowseUrl(action.url);
   if (!safe) return { kind: "fail", error: `browse_action: unsafe or invalid URL ${action.url}` };
@@ -9111,6 +9155,18 @@ async function browseActionStepAttempt(
           action
         );
         if (heals.length > 0) diag.heals = heals;
+        // The sidecar reports "handoff" whenever it will not click. That is
+        // not the same as "a person has to take this page". A marker the flow
+        // already handles (lead gone, goal already met, a missing control the
+        // step is allowed to skip) is telemetry. HomeLight contact details
+        // passes deferHealHandoff because this miss may still be retried or
+        // filled from the referral email. The renderer does not see those
+        // flow rules: skipWhenText lives on the step, and the email fallback
+        // runs after this response. The level is decided here.
+        const handoffTone = browseHealHandoffTone({
+          actionVerdict,
+          deferHandoff: opts?.deferHealHandoff === true // pragma: allowlist secret
+        });
         await persistBrowseHeals(supabase, {
           businessId: run.business_id,
           flowId: run.flow_id,
@@ -9118,8 +9174,9 @@ async function browseActionStepAttempt(
           stepId,
           heals,
           testMode: scope.testMode === true, // pragma: allowlist secret
+          handoffTone,
           notifyHandoff:
-            actionVerdict === "none" &&
+            handoffTone === "page" &&
             !isPartnerLeadClaimStep({
               id: stepId,
               type: "browse_action",
@@ -9627,7 +9684,10 @@ async function browseActionStepAttempt(
     stepId,
     heals,
     testMode: scope.testMode === true, // pragma: allowlist secret
-    notifyHandoff: false
+    notifyHandoff: false,
+    // A 200 means the actions finished. A handoff report on that body is
+    // not a dying step.
+    handoffTone: "handled"
   });
 
   return {

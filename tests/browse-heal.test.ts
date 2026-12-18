@@ -21,12 +21,20 @@ import {
 } from "../vps/aiflow-render/actions.mjs";
 import {
   browseHealHandoffSummary,
+  browseHealHandoffTone,
   browseHealLogMessage,
+  browseHealsFromStepResult,
   healsFromRenderBody,
   ownerHealTarget,
+  pageDeferredBrowseHealHandoff,
   persistBrowseHeals,
   type BrowseHealReport
 } from "../supabase/functions/_shared/ai_flows/browse_heal";
+import {
+  decideHomeLightContactRetry,
+  HOMELIGHT_CONTACT_RETRY_WINDOW_MS,
+  homeLightContactBrowseHandoffLogsAsError
+} from "../supabase/functions/_shared/ai_flows/homelight_contact_retry";
 
 const serverSource = readFileSync(new URL("../vps/aiflow-render/server.mjs", import.meta.url), "utf8");
 
@@ -787,5 +795,279 @@ describe("worker heal telemetry", () => {
     expect(errors.some((line) => line.some((part) => String(part).includes("db down")))).toBe(true); // pragma: allowlist secret
     expect(errors.some((line) => line.some((part) => String(part).includes("note down")))).toBe(true); // pragma: allowlist secret
     spy.mockRestore();
+  });
+});
+
+const CONTACT_MISS =
+  'browse_action: click_text "Contact Details": no matching control on the page';
+const SPEND_CAP =
+  "browse_action: the shared AI budget for this billing period is used up; extraction is paused until it resets";
+
+function captureHealDb() {
+  const rows: { table: string; row: Record<string, unknown> }[] = [];
+  return {
+    rows,
+    db: {
+      from(table: string) {
+        return {
+          insert: async (row: Record<string, unknown>) => {
+            rows.push({ table, row });
+            return { error: null };
+          }
+        };
+      }
+    }
+  };
+}
+
+function logged(rows: { table: string; row: Record<string, unknown> }[]) {
+  return rows.filter((row) => row.table === "system_logs").map((row) => row.row);
+}
+
+/**
+ * System Errors selects level = error. A sidecar handoff only means the
+ * renderer would not click. Clever already-gone leads and HomeLight contact
+ * misses that retry or fall back to email must not land there.
+ */
+describe("browse heal handoff pages only a terminal miss", () => {
+  const base = {
+    businessId: "biz-1",
+    flowId: "flow-1",
+    runId: "run-1",
+    stepId: "accept"
+  };
+
+  it("keeps a handled Clever already-gone lead off the error log", async () => {
+    expect(browseHealHandoffTone({ actionVerdict: "end_run" })).toBe("handled");
+    expect(browseHealHandoffTone({ actionVerdict: "continue_run" })).toBe("handled");
+    expect(browseHealHandoffTone({ actionVerdict: "missing_control_continue" })).toBe("handled");
+    expect(browseHealHandoffTone({ actionVerdict: "none" })).toBe("page");
+
+    const { db, rows } = captureHealDb();
+    await persistBrowseHeals(db, {
+      ...base,
+      heals: [
+        report({
+          configuredTarget: "Accept",
+          controls: [{ role: "link", name: "Open your portal" }],
+          reason: "no equivalent control is on the page"
+        })
+      ],
+      handoffTone: browseHealHandoffTone({ actionVerdict: "end_run" }),
+      notifyHandoff: true // pragma: allowlist secret
+    });
+    const [log] = logged(rows);
+    expect(log.level).toBe("info");
+    expect(log.event).toBe("ai_flow_browse_healed");
+    expect(log.message).toContain('missed "Accept"');
+    expect(log.message).toContain("already handled");
+    expect(log.message).toContain("Open your portal");
+    expect(String(log.message)).not.toContain("needs a person");
+    expect(log.payload).toMatchObject({ decision: "handoff", handoff_tone: "handled" });
+    expect(rows.some((row) => row.table === "notifications")).toBe(false);
+    expect(rows.some((row) => row.table === "browse_heal_events")).toBe(true); // pragma: allowlist secret
+  });
+
+  it("still error-logs an unhandled miss, and a claim step keeps its own alert", async () => {
+    const { db, rows } = captureHealDb();
+    await persistBrowseHeals(db, {
+      ...base,
+      heals: [report({ configuredTarget: "Accept" })],
+      notifyHandoff: true // pragma: allowlist secret
+    });
+    await persistBrowseHeals(db, {
+      ...base,
+      heals: [report({ configuredTarget: "Claim" })],
+      handoffTone: "page",
+      notifyHandoff: false
+    });
+    const logs = logged(rows);
+    expect(logs).toHaveLength(2);
+    expect(logs.every((log) => log.level === "error" && log.event === "ai_flow_browse_heal_handoff")).toBe(
+      true // pragma: allowlist secret
+    );
+    expect(String(logs[0].message)).toContain("needs a person");
+    expect(logs[0].payload).toMatchObject({ handoff_tone: "page" });
+    const notes = rows.filter((row) => row.table === "notifications");
+    expect(notes).toHaveLength(1);
+    expect(notes[0].row.summary).toEqual(logs[0].message);
+  });
+
+  it("does not error-log a HomeLight contact miss that will be retried", async () => {
+    expect(browseHealHandoffTone({ actionVerdict: "none", deferHandoff: true })).toBe("deferred"); // pragma: allowlist secret
+    expect(
+      browseHealHandoffTone({ actionVerdict: "missing_control_continue", deferHandoff: true }) // pragma: allowlist secret
+    ).toBe("deferred");
+    expect(
+      homeLightContactBrowseHandoffLogsAsError({ websiteKind: "fail", websiteError: CONTACT_MISS })
+    ).toBe(false);
+    expect(
+      decideHomeLightContactRetry({
+        nowMs: 1_000,
+        startedAtMs: 1_000,
+        attempt: 0,
+        websiteComplete: false,
+        emailComplete: false
+      }).kind
+    ).toBe("retry");
+
+    const { db, rows } = captureHealDb();
+    await persistBrowseHeals(db, {
+      ...base,
+      stepId: "contact_details_route",
+      heals: [report({ configuredTarget: "Contact Details", controls: [] })],
+      handoffTone: "deferred",
+      notifyHandoff: true // pragma: allowlist secret
+    });
+    const [log] = logged(rows);
+    expect(log.level).toBe("info");
+    expect(log.event).toBe("ai_flow_browse_healed");
+    expect(log.message).toContain('missed "Contact Details"');
+    expect(log.message).toContain("not a final failure yet");
+    expect(String(log.message)).not.toContain("Visible controls");
+    expect(String(log.message)).not.toContain("needs a person");
+    expect(log.payload).toMatchObject({ handoff_tone: "deferred" });
+    expect(rows.some((row) => row.table === "notifications")).toBe(false);
+  });
+
+  it("does not error-log a HomeLight miss the referral email fills", async () => {
+    expect(homeLightContactBrowseHandoffLogsAsError({ websiteKind: "ok", websiteError: CONTACT_MISS })).toBe(
+      false
+    );
+    expect(
+      decideHomeLightContactRetry({
+        nowMs: 5_000,
+        startedAtMs: 0,
+        attempt: 1,
+        websiteComplete: false,
+        emailComplete: true // pragma: allowlist secret
+      })
+    ).toEqual({ kind: "deliver", source: "email" });
+
+    const { db, rows } = captureHealDb();
+    await persistBrowseHeals(db, {
+      ...base,
+      stepId: "contact_details_route",
+      heals: [
+        report({
+          configuredTarget: "Contact Details",
+          controls: [{ role: "link", name: "Referrals" }]
+        })
+      ],
+      handoffTone: browseHealHandoffTone({ actionVerdict: "none", deferHandoff: true }), // pragma: allowlist secret
+      notifyHandoff: true // pragma: allowlist secret
+    });
+    const [log] = logged(rows);
+    expect(log.level).toBe("info");
+    expect(log.event).toBe("ai_flow_browse_healed");
+    expect(log.message).toContain("Referrals");
+    expect(log.message).toContain("not a final failure yet");
+    expect(rows.some((row) => row.table === "notifications")).toBe(false);
+  });
+
+  it("pages a deferred handoff only when the contact browse fails terminally", async () => {
+    expect(
+      homeLightContactBrowseHandoffLogsAsError({ websiteKind: "fail", websiteError: SPEND_CAP })
+    ).toBe(true); // pragma: allowlist secret
+    expect(homeLightContactBrowseHandoffLogsAsError({ websiteKind: "fail" })).toBe(false);
+    expect(
+      homeLightContactBrowseHandoffLogsAsError({ websiteKind: "defer", websiteError: SPEND_CAP })
+    ).toBe(false);
+
+    const heal = report({
+      configuredTarget: "Contact Details",
+      controls: [{ role: "button", name: "Referrals" }]
+    });
+    const heals = browseHealsFromStepResult({ heals: [heal], screenshot_path: "shot.jpg" });
+    expect(heals).toHaveLength(1);
+    expect(browseHealsFromStepResult(null)).toEqual([]);
+    expect(browseHealsFromStepResult(undefined)).toEqual([]);
+    expect(browseHealsFromStepResult("x")).toEqual([]);
+    expect(browseHealsFromStepResult({})).toEqual([]);
+    expect(browseHealsFromStepResult({ heals: "nope" })).toEqual([]);
+
+    const { db, rows } = captureHealDb();
+    await pageDeferredBrowseHealHandoff(db, {
+      ...base,
+      stepId: "contact_details_route",
+      heals: [report({ decision: "already_done", reason: "shown" }), heals[0]]
+    });
+    const logs = logged(rows);
+    expect(logs).toHaveLength(1);
+    expect(logs[0].level).toBe("error");
+    expect(logs[0].event).toBe("ai_flow_browse_heal_handoff");
+    expect(logs[0].message).toContain("needs a person");
+    expect(logs[0].message).toContain("Contact Details");
+    expect(logs[0].payload).toMatchObject({ decision: "handoff", handoff_tone: "page" });
+    expect(rows.some((row) => row.table === "browse_heal_events")).toBe(false);
+    expect(rows.some((row) => row.table === "notifications")).toBe(true); // pragma: allowlist secret
+
+    const quiet = captureHealDb();
+    await pageDeferredBrowseHealHandoff(quiet.db, {
+      ...base,
+      heals: [report({ decision: "retried", healedTarget: "Continue" })]
+    });
+    await pageDeferredBrowseHealHandoff(quiet.db, {
+      ...base,
+      heals: [report()],
+      testMode: true // pragma: allowlist secret
+    });
+    expect(quiet.rows).toHaveLength(0);
+  });
+
+  it("does not also page a portal handoff when the contact window is exhausted", () => {
+    expect(
+      decideHomeLightContactRetry({
+        nowMs: HOMELIGHT_CONTACT_RETRY_WINDOW_MS,
+        startedAtMs: 0,
+        attempt: 4,
+        websiteComplete: false,
+        emailComplete: false
+      }).kind
+    ).toBe("exhausted");
+    expect(
+      homeLightContactBrowseHandoffLogsAsError({ websiteKind: "fail", websiteError: CONTACT_MISS })
+    ).toBe(false);
+  });
+
+  it("records an ordinary heal without a handoff tone", async () => {
+    const { db, rows } = captureHealDb();
+    await persistBrowseHeals(db, {
+      ...base,
+      heals: [report({ decision: "already_done", applied: true, reason: "shown" })], // pragma: allowlist secret
+      notifyHandoff: false
+    });
+    const [log] = logged(rows);
+    expect(log.level).toBe("info");
+    expect(log.event).toBe("ai_flow_browse_healed");
+    expect(log.payload).not.toHaveProperty("handoff_tone");
+  });
+
+  it("defers the contact-details page in the worker until the attempt dies", () => {
+    const worker = readFileSync(
+      new URL("../supabase/functions/ai-flow-worker/index.ts", import.meta.url),
+      "utf8"
+    );
+    const contactStart = worker.indexOf("async function runHomeLightContactDetails(");
+    const contact = worker.slice(contactStart, worker.indexOf("\nasync function ", contactStart + 10));
+    expect(contactStart).toBeGreaterThan(-1);
+    expect(contact).toContain("deferHealHandoff: true"); // pragma: allowlist secret
+    const gateAt = contact.indexOf("homeLightContactBrowseHandoffLogsAsError");
+    const pageAt = contact.indexOf("pageDeferredBrowseHealHandoff");
+    const emailAt = contact.indexOf("tryHomeLightContactEmail");
+    expect(gateAt).toBeGreaterThan(-1);
+    expect(pageAt).toBeGreaterThan(gateAt);
+    expect(emailAt).toBeGreaterThan(pageAt);
+    expect(contact.indexOf("pageDeferredBrowseHealHandoff", pageAt + 1)).toBe(-1);
+
+    const attemptStart = worker.indexOf("async function browseActionStepAttempt(");
+    const attempt = worker.slice(attemptStart, worker.indexOf("\nasync function ", attemptStart + 10));
+    expect(attempt).toContain("browseHealHandoffTone");
+    expect(attempt).toContain("deferHandoff: opts?.deferHealHandoff === true"); // pragma: allowlist secret
+    expect(attempt).toContain('handoffTone === "page"');
+    expect(attempt).toContain('handoffTone: "handled"');
+    expect(attempt).not.toContain(
+      'notifyHandoff:\n            actionVerdict === "none"'
+    );
   });
 });

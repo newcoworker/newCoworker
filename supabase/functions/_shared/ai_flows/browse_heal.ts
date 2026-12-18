@@ -102,12 +102,43 @@ function ownerVisibleName(raw: string): string {
   return text;
 }
 
+/** How loud a handoff heal is allowed to be. */
+export type BrowseHealHandoffTone = "page" | "handled" | "deferred";
+
+/**
+ * A sidecar "handoff" means it will not click. It does not mean a person
+ * has to take the page.
+ *
+ * page: this browse attempt is dying on the miss.
+ * handled: the flow already accepted the page (the lead is gone, this
+ * step's goal is already met, or a missing control the step may skip).
+ * deferred: the caller may still retry or fall back. HomeLight contact
+ * details reads the referral email and parks for another portal try.
+ *
+ * deferHandoff wins over a "none" verdict, because the caller has not
+ * decided that this attempt is final.
+ */
+export function browseHealHandoffTone(args: {
+  actionVerdict: string;
+  deferHandoff?: boolean;
+}): BrowseHealHandoffTone {
+  if (args.deferHandoff) return "deferred";
+  if (args.actionVerdict === "none") return "page";
+  return "handled";
+}
+
+function visibleControlNames(heal: BrowseHealReport): string[] {
+  const seen = heal.controls
+    .map((control) => ownerVisibleName(control.name))
+    .filter((name) => name.length > 0);
+  return [...new Set(seen)].slice(0, 5);
+}
+
 /** The dashboard sentence for a heal that could not finish the step. */
 export function browseHealHandoffSummary(heal: BrowseHealReport): string {
   const target = ownerHealTarget(heal.configuredTarget);
   const suggestion = ownerVisibleName(heal.suggestionTo);
-  const seen = heal.controls.map((control) => ownerVisibleName(control.name)).filter((name) => name.length > 0);
-  const unique = [...new Set(seen)].slice(0, 5);
+  const unique = visibleControlNames(heal);
   let line = `A portal step needs a person. The page no longer has "${target}".`;
   if (suggestion) {
     line += ` A possible replacement is "${suggestion}", and it was not clicked.`;
@@ -116,8 +147,27 @@ export function browseHealHandoffSummary(heal: BrowseHealReport): string {
   return line.slice(0, 500);
 }
 
+/**
+ * Info-level sentence for a handoff the flow already absorbed, or that a
+ * later retry may still absorb. It keeps the visible controls and does not
+ * say a person is needed.
+ */
+function nonPagingHandoffMessage(heal: BrowseHealReport, tone: "handled" | "deferred"): string {
+  const target = ownerHealTarget(heal.configuredTarget);
+  const unique = visibleControlNames(heal);
+  const controls = unique.length > 0 ? ` Visible controls: ${unique.join(", ")}.` : "";
+  const line =
+    tone === "handled"
+      ? `A portal step missed "${target}", and the flow already handled that page.${controls}`
+      : `A portal step missed "${target}" on this attempt. It is not a final failure yet.${controls}`;
+  return line.slice(0, 500);
+}
+
 /** One log line for a heal report. */
-export function browseHealLogMessage(heal: BrowseHealReport): string {
+export function browseHealLogMessage(
+  heal: BrowseHealReport,
+  tone: BrowseHealHandoffTone = "page"
+): string {
   if (heal.decision === "already_done") {
     const why = heal.reason.trim() || "already done";
     return `browse heal: the page already showed the outcome (${why})`;
@@ -125,6 +175,7 @@ export function browseHealLogMessage(heal: BrowseHealReport): string {
   if (heal.decision === "retried") {
     return `browse heal: continued with "${ownerHealTarget(heal.healedTarget)}" after the configured control was missing`;
   }
+  if (tone === "handled" || tone === "deferred") return nonPagingHandoffMessage(heal, tone);
   return browseHealHandoffSummary(heal);
 }
 
@@ -143,10 +194,56 @@ export type PersistBrowseHealsArgs = {
   testMode?: boolean;
   /** Dashboard note for a handoff. Claim steps keep their own alert. */
   notifyHandoff?: boolean;
+  /**
+   * page (the default) is an operator error: this attempt is dying and a
+   * person has to take the portal. handled and deferred stay at info, under
+   * the ordinary heal event, so a finished run does not land on System Errors.
+   */
+  handoffTone?: BrowseHealHandoffTone;
+  /** A later page of a deferred handoff must not insert the event row twice. */
+  skipEventInsert?: boolean;
 };
+
+/** Heal reports already attached to a browse step result. Malformed entries are dropped. */
+export function browseHealsFromStepResult(result: unknown): BrowseHealReport[] {
+  if (!result || typeof result !== "object") return [];
+  return healsFromRenderBody(result);
+}
+
+/**
+ * Page a handoff that was stored quietly because the caller might still
+ * recover. Does not insert another browse_heal_events row.
+ */
+export async function pageDeferredBrowseHealHandoff(
+  db: HealInsert,
+  args: {
+    businessId: string;
+    flowId: string;
+    runId: string;
+    stepId: string;
+    heals: BrowseHealReport[];
+    testMode?: boolean;
+  }
+): Promise<void> {
+  const handoffs = args.heals.filter((heal) => heal.decision === "handoff");
+  if (handoffs.length === 0) return;
+  await persistBrowseHeals(db, {
+    businessId: args.businessId,
+    flowId: args.flowId,
+    runId: args.runId,
+    stepId: args.stepId,
+    heals: handoffs,
+    testMode: args.testMode,
+    notifyHandoff: true, // pragma: allowlist secret
+    handoffTone: "page",
+    skipEventInsert: true // pragma: allowlist secret
+  });
+}
 
 /**
  * Store each heal and, when asked, leave a dashboard note for a handoff.
+ * An error-level `ai_flow_browse_heal_handoff` is only for a handoff whose
+ * tone is page. A handled or deferred miss is info telemetry.
  * Never throws: bookkeeping must not fail a browse that already finished,
  * and it must not hide the original page error either.
  */
@@ -154,12 +251,15 @@ export async function persistBrowseHeals(db: HealInsert, args: PersistBrowseHeal
   if (args.testMode) return;
   if (!args.businessId || args.heals.length === 0) return;
   for (const heal of args.heals) {
+    const tone: BrowseHealHandoffTone =
+      heal.decision === "handoff" ? (args.handoffTone ?? "page") : "page";
+    const paging = heal.decision === "handoff" && tone === "page";
     await systemLog(db, {
       businessId: args.businessId,
       source: "aiflow",
-      level: heal.decision === "handoff" ? "error" : "info",
-      event: heal.decision === "handoff" ? "ai_flow_browse_heal_handoff" : "ai_flow_browse_healed",
-      message: browseHealLogMessage(heal),
+      level: paging ? "error" : "info",
+      event: paging ? "ai_flow_browse_heal_handoff" : "ai_flow_browse_healed",
+      message: browseHealLogMessage(heal, tone),
       payload: {
         run_id: args.runId,
         flow_id: args.flowId,
@@ -170,9 +270,11 @@ export async function persistBrowseHeals(db: HealInsert, args: PersistBrowseHeal
         healed_target: heal.healedTarget.slice(0, 200),
         confidence: heal.confidence,
         destructive: heal.destructive,
-        applied: heal.applied
+        applied: heal.applied,
+        ...(heal.decision === "handoff" ? { handoff_tone: tone } : {})
       }
     });
+    if (args.skipEventInsert) continue;
     try {
       const inserted = await db.from("browse_heal_events").insert({
         business_id: args.businessId,
@@ -194,6 +296,7 @@ export async function persistBrowseHeals(db: HealInsert, args: PersistBrowseHeal
       console.error("browse_heal_events insert", err);
     }
   }
+  if (args.handoffTone === "handled" || args.handoffTone === "deferred") return;
   if (!args.notifyHandoff) return;
   const handoff = [...args.heals].reverse().find((heal) => heal.decision === "handoff");
   if (!handoff) return;
