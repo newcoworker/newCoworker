@@ -1054,11 +1054,15 @@ describe("browse heal handoff pages only a terminal miss", () => {
     expect(contact).toContain("deferHealHandoff: true"); // pragma: allowlist secret
     const gateAt = contact.indexOf("homeLightContactBrowseHandoffLogsAsError");
     const pageAt = contact.indexOf("pageDeferredBrowseHealHandoff");
-    const emailAt = contact.indexOf("tryHomeLightContactEmail");
+    const emailAt = contact.indexOf("await tryHomeLightContactEmail");
+    const emailPageAt = contact.indexOf("pageDeferredBrowseHealHandoff", emailAt);
     expect(gateAt).toBeGreaterThan(-1);
     expect(pageAt).toBeGreaterThan(gateAt);
     expect(emailAt).toBeGreaterThan(pageAt);
-    expect(contact.indexOf("pageDeferredBrowseHealHandoff", pageAt + 1)).toBe(-1);
+    expect(emailPageAt).toBeGreaterThan(emailAt);
+    expect(contact.indexOf("pageDeferredBrowseHealHandoff", emailPageAt + 1)).toBe(-1);
+    const emailCatch = contact.slice(emailAt, emailPageAt);
+    expect(emailCatch).toContain("homeLightContactBrowseHandoffLogsAsError");
 
     const attemptStart = worker.indexOf("async function browseActionStepAttempt(");
     const attempt = worker.slice(attemptStart, worker.indexOf("\nasync function ", attemptStart + 10));
@@ -1069,5 +1073,12 @@ describe("browse heal handoff pages only a terminal miss", () => {
     expect(attempt).not.toContain(
       'notifyHandoff:\n            actionVerdict === "none"'
     );
+    const capAt = attempt.indexOf("if (e instanceof SpendCapError)");
+    const cap = attempt.slice(capAt, attempt.indexOf("throw e;", capAt));
+    expect(capAt).toBeGreaterThan(-1);
+    expect(cap).toContain("healsFromRenderBody(body)");
+    expect(cap).toContain("persistBrowseHeals");
+    expect(cap).toContain("diag.heals = capHeals");
+    expect(cap).toContain("deferHealHandoff");
   });
 });

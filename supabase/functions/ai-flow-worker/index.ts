@@ -8714,7 +8714,30 @@ async function runHomeLightContactDetails(
     return website;
   }
 
-  await tryHomeLightContactEmail(supabase, run, scope);
+  try {
+    await tryHomeLightContactEmail(supabase, run, scope);
+  } catch (e) {
+    // The website miss was stored quietly because this step might still
+    // recover. A spend-cap refusal from the referral email ends the step,
+    // so that handoff has to page before the error leaves.
+    const message = e instanceof Error ? e.message : String(e);
+    if (
+      homeLightContactBrowseHandoffLogsAsError({
+        websiteKind: "fail",
+        websiteError: message
+      })
+    ) {
+      await pageDeferredBrowseHealHandoff(supabase, {
+        businessId: run.business_id,
+        flowId: run.flow_id,
+        runId: run.id,
+        stepId,
+        heals: browseHealsFromStepResult(website.result),
+        testMode: scope.testMode === true // pragma: allowlist secret
+      });
+    }
+    throw e;
+  }
   if (contactDetailsComplete(scope.vars).complete) {
     clearHomeLightContactRetry(scope);
     appendActionTaken(scope, "HomeLight contact details came from the referral email");
@@ -9538,9 +9561,35 @@ async function browseActionStepAttempt(
       // Carry the after-action screenshot captured above onto the failed step so
       // a cap hit mid-extraction still shows the page in the investigate view.
       if (e instanceof SpendCapError) {
+        // The actions already finished, so a heal on this body has not been
+        // stored yet (that write sits below the extraction). Keep it on the
+        // failed step. A deferred caller (HomeLight contact details) still
+        // promotes a handoff to an error only because this failure is terminal.
+        const capHeals = healsFromRenderBody(body);
+        const capTone = browseHealHandoffTone({
+          actionVerdict: "none",
+          deferHandoff: opts?.deferHealHandoff === true // pragma: allowlist secret
+        });
+        await persistBrowseHeals(supabase, {
+          businessId: run.business_id,
+          flowId: run.flow_id,
+          runId: run.id,
+          stepId,
+          heals: capHeals,
+          testMode: scope.testMode === true, // pragma: allowlist secret
+          handoffTone: capTone,
+          notifyHandoff:
+            capTone === "page" &&
+            !isPartnerLeadClaimStep({
+              id: stepId,
+              type: "browse_action",
+              actions: action.actions
+            })
+        });
         const diag: Record<string, unknown> = {};
         if (screenshotPath) diag.screenshot_path = screenshotPath;
         if (sourcePath) diag.source_path = sourcePath;
+        if (capHeals.length > 0) diag.heals = capHeals;
         return {
           kind: "fail",
           error: `browse_action: ${e.message}`,
