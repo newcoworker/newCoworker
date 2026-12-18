@@ -1,0 +1,270 @@
+/**
+ * Backstop for flow-suppressed inbound SMS: never silently swallow a
+ * customer or lead text with zero reply and zero team alert.
+ *
+ * When a suppressing AiFlow owns the turn, the webhook records the owning
+ * run ids on the job (suppressing_run_ids) and stamps the decision final.
+ * The owning run is then responsible for replying to the lead or notifying
+ * or routing the team. Runs fail, park, get canceled, or finish without a
+ * send step, and before this sweep that text simply vanished.
+ *
+ * The sms-inbound-worker runs this sweep on every tick. For each suppressed
+ * job past the grace window it checks the evidence:
+ *
+ *   - an sms_outbound_log row from an owning run to the lead (lead replied);
+ *   - an sms_outbound_log row from an owning run to anyone else, an agent
+ *     offer or owner notify (team routed);
+ *   - a delivered notifications row stamped with an owning run id, or with
+ *     this job id (team alerted, including a prior backstop alert).
+ *
+ * Evidence means handled: stamp suppressed_backstop_at and move on, an
+ * intentional suppression that already replied or alerted is unaffected.
+ * No evidence while an owning run is still nonterminal means wait, up to
+ * the max wait: a queued or parked run may still act. No evidence after
+ * that (terminal, missing, or timed-out runs, or no owner recorded at all
+ * on a fallback-closed row) means alert the team with the lead's message.
+ * A team alert is chosen over releasing a default coworker reply: a late
+ * automated reply can double-text if the flow acts after all, while a
+ * human with the lead's exact words can always decide.
+ *
+ * The marker is claimed before the alert so concurrent sweeps cannot both
+ * page. A failed alert releases the claim, so the next sweep retries.
+ * Telemetry sms_suppressed_unhandled_backstop records every alert sent.
+ *
+ * IO is injected (the _shared convention): the worker owns the queries,
+ * residency routing, and the notifications POST, this module owns the
+ * decision and the sweep order, so both are unit-tested at 100%.
+ */
+
+/** Grace after the suppress decision before the sweep judges a row. */
+export const SMS_SUPPRESSED_BACKSTOP_GRACE_MS = 15 * 60_000;
+
+/** Longest a nonterminal owning run can hold off the team alert. */
+export const SMS_SUPPRESSED_BACKSTOP_MAX_WAIT_MS = 60 * 60_000;
+
+/** coworker_logs-shaped task_type routed through the notifications function. */
+export const SMS_SUPPRESSED_BACKSTOP_TASK_TYPE = "sms_suppressed_unhandled";
+
+/** Telemetry event recorded for every backstop team alert sent. */
+export const SMS_SUPPRESSED_BACKSTOP_TELEMETRY = "sms_suppressed_unhandled_backstop";
+
+/** Run statuses that may still reply or route, so the sweep waits. */
+export const SMS_SUPPRESSED_BACKSTOP_ACTIVE_RUN_STATUSES: ReadonlySet<string> = new Set([
+  "queued",
+  "running",
+  "awaiting_approval",
+  "awaiting_agent",
+  "awaiting_reply",
+  "awaiting_call"
+]);
+
+export type SuppressedSmsCandidate = {
+  id: string;
+  businessId: string;
+  customerE164: string | null;
+  /** The lead's inbound text, carried into the team alert. */
+  inboundText: string;
+  createdAt: string;
+  replyDecisionFinalAt: string | null;
+  /**
+   * Owning runs. Null means suppression was not a flow decision; such a
+   * row is only a candidate when the decision never went final (the
+   * 60 second fallback claim closed it suppressed).
+   */
+  suppressingRunIds: string[] | null;
+  status: string;
+  lastError: string | null;
+};
+
+export type SuppressedSmsEvidence = {
+  /** An owning run sent an SMS to the lead after this text arrived. */
+  leadReplied: boolean;
+  /** The team was notified or routed for this text or an owning run. */
+  teamAlerted: boolean;
+  /** Current statuses of the owning runs that still exist. */
+  runStatuses: readonly string[];
+};
+
+export type SuppressedSmsBackstopDecision = {
+  action: "wait" | "handled" | "alert";
+  reason:
+    | "lead_replied"
+    | "team_alerted"
+    | "grace"
+    | "run_active"
+    | "run_terminal"
+    | "run_active_timeout"
+    | "no_owner_recorded";
+};
+
+/**
+ * Whether a row is the sweep's business at all: a flow-suppressed job the
+ * worker closed (done, suppressed_by_ai_flow) or has not claimed yet
+ * (pending), where either a flow decision recorded its owners or the
+ * decision never went final. Terminal-by-design suppressions (Safe Mode,
+ * duplicate, explicit stop: final decision, no owner array) are excluded.
+ */
+export function isSuppressedBackstopCandidate(candidate: SuppressedSmsCandidate): boolean {
+  const closedSuppressed =
+    candidate.status === "done" && candidate.lastError === "suppressed_by_ai_flow";
+  if (!closedSuppressed && candidate.status !== "pending") return false;
+  return candidate.suppressingRunIds !== null || candidate.replyDecisionFinalAt === null;
+}
+
+/**
+ * Pure decision for one candidate. Age is measured from the decision stamp
+ * when there is one, else from insert (a fallback-closed row). An
+ * unparseable stamp ages as infinity, which alerts: silence is the failure
+ * this sweep exists to prevent, a stray alert is not.
+ */
+export function decideSuppressedSmsBackstop(
+  candidate: SuppressedSmsCandidate,
+  evidence: SuppressedSmsEvidence,
+  nowMs: number
+): SuppressedSmsBackstopDecision {
+  if (evidence.leadReplied) return { action: "handled", reason: "lead_replied" };
+  if (evidence.teamAlerted) return { action: "handled", reason: "team_alerted" };
+
+  const anchorMs = Date.parse(candidate.replyDecisionFinalAt ?? candidate.createdAt);
+  const ageMs = nowMs - anchorMs;
+  if (ageMs < SMS_SUPPRESSED_BACKSTOP_GRACE_MS) return { action: "wait", reason: "grace" };
+
+  const runActive = evidence.runStatuses.some((status) =>
+    SMS_SUPPRESSED_BACKSTOP_ACTIVE_RUN_STATUSES.has(status)
+  );
+  if (runActive && ageMs < SMS_SUPPRESSED_BACKSTOP_MAX_WAIT_MS) {
+    return { action: "wait", reason: "run_active" };
+  }
+  if (runActive) return { action: "alert", reason: "run_active_timeout" };
+  if (!candidate.suppressingRunIds || candidate.suppressingRunIds.length === 0) {
+    return { action: "alert", reason: "no_owner_recorded" };
+  }
+  return { action: "alert", reason: "run_terminal" };
+}
+
+export type SuppressedSmsBackstopDeps = {
+  listCandidates: () => Promise<SuppressedSmsCandidate[]>;
+  loadEvidence: (candidate: SuppressedSmsCandidate) => Promise<SuppressedSmsEvidence>;
+  /**
+   * Stamp suppressed_backstop_at if it is still null. True when this sweep
+   * won the claim, false when another sweep already handled the row.
+   */
+  claimMarker: (candidate: SuppressedSmsCandidate, claimedAtIso: string) => Promise<boolean>;
+  /** Undo a marker claim after a failed alert, so the next sweep retries. */
+  releaseMarker: (candidate: SuppressedSmsCandidate, claimedAtIso: string) => Promise<void>;
+  /** Page the team with the lead's message. True only when delivered. */
+  sendTeamAlert: (
+    candidate: SuppressedSmsCandidate,
+    decision: SuppressedSmsBackstopDecision
+  ) => Promise<boolean>;
+  recordTelemetry: (eventType: string, payload: Record<string, unknown>) => Promise<void>;
+  nowMs?: number;
+};
+
+export type SuppressedSmsBackstopSummary = {
+  checked: number;
+  handled: number;
+  alerted: number;
+  waiting: number;
+  skipped: number;
+  failed: number;
+};
+
+/**
+ * One sweep pass. Never throws: a listing failure is a failed pass, and a
+ * per-row failure (evidence, marker, alert) never stops the rows behind
+ * it or the worker tick that called the sweep.
+ */
+export async function sweepSuppressedSmsBackstop(
+  deps: SuppressedSmsBackstopDeps
+): Promise<SuppressedSmsBackstopSummary> {
+  const summary: SuppressedSmsBackstopSummary = {
+    checked: 0,
+    handled: 0,
+    alerted: 0,
+    waiting: 0,
+    skipped: 0,
+    failed: 0
+  };
+  const nowMs = deps.nowMs ?? Date.now();
+
+  let candidates: SuppressedSmsCandidate[];
+  try {
+    candidates = await deps.listCandidates();
+  } catch (e) {
+    console.error("sms suppressed backstop list", e);
+    summary.failed += 1;
+    return summary;
+  }
+
+  for (const candidate of candidates) {
+    summary.checked += 1;
+    if (!isSuppressedBackstopCandidate(candidate)) {
+      summary.skipped += 1;
+      continue;
+    }
+
+    let evidence: SuppressedSmsEvidence;
+    try {
+      evidence = await deps.loadEvidence(candidate);
+    } catch (e) {
+      // Unknown evidence alerts rather than swallows. The decision still
+      // honors the grace window, so a transient read failure right after
+      // suppression does not page anyone.
+      console.error("sms suppressed backstop evidence", candidate.id, e);
+      evidence = { leadReplied: false, teamAlerted: false, runStatuses: [] };
+    }
+
+    const decision = decideSuppressedSmsBackstop(candidate, evidence, nowMs);
+    if (decision.action === "wait") {
+      summary.waiting += 1;
+      continue;
+    }
+
+    const claimedAtIso = new Date(nowMs).toISOString();
+    let claimed: boolean;
+    try {
+      claimed = await deps.claimMarker(candidate, claimedAtIso);
+    } catch (e) {
+      console.error("sms suppressed backstop marker claim", candidate.id, e);
+      summary.failed += 1;
+      continue;
+    }
+    if (!claimed) {
+      summary.skipped += 1;
+      continue;
+    }
+
+    if (decision.action === "handled") {
+      summary.handled += 1;
+      continue;
+    }
+
+    let delivered = false;
+    try {
+      delivered = await deps.sendTeamAlert(candidate, decision);
+    } catch (e) {
+      console.error("sms suppressed backstop alert", candidate.id, e);
+    }
+    if (!delivered) {
+      try {
+        await deps.releaseMarker(candidate, claimedAtIso);
+      } catch (e) {
+        console.error("sms suppressed backstop marker release", candidate.id, e);
+      }
+      summary.failed += 1;
+      continue;
+    }
+
+    summary.alerted += 1;
+    await deps.recordTelemetry(SMS_SUPPRESSED_BACKSTOP_TELEMETRY, {
+      business_id: candidate.businessId,
+      job_id: candidate.id,
+      customer_e164: candidate.customerE164,
+      suppressing_run_ids: candidate.suppressingRunIds ?? [],
+      reason: decision.reason
+    });
+  }
+
+  return summary;
+}

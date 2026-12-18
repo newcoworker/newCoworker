@@ -82,6 +82,13 @@ import {
 import { escalateToHuman } from "../_shared/needs_human.ts";
 import { sendCustomerReplyAlert } from "../_shared/customer_reply_alert.ts";
 import {
+  SMS_SUPPRESSED_BACKSTOP_GRACE_MS,
+  SMS_SUPPRESSED_BACKSTOP_TASK_TYPE,
+  sweepSuppressedSmsBackstop,
+  type SuppressedSmsCandidate,
+  type SuppressedSmsEvidence
+} from "../_shared/sms_suppressed_backstop.ts";
+import {
   applyDoNotContact,
   ensureStopIsDoNotContact,
   matchesExplicitStopRequest,
@@ -909,6 +916,13 @@ type JobRow = {
   rowboat_reply_cached?: string | null;
   /** Set by the AiFlow trigger hook: skip the normal Coworker reply for this job. */
   suppress_reply?: boolean | null;
+  /** When the webhook's reply decision went final. Null on a fallback claim. */
+  reply_decision_final_at?: string | null;
+  /** AiFlow runs that own a suppressed turn. Null when not a flow decision. */
+  suppressing_run_ids?: string[] | null;
+  /** Backstop marker, stamped once the suppressed sweep handled the row. */
+  suppressed_backstop_at?: string | null;
+  customer_e164?: string | null;
   /**
    * Set by telnyx-sms-inbound when the sender is the owner or a roster team
    * member. Drives the internal-assistant persona (no lead intake, no customer
@@ -1284,6 +1298,280 @@ async function reportAgreedCallback(args: {
   );
 }
 
+/**
+ * Suppressed-reply backstop IO (decision logic in
+ * ../_shared/sms_suppressed_backstop.ts). Runs before the claim on every
+ * tick: a flow-suppressed text whose owning run neither replied to the
+ * lead nor notified or routed the team pages the team with the lead's
+ * message instead of vanishing. Candidate rows are the worker-closed
+ * suppressed jobs plus still-pending suppressed jobs, past the grace
+ * window, with a flow owner recorded or a decision that never went final.
+ * Terminal-by-design suppressions (final decision, no owner array) are
+ * filtered out in the query and again in the sweep.
+ */
+async function runSuppressedSmsBackstopSweep(
+  supabase: SupabaseClient<any, any, any>,
+  supabaseUrl: string,
+  serviceKey: string
+) {
+  const nowMs = Date.now();
+  const cutoffIso = new Date(nowMs - SMS_SUPPRESSED_BACKSTOP_GRACE_MS).toISOString();
+
+  const listCandidates = async (): Promise<SuppressedSmsCandidate[]> => {
+    const baseQuery = () =>
+      supabase
+        .from("sms_inbound_jobs")
+        .select(
+          "id, business_id, customer_e164, payload, created_at, " +
+            "reply_decision_final_at, suppressing_run_ids, status, last_error"
+        )
+        .eq("suppress_reply", true)
+        .is("staff_kind", null)
+        .is("suppressed_backstop_at", null)
+        .is("deleted_at", null)
+        .lte("created_at", cutoffIso)
+        .or("suppressing_run_ids.not.is.null,reply_decision_final_at.is.null")
+        .order("created_at", { ascending: true })
+        .limit(10);
+    const [doneRes, pendingRes] = await Promise.all([
+      baseQuery().eq("status", "done").eq("last_error", "suppressed_by_ai_flow"),
+      baseQuery().eq("status", "pending")
+    ]);
+    if (doneRes.error) throw new Error(`backstop candidates done: ${doneRes.error.message}`);
+    if (pendingRes.error) {
+      throw new Error(`backstop candidates pending: ${pendingRes.error.message}`);
+    }
+    const rows = [...(doneRes.data ?? []), ...(pendingRes.data ?? [])] as Array<{
+      id: string;
+      business_id: string;
+      customer_e164: string | null;
+      payload: Record<string, unknown>;
+      created_at: string;
+      reply_decision_final_at: string | null;
+      suppressing_run_ids: string[] | null;
+      status: string;
+      last_error: string | null;
+    }>;
+    const seen = new Set<string>();
+    const candidates: SuppressedSmsCandidate[] = [];
+    for (const row of rows) {
+      if (seen.has(row.id)) continue;
+      seen.add(row.id);
+      const envelope = row.payload as { data?: { payload?: Record<string, unknown> } };
+      const inner = envelope?.data?.payload ?? {};
+      candidates.push({
+        id: row.id,
+        businessId: row.business_id,
+        customerE164:
+          row.customer_e164 ?? normalizeE164(telnyxMessagingPhoneString(inner, "from")),
+        inboundText: inboundSmsBody(inner),
+        createdAt: row.created_at,
+        replyDecisionFinalAt: row.reply_decision_final_at,
+        suppressingRunIds: row.suppressing_run_ids,
+        status: row.status,
+        lastError: row.last_error
+      });
+    }
+    return candidates;
+  };
+
+  const loadEvidence = async (
+    candidate: SuppressedSmsCandidate
+  ): Promise<SuppressedSmsEvidence> => {
+    const runIds = candidate.suppressingRunIds ?? [];
+    let runStatuses: string[] = [];
+    let leadReplied = false;
+    let teamAlerted = false;
+
+    if (runIds.length > 0) {
+      const { data: runs, error: runsErr } = await supabase
+        .from("ai_flow_runs")
+        .select("status")
+        .eq("business_id", candidate.businessId)
+        .in("id", runIds);
+      if (runsErr) throw new Error(`backstop run lookup: ${runsErr.message}`);
+      runStatuses = ((runs ?? []) as Array<{ status?: unknown }>).map((r) =>
+        typeof r.status === "string" ? r.status : ""
+      );
+
+      // Owning-run sends: to the lead is a reply, to anyone else is an
+      // agent offer or owner notify, which is the team being routed.
+      // sms_outbound_log is residency-moved, so a vps tenant reads the box.
+      type OutboundRow = { to_e164?: unknown };
+      let outboundRows: OutboundRow[] | null;
+      if (await edgeIsVpsReadMode(supabase, candidate.businessId)) {
+        outboundRows = await edgeReadMovedRowsOrNull<OutboundRow>(
+          supabase,
+          candidate.businessId,
+          {
+            table: "sms_outbound_log",
+            columns: ["to_e164", "run_id", "source", "created_at"],
+            filters: [
+              { column: "business_id", op: "eq", value: candidate.businessId },
+              { column: "run_id", op: "in", value: runIds },
+              { column: "created_at", op: "gte", value: candidate.createdAt },
+              { column: "deleted_at", op: "is", value: null }
+            ],
+            limit: 50
+          }
+        );
+      } else {
+        const { data, error } = await supabase
+          .from("sms_outbound_log")
+          .select("to_e164, run_id, source, created_at")
+          .eq("business_id", candidate.businessId)
+          .in("run_id", runIds)
+          .gte("created_at", candidate.createdAt)
+          .is("deleted_at", null)
+          .limit(50);
+        if (error) throw new Error(`backstop outbound lookup: ${error.message}`);
+        outboundRows = (data ?? []) as OutboundRow[];
+      }
+      if (outboundRows === null) {
+        throw new Error("backstop outbound lookup: tenant box unreachable");
+      }
+      for (const row of outboundRows) {
+        if (typeof row.to_e164 !== "string" || row.to_e164.length === 0) continue;
+        if (candidate.customerE164 && row.to_e164 === candidate.customerE164) {
+          leadReplied = true;
+        } else {
+          teamAlerted = true;
+        }
+      }
+    }
+
+    // Delivered team alerts stamped with an owning run (AiFlow failure,
+    // owner-notify fallback) or with this job (customer-reply alert, a
+    // prior backstop alert). notifications is residency-moved too; the box
+    // grammar has no JSON-path filter, so that arm reads the window and
+    // matches payloads here.
+    if (await edgeIsVpsReadMode(supabase, candidate.businessId)) {
+      const rows = await edgeReadMovedRowsOrNull<{ payload?: unknown }>(
+        supabase,
+        candidate.businessId,
+        {
+          table: "notifications",
+          columns: ["payload", "status", "created_at"],
+          filters: [
+            { column: "business_id", op: "eq", value: candidate.businessId },
+            { column: "status", op: "eq", value: "sent" },
+            { column: "created_at", op: "gte", value: candidate.createdAt }
+          ],
+          limit: 100
+        }
+      );
+      if (rows === null) {
+        throw new Error("backstop notifications lookup: tenant box unreachable");
+      }
+      for (const row of rows) {
+        const payload =
+          row.payload && typeof row.payload === "object"
+            ? (row.payload as Record<string, unknown>)
+            : {};
+        if (payload.jobId === candidate.id) teamAlerted = true;
+        if (typeof payload.runId === "string" && runIds.includes(payload.runId)) {
+          teamAlerted = true;
+        }
+      }
+    } else {
+      const { data: byJob, error: byJobErr } = await supabase
+        .from("notifications")
+        .select("id")
+        .eq("business_id", candidate.businessId)
+        .eq("status", "sent")
+        .eq("payload->>jobId", candidate.id)
+        .gte("created_at", candidate.createdAt)
+        .limit(1);
+      if (byJobErr) throw new Error(`backstop notifications lookup: ${byJobErr.message}`);
+      if (((byJob ?? []) as unknown[]).length > 0) teamAlerted = true;
+      if (runIds.length > 0) {
+        const { data: byRun, error: byRunErr } = await supabase
+          .from("notifications")
+          .select("id")
+          .eq("business_id", candidate.businessId)
+          .eq("status", "sent")
+          .in("payload->>runId", runIds)
+          .gte("created_at", candidate.createdAt)
+          .limit(1);
+        if (byRunErr) throw new Error(`backstop notifications lookup: ${byRunErr.message}`);
+        if (((byRun ?? []) as unknown[]).length > 0) teamAlerted = true;
+      }
+    }
+
+    return { leadReplied, teamAlerted, runStatuses };
+  };
+
+  return sweepSuppressedSmsBackstop({
+    nowMs,
+    listCandidates,
+    loadEvidence,
+    claimMarker: async (candidate, claimedAtIso) => {
+      const { data, error } = await supabase
+        .from("sms_inbound_jobs")
+        .update({ suppressed_backstop_at: claimedAtIso, updated_at: claimedAtIso })
+        .eq("id", candidate.id)
+        .is("suppressed_backstop_at", null)
+        .select("id");
+      if (error) throw new Error(`backstop marker claim: ${error.message}`);
+      return Array.isArray(data) && data.length > 0;
+    },
+    releaseMarker: async (candidate, claimedAtIso) => {
+      const { error } = await supabase
+        .from("sms_inbound_jobs")
+        .update({ suppressed_backstop_at: null, updated_at: new Date().toISOString() })
+        .eq("id", candidate.id)
+        .eq("suppressed_backstop_at", claimedAtIso);
+      if (error) throw new Error(`backstop marker release: ${error.message}`);
+    },
+    sendTeamAlert: async (candidate, decision) => {
+      const body = JSON.stringify({
+        type: "INSERT",
+        table: "coworker_logs",
+        record: {
+          id: crypto.randomUUID(),
+          business_id: candidate.businessId,
+          task_type: SMS_SUPPRESSED_BACKSTOP_TASK_TYPE,
+          status: "urgent_alert",
+          log_payload: {
+            contact_e164: candidate.customerE164,
+            contact_label: candidate.customerE164 ?? "a texter",
+            inbound_preview: candidate.inboundText.slice(0, 300),
+            job_id: candidate.id,
+            run_ids: candidate.suppressingRunIds ?? [],
+            reason: decision.reason
+          },
+          created_at: new Date().toISOString()
+        }
+      });
+      // Bounded transient retry, same shape as needs_human: a failed page
+      // releases the marker and the next sweep retries, but one 503 should
+      // not have to wait for it.
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        try {
+          const res = await fetch(`${supabaseUrl}/functions/v1/notifications`, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${serviceKey}`
+            },
+            body
+          });
+          if (res.ok) return true;
+          console.error("sms suppressed backstop notify post failed", res.status);
+          if (res.status !== 429 && res.status < 500) return false;
+        } catch (postErr) {
+          console.error("sms suppressed backstop notify post threw", postErr);
+        }
+        if (attempt < 3) await new Promise((r) => setTimeout(r, 300 * attempt));
+      }
+      return false;
+    },
+    recordTelemetry: async (eventType, payload) => {
+      await telemetryRecord(supabase, eventType, payload);
+    }
+  });
+}
+
 serve(async (req: Request) => {
   // Stamped before auth and before claim_sms_inbound_jobs, not at the top of
   // the dispatch loop: the 150s Supabase ceiling starts when the invocation
@@ -1308,6 +1596,15 @@ serve(async (req: Request) => {
   }
 
   const supabase = createClient(supabaseUrl, serviceKey);
+
+  // Suppressed-reply backstop, before the claim so a pending suppressed row
+  // is judged before this tick closes it. Never throws and never blocks
+  // the reply batch: a sweep failure logs and the claim proceeds.
+  const backstop = await runSuppressedSmsBackstopSweep(supabase, supabaseUrl, serviceKey);
+  if (backstop.alerted > 0 || backstop.failed > 0) {
+    console.error("sms suppressed backstop sweep", backstop);
+  }
+
   const { data: jobs, error: claimErr } = await supabase.rpc("claim_sms_inbound_jobs", {
     p_limit: 8
   });
@@ -2286,6 +2583,46 @@ serve(async (req: Request) => {
     // the AI auto-reply is suppressed. The job is marked done for the audit
     // trail; the AiFlow run was enqueued separately by the webhook.
     if (job.suppress_reply) {
+      // A fallback claim can beat the webhook decision: if the webhook has
+      // since unsuppressed this row (no flow owns the turn), hand it back
+      // to pending for a normal reply instead of closing it suppressed.
+      // The claimed row in memory still says suppress_reply true, so
+      // re-read. A recorded flow owner always wins over the re-read.
+      const { data: freshRow, error: freshErr } = await supabase
+        .from("sms_inbound_jobs")
+        .select("suppress_reply, suppressing_run_ids, reply_decision_final_at")
+        .eq("id", job.id)
+        .maybeSingle();
+      if (freshErr) {
+        // Close suppressed below. A non-final row stays a backstop
+        // candidate, so the text still cannot vanish silently.
+        console.error("suppressed job re-read", freshErr);
+      } else if (
+        freshRow &&
+        (freshRow as { suppress_reply?: unknown }).suppress_reply === false &&
+        (freshRow as { suppressing_run_ids?: unknown }).suppressing_run_ids === null
+      ) {
+        const { error: requeueErr } = await supabase
+          .from("sms_inbound_jobs")
+          .update({
+            status: "pending",
+            suppress_reply: false,
+            last_error: null,
+            processing_started_at: null,
+            reply_not_before: null,
+            attempt_count: Math.max(0, job.attempt_count - 1),
+            updated_at: new Date().toISOString()
+          })
+          .eq("id", job.id)
+          .eq("status", "processing");
+        if (requeueErr) console.error("suppressed job requeue", requeueErr);
+        await telemetryRecord(supabase, "sms_worker_suppressed_reopened", {
+          job_id: job.id,
+          business_id: job.business_id
+        });
+        processed += 1;
+        continue;
+      }
       await supabase.rpc("complete_sms_inbound_job", {
         p_job_id: job.id,
         p_status: "done",
@@ -4965,7 +5302,14 @@ serve(async (req: Request) => {
   });
 
   return new Response(
-    JSON.stringify({ ok: true, claimed: list.length, processed, deferred, stranded }),
+    JSON.stringify({
+      ok: true,
+      claimed: list.length,
+      processed,
+      deferred,
+      stranded,
+      backstop
+    }),
     {
       status: 200,
       headers: { "Content-Type": "application/json" }
