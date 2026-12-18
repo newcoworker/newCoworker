@@ -418,7 +418,7 @@ async function evaluateAndEnqueueAiFlows(
      */
     image?: { url: string; contentType: string };
   }
-): Promise<{ suppressingRunQueued: boolean }> {
+): Promise<{ suppressingRunQueued: boolean; suppressingRunIds: string[] }> {
   let evalRes: AiFlowEval = { suppress: false, matched: [] };
   try {
     evalRes = await evaluateAiFlows(supabase, businessId, {
@@ -428,9 +428,9 @@ async function evaluateAndEnqueueAiFlows(
     });
   } catch (e) {
     console.error("ai_flow trigger eval", e);
-    return { suppressingRunQueued: false };
+    return { suppressingRunQueued: false, suppressingRunIds: [] };
   }
-  if (evalRes.matched.length === 0) return { suppressingRunQueued: false };
+  if (evalRes.matched.length === 0) return { suppressingRunQueued: false, suppressingRunIds: [] };
 
   // A matched flow may run long after Telnyx's media CDN link expires
   // (deferred quiet-hours/timeWindow runs), and suppressed-reply flows never
@@ -471,6 +471,9 @@ async function evaluateAndEnqueueAiFlows(
   }
 
   let suppressingRunQueued = false;
+  // Runs that own the turn, recorded on the job so the backstop sweep can
+  // check whether the owner actually replied or alerted the team.
+  const suppressingRunIds: string[] = [];
   // Definitions we actually queued a run for, so the kick below is decided on
   // what will really execute rather than on everything that matched.
   const queuedDefs: Array<{ options?: { startImmediately?: boolean } | null }> = [];
@@ -485,10 +488,25 @@ async function evaluateAndEnqueueAiFlows(
       // the newest URL in the window. Do not start a second run.
       // 23505 on insert is the atomic close of the 35ms sibling race
       // (unique index on the live trigger URL).
-      if (await findActiveRunWithTriggerUrl(supabase, { businessId, flowId: m.id, url: m.url })) {
+      const activeRun = await findActiveRunWithTriggerUrl(supabase, {
+        businessId,
+        flowId: m.id,
+        url: m.url
+      });
+      if (activeRun) {
+        // The already-running referral owns this turn. A suppressing flow
+        // keeps the coworker quiet and records that run as the owner, so
+        // the backstop can verify it replied or routed the lead.
+        queuedDefs.push(m.def);
+        if (m.def.options?.suppressDefaultReply === true) {
+          suppressingRunQueued = true;
+          if (!suppressingRunIds.includes(activeRun.id)) {
+            suppressingRunIds.push(activeRun.id);
+          }
+        }
         continue;
       }
-      const { error: runErr } = await supabase.from("ai_flow_runs").insert({
+      const { data: insertedRun, error: runErr } = await supabase.from("ai_flow_runs").insert({
         flow_id: m.id,
         business_id: businessId,
         status: "queued",
@@ -513,7 +531,7 @@ async function evaluateAndEnqueueAiFlows(
         },
         current_step: 0,
         dedupe_key: ctx.eventId
-      });
+      }).select("id").single();
       // 23505 = a prior webhook already queued THIS referral (same event id
       // or the live-URL unique index: the sibling of THIS referral, not a
       // later lead). That still counts as queued: the run exists and owns
@@ -526,13 +544,47 @@ async function evaluateAndEnqueueAiFlows(
       if (queued) queuedDefs.push(m.def);
       if (queued && m.def.options?.suppressDefaultReply === true) {
         suppressingRunQueued = true;
+        let queuedRunId =
+          typeof (insertedRun as { id?: unknown } | null)?.id === "string"
+            ? (insertedRun as { id: string }).id
+            : null;
+        if (!queuedRunId) {
+          // Duplicate insert (23505): resolve the run that already owns
+          // this referral, by dedupe key first, then by the live trigger
+          // URL the unique index collided on. A lookup miss still
+          // suppresses; the job records an empty owner list and the
+          // backstop alerts if no reply or team alert is found.
+          const { data: dupRun } = await supabase
+            .from("ai_flow_runs")
+            .select("id")
+            .eq("flow_id", m.id)
+            .eq("dedupe_key", ctx.eventId)
+            .limit(1)
+            .maybeSingle();
+          queuedRunId =
+            typeof (dupRun as { id?: unknown } | null)?.id === "string"
+              ? (dupRun as { id: string }).id
+              : null;
+          if (!queuedRunId) {
+            const urlRun = await findActiveRunWithTriggerUrl(supabase, {
+              businessId,
+              flowId: m.id,
+              url: m.url
+            });
+            queuedRunId = urlRun?.id ?? null;
+          }
+        }
+        if (queuedRunId && !suppressingRunIds.includes(queuedRunId)) {
+          suppressingRunIds.push(queuedRunId);
+        }
       }
     }
     await telemetryRecord(supabase, "ai_flow_runs_enqueued", {
       business_id: businessId,
       event_id: ctx.eventId,
       count: evalRes.matched.length,
-      suppressed_reply: suppressingRunQueued
+      suppressed_reply: suppressingRunQueued,
+      suppressing_run_ids: suppressingRunIds
     });
   } catch (e) {
     console.error("ai_flow_runs enqueue", e);
@@ -552,7 +604,7 @@ async function evaluateAndEnqueueAiFlows(
       accepted: kicked
     });
   }
-  return { suppressingRunQueued };
+  return { suppressingRunQueued, suppressingRunIds };
 }
 
 /**
@@ -610,6 +662,7 @@ async function persistOfferReplyJob(args: {
     payload: args.envelope as Record<string, unknown>,
     status: "done",
     suppress_reply: true,
+    reply_decision_final_at: new Date().toISOString(),
     customer_e164: args.from,
     staff_kind: staffKind,
     staff_name: args.staffName?.trim() || null,
@@ -5893,6 +5946,8 @@ serve(async (req: Request) => {
         // otherwise mark it done so it stays audit-only with no outbound.
         status: opts.reply ? "pending" : "done",
         suppress_reply: !opts.reply,
+        // Staff decision is known at insert, in both directions.
+        reply_decision_final_at: new Date().toISOString(),
         customer_e164: from,
         staff_kind: kind,
         staff_name: member.name?.trim() || null,
@@ -6550,6 +6605,9 @@ serve(async (req: Request) => {
               payload: envelope as unknown as Record<string, unknown>,
               status: "done",
               suppress_reply: true,
+              // Safe Mode forwarded to the owner: terminal by design, the
+              // team already has the text. Flow runs are recorded below.
+              reply_decision_final_at: new Date().toISOString(),
               customer_e164: from,
               outbound_idempotency_key: crypto.randomUUID(),
               channel: inboundChannel
@@ -6654,7 +6712,7 @@ serve(async (req: Request) => {
           }
           // Safe Mode only changes how the CUSTOMER reply is handled (owner does
           // it manually); owner-configured lead automations must still start.
-          await evaluateAndEnqueueAiFlows(supabase, businessId, {
+          const safeEval = await evaluateAndEnqueueAiFlows(supabase, businessId, {
             from,
             to,
             eventId,
@@ -6662,6 +6720,14 @@ serve(async (req: Request) => {
             participants: normalizedParticipants(payload),
             image: telnyxInboundImages(payload)[0]
           });
+          if (safeEval.suppressingRunIds.length > 0) {
+            const { error: safeOwnerErr } = await supabase
+              .from("sms_inbound_jobs")
+              .update({ suppressing_run_ids: safeEval.suppressingRunIds })
+              .eq("business_id", businessId)
+              .eq("telnyx_event_id", eventId);
+            if (safeOwnerErr) console.error("safe mode suppressing runs stamp", safeOwnerErr);
+          }
           // Goal Events: Safe Mode changes only who ANSWERS the customer,
           // their text is still a reply, so parked/queued runs jump to a
           // "replied" goal exactly like on the normal path. (Safe Mode never
@@ -6759,6 +6825,8 @@ serve(async (req: Request) => {
           payload: envelope as unknown as Record<string, unknown>,
           status: "done",
           suppress_reply: true,
+          reply_decision_final_at: new Date().toISOString(),
+          suppressing_run_ids: staffWait.result?.resumedIds ?? [],
           customer_e164: from,
           staff_kind: teamMemberKind ?? "team",
           staff_name: teamMember.name?.trim() || null,
@@ -6885,6 +6953,7 @@ serve(async (req: Request) => {
             payload: envelope as unknown as Record<string, unknown>,
             status: "done",
             suppress_reply: true,
+            reply_decision_final_at: new Date().toISOString(),
             customer_e164: from,
             outbound_idempotency_key: crypto.randomUUID(),
             channel: inboundChannel
@@ -7024,7 +7093,11 @@ serve(async (req: Request) => {
             telnyx_event_id: eventId,
             payload: envelope as unknown as Record<string, unknown>,
             created_at: new Date().toISOString(),
-            updated_at: new Date().toISOString()
+            updated_at: new Date().toISOString(),
+            // The adopted claim restarts the decision: no final stamp and
+            // no flow owner carry over from the crashed attempt.
+            reply_decision_final_at: null,
+            suppressing_run_ids: null
           })
           .eq("id", takeoverCandidate.id)
           .eq("status", takeoverCandidate.status)
@@ -7055,6 +7128,7 @@ serve(async (req: Request) => {
               payload: envelope as unknown as Record<string, unknown>,
               status: "done",
               suppress_reply: true,
+              reply_decision_final_at: new Date().toISOString(),
               customer_e164: senderE164,
               outbound_idempotency_key: crypto.randomUUID(),
               channel: inboundChannel
@@ -7144,8 +7218,14 @@ serve(async (req: Request) => {
       ): Promise<{ settled: boolean } | Response> => {
         const update =
           next === "pending"
-            ? { status: "pending" }
-            : { status: next, suppress_reply: true };
+            ? // Not a stop: the flow evaluation below still decides, so
+              // the decision stays non-final and the claim gate holds.
+              { status: "pending" }
+            : {
+                status: next,
+                suppress_reply: true,
+                reply_decision_final_at: new Date().toISOString()
+              };
         const result = stopClaimJobId
           ? await supabase
               .from("sms_inbound_jobs")
@@ -7389,6 +7469,10 @@ serve(async (req: Request) => {
           payload: envelope as unknown as Record<string, unknown>,
           status: "pending",
           suppress_reply: true,
+          // Explicit stop already stored and confirmed; the worker only
+          // forwards in Safe Mode. Decision final, no flow owner, so the
+          // backstop leaves this row alone.
+          reply_decision_final_at: new Date().toISOString(),
           customer_e164: from,
           outbound_idempotency_key: crypto.randomUUID(),
           channel: inboundChannel
@@ -7438,11 +7522,14 @@ serve(async (req: Request) => {
     // to run first, so neither SMS matched and the run only started on the
     // later "no longer available" text.
     //
-    // suppress_reply starts TRUE: claim_sms_inbound_jobs can take a pending
-    // row while this webhook is still evaluating, and a coworker reply on a
-    // flow that owns the turn is the worse race. After eval we flip it false
-    // only when no suppressing flow queued and the wait does not own the
-    // coworker. An explicit stop never reaches this insert.
+    // suppress_reply starts TRUE and reply_decision_final_at starts NULL:
+    // claim_sms_inbound_jobs cannot take a customer row until the decision
+    // below stamps it final (60 second fallback if this webhook dies), so
+    // the worker can no longer close the row suppressed before evaluation
+    // finishes. After eval we flip suppress_reply false only when no
+    // suppressing flow queued and the wait does not own the coworker, and
+    // stamp the decision final in both directions. An explicit stop never
+    // reaches this insert.
     const inboundIdempotencyKey = crypto.randomUUID();
     const { data: persistedJob, error: persistErr } = await supabase
       .from("sms_inbound_jobs")
@@ -7452,6 +7539,8 @@ serve(async (req: Request) => {
         payload: envelope as unknown as Record<string, unknown>,
         status: "pending",
         suppress_reply: true,
+        reply_decision_final_at: null,
+        suppressing_run_ids: null,
         customer_e164: from,
         outbound_idempotency_key: inboundIdempotencyKey,
         channel: inboundChannel
@@ -7537,8 +7626,8 @@ serve(async (req: Request) => {
     // wait_for_reply consumed this message: the reply belongs to the waiting
     // flow's turn, and letting it ALSO start fresh runs (e.g. a match-every-SMS
     // flow) would double-process the lead.
-    const { suppressingRunQueued } = waitReplyResumed
-      ? { suppressingRunQueued: false }
+    const evalOutcome = waitReplyResumed
+      ? { suppressingRunQueued: false, suppressingRunIds: [] as string[] }
       : await evaluateAndEnqueueAiFlows(supabase, businessId, {
           from,
           to,
@@ -7547,40 +7636,83 @@ serve(async (req: Request) => {
           participants: normalizedParticipants(payload),
           image: telnyxInboundImages(payload)[0]
         });
+    const suppressingRunQueued = evalOutcome.suppressingRunQueued;
 
-    if (!(suppressingRunQueued || waitOwnsCoworker)) {
-      // One transaction: flip suppress_reply and slide the quiet window.
-      // Two calls left a gap where a tick could claim the job with no
-      // reply_not_before and answer the first bubble alone. The event id
-      // finds the row on a webhook retry that did not insert a new job.
-      // A flow that owns the turn never enters here, so a cadence is not held.
-      if (from) {
-        const { error: slideErr } = await supabase.rpc("unsuppress_and_slide_sms_reply", {
-          p_business_id: businessId,
-          p_telnyx_event_id: eventId,
-          p_customer_e164: from
-        });
-        if (slideErr) {
-          // The RPC rolls back, so suppress_reply would stay true and this
-          // text would never be answered. Fall open to a reply with no
-          // quiet window rather than silence.
-          console.error("unsuppress_and_slide_sms_reply", slideErr);
-          const { error: unsuppressErr } = await supabase
-            .from("sms_inbound_jobs")
-            .update({ suppress_reply: false })
-            .eq("business_id", businessId)
-            .eq("telnyx_event_id", eventId)
-            .eq("status", "pending");
-          if (unsuppressErr) console.error("sms unsuppress", unsuppressErr);
-        }
-      } else {
+    if (suppressingRunQueued || waitOwnsCoworker) {
+      // A flow owns the turn. Stamp the decision final and record the
+      // owning runs so the claim gate releases the row and the backstop
+      // sweep can verify the owner replied or alerted the team. The row
+      // may already be processing or done suppressed_by_ai_flow when the
+      // 60 second fallback claim beat a slow evaluation; the stamp covers
+      // those too. A row with an owner already recorded (a retry) and a
+      // row already answered are left alone.
+      const ownerRunIds = [
+        ...new Set([...waitResume.suppressingResumedIds, ...evalOutcome.suppressingRunIds])
+      ];
+      const { error: suppressStampErr } = await supabase
+        .from("sms_inbound_jobs")
+        .update({
+          suppress_reply: true,
+          suppressing_run_ids: ownerRunIds,
+          reply_decision_final_at: new Date().toISOString()
+        })
+        .eq("business_id", businessId)
+        .eq("telnyx_event_id", eventId)
+        .is("suppressing_run_ids", null)
+        .or(
+          "status.in.(pending,processing),and(status.eq.done,last_error.eq.suppressed_by_ai_flow)"
+        );
+      if (suppressStampErr) {
+        // The row stays non-final and suppressed: the fallback claim
+        // closes it and the backstop alerts the team, never silence.
+        console.error("sms suppress decision stamp", suppressStampErr);
+      }
+    } else {
+      // One transaction: flip suppress_reply, stamp the decision final,
+      // reopen a fallback-closed suppressed row, and slide the quiet
+      // window. Two calls left a gap where a tick could claim the job with
+      // no reply_not_before and answer the first bubble alone. The event
+      // id finds the row on a webhook retry that did not insert a new job.
+      // A flow that owns the turn never enters here, so a cadence is not
+      // held. An empty customer number still unsuppresses and reopens;
+      // only the slide needs the number.
+      const { error: slideErr } = await supabase.rpc("unsuppress_and_slide_sms_reply", {
+        p_business_id: businessId,
+        p_telnyx_event_id: eventId,
+        p_customer_e164: from ?? ""
+      });
+      if (slideErr) {
+        // The RPC rolls back, so suppress_reply would stay true and this
+        // text would never be answered. Fall open to a reply with no
+        // quiet window rather than silence: flip pending/processing rows
+        // and reopen a fallback-closed suppressed row, both guarded so a
+        // genuinely flow-owned row is never touched.
+        console.error("unsuppress_and_slide_sms_reply", slideErr);
+        const finalAt = new Date().toISOString();
         const { error: unsuppressErr } = await supabase
           .from("sms_inbound_jobs")
-          .update({ suppress_reply: false })
+          .update({ suppress_reply: false, reply_decision_final_at: finalAt })
           .eq("business_id", businessId)
           .eq("telnyx_event_id", eventId)
-          .eq("status", "pending");
+          .in("status", ["pending", "processing"])
+          .is("suppressing_run_ids", null);
         if (unsuppressErr) console.error("sms unsuppress", unsuppressErr);
+        const { error: reopenErr } = await supabase
+          .from("sms_inbound_jobs")
+          .update({
+            status: "pending",
+            suppress_reply: false,
+            last_error: null,
+            processing_started_at: null,
+            reply_decision_final_at: finalAt
+          })
+          .eq("business_id", businessId)
+          .eq("telnyx_event_id", eventId)
+          .eq("status", "done")
+          .eq("last_error", "suppressed_by_ai_flow")
+          .is("reply_decision_final_at", null)
+          .is("suppressing_run_ids", null);
+        if (reopenErr) console.error("sms unsuppress reopen", reopenErr);
       }
     }
 

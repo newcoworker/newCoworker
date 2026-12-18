@@ -37,9 +37,21 @@ export type WaitReplyResumeResult = {
    * sends its own ack must not double-text on a blip.
    */
   suppressCoworker: boolean;
+  /**
+   * Resumed runs that own the turn (their flow set suppressDefaultReply),
+   * so the webhook can record them as the job's suppressing runs for the
+   * backstop sweep. On a fail-closed suppress (no flow id, flow lookup
+   * error, a throw after re-queue) every resumed id is listed: the
+   * suppression is real even when ownership could not be narrowed.
+   */
+  suppressingResumedIds: string[];
 };
 
-const EMPTY: WaitReplyResumeResult = { resumedIds: [], suppressCoworker: false };
+const EMPTY: WaitReplyResumeResult = {
+  resumedIds: [],
+  suppressCoworker: false,
+  suppressingResumedIds: []
+};
 
 /** True when this flow definition asked to own the inbound SMS turn. */
 export function flowOwnsCoworkerTurn(definition: unknown): boolean {
@@ -165,7 +177,7 @@ export async function resumeAwaitingReplyRun(
     if (flowIds.length === 0) {
       // Resumed a row with no flow_id. Cannot tell whether it owns the turn;
       // keep the coworker quiet rather than risk a double text.
-      return { resumedIds, suppressCoworker: true };
+      return { resumedIds, suppressCoworker: true, suppressingResumedIds: resumedIds };
     }
 
     const { data: flows, error: flowErr } = await supabase
@@ -174,23 +186,34 @@ export async function resumeAwaitingReplyRun(
       .in("id", flowIds);
     if (flowErr) {
       console.error("ai_flows wait_for_reply suppress lookup", flowErr);
-      return { resumedIds, suppressCoworker: true };
+      return { resumedIds, suppressCoworker: true, suppressingResumedIds: resumedIds };
     }
-    const definitions = ((flows ?? []) as Array<{ definition: unknown }>).map((f) => f.definition);
+    const definitionByFlowId = new Map(
+      ((flows ?? []) as Array<{ id?: unknown; definition: unknown }>).map((f) => [
+        typeof f.id === "string" ? f.id : "",
+        f.definition
+      ])
+    );
     // A missing flow row is treated as "does not own the turn": cadences
     // like KIN's are the common wait_for_reply shape, and they do not set
     // the flag. A realtor-style flow that does set it is still found when
     // the row exists.
+    const suppressingResumedIds = resumed
+      .filter((r) => r.flowId !== null && flowOwnsCoworkerTurn(definitionByFlowId.get(r.flowId)))
+      .map((r) => r.id);
     return {
       resumedIds,
-      suppressCoworker: definitions.some(flowOwnsCoworkerTurn)
+      suppressCoworker: suppressingResumedIds.length > 0,
+      suppressingResumedIds
     };
   } catch (e) {
     console.error("resumeAwaitingReplyRun", e);
     if (resumed.length === 0) return EMPTY;
+    const resumedIds = resumed.map((r) => r.id);
     return {
-      resumedIds: resumed.map((r) => r.id),
-      suppressCoworker: true
+      resumedIds,
+      suppressCoworker: true,
+      suppressingResumedIds: resumedIds
     };
   }
 }
