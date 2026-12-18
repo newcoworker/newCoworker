@@ -1,7 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@/lib/calendar-tools/handlers", () => ({
-  findCalendarSlots: vi.fn()
+  findCalendarSlots: vi.fn(),
+  getWorkspaceBusyBlocks: vi.fn()
 }));
 vi.mock("@/lib/booking-page/service", () => ({
   listSlotsForBusiness: vi.fn()

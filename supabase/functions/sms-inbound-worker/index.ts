@@ -98,6 +98,11 @@ import {
   smsGuardCustomerPhone
 } from "../_shared/availability_confirmation.ts";
 import {
+  lateJoinNeedsCalendarCheck,
+  lateJoinRewriteReply,
+  replyInvitesImmediateJoin
+} from "../_shared/late_join.ts";
+import {
   NO_EM_DASH_PROMPT_LINE,
   US_SPELLING_PROMPT_LINE,
   SMS_BOOKING_PICK_LINE,
@@ -483,6 +488,13 @@ function unverifiedSmsReply(
   customerText: string,
   timezone: string | null
 ): string {
+  if (
+    lateJoinNeedsCalendarCheck({ customerText, reply }) &&
+    (replyInvitesImmediateJoin(reply) ||
+      /\b(?:no worries|yes|yep|sure|absolutely|of course)\b/i.test(reply))
+  ) {
+    return lateJoinRewriteReply();
+  }
   return applyAvailabilityEvidence({
     reply,
     customerText,
@@ -522,6 +534,7 @@ async function guardSmsReply(args: {
   const needsRoute =
     replyNeedsAvailabilityCheck(args.reply, args.customerText) ||
     replyAssertsExistingBooking(args.reply) ||
+    lateJoinNeedsCalendarCheck({ customerText: args.customerText, reply: args.reply }) ||
     (mentionsBookingPage && Boolean(args.customerPhone?.trim()));
   if (!needsRoute) return args.reply;
   const base = platformBaseUrl();
@@ -579,6 +592,7 @@ async function customerTextForAvailability(
   if (
     !replyNeedsAvailabilityCheck(reply, userText) &&
     !replyAssertsExistingBooking(reply) &&
+    !lateJoinNeedsCalendarCheck({ customerText: userText, reply }) &&
     !replyMentionsBookingPage(reply)
   ) {
     return userText;
@@ -4447,6 +4461,7 @@ serve(async (req: Request) => {
         // this reply answers. The Joseph case ("No response?") asks
         // for no call, so it still has no backing and stays refused.
         leadAskedForCallThisTurn: leadAskedForCall(userText),
+        conversationActive: true,
         personNames,
         emailSentThisTurn: emailSendClaimReason(reply)
           ? await (async () => {

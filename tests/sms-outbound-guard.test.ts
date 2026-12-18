@@ -214,6 +214,38 @@ describe("guardLeadOutboundSms", () => {
     expect(out).toEqual({ ok: true, text: `See you tomorrow. ${STOP_SUFFIX}` });
   });
 
+  it("omits the footer in an active conversation with no earlier footer", async () => {
+    const explicit = await guardLeadOutboundSms(db({}), {
+      businessId: biz,
+      toE164: "+15555550101",
+      body: "No problem, see you in 5 minutes.",
+      conversationActive: true
+    });
+    expect(explicit).toEqual({ ok: true, text: "No problem, see you in 5 minutes." });
+
+    const fromThread = await guardLeadOutboundSms(
+      db({ sms_inbound_jobs: { data: [{ id: "job-1" }], error: null } }),
+      {
+        businessId: biz,
+        toE164: "+15555550101",
+        body: "No problem, see you in 5 minutes."
+      }
+    );
+    expect(fromThread).toEqual({ ok: true, text: "No problem, see you in 5 minutes." });
+
+    const spanish = await guardLeadOutboundSms(db({}), {
+      businessId: biz,
+      toE164: "+15555550101",
+      body: "No hay problema, nos vemos en 5 minutos.",
+      locale: "es",
+      conversationActive: true
+    });
+    expect(spanish).toEqual({
+      ok: true,
+      text: "No hay problema, nos vemos en 5 minutos."
+    });
+  });
+
   it("strips the footer when an earlier text already carried it", async () => {
     const out = await guardLeadOutboundSms(
       db({
