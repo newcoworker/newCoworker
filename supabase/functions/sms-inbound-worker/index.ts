@@ -1322,8 +1322,7 @@ async function runSuppressedSmsBackstopSweep(
       supabase
         .from("sms_inbound_jobs")
         .select(
-          "id, business_id, customer_e164, payload, created_at, " +
-            "reply_decision_final_at, suppressing_run_ids, status, last_error"
+          "id, business_id, customer_e164, payload, created_at, reply_decision_final_at, suppressing_run_ids, status, last_error"
         )
         .eq("suppress_reply", true)
         .is("staff_kind", null)

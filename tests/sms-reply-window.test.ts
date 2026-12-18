@@ -170,7 +170,7 @@ describe("the SQL window matches the constants", () => {
   });
 
   it("the webhook unsuppresses and slides in one call", () => {
-    const gate = webhook.indexOf("if (!(suppressingRunQueued || waitOwnsCoworker))");
+    const gate = webhook.indexOf("if (suppressingRunQueued || waitOwnsCoworker)");
     const slide = webhook.indexOf("unsuppress_and_slide_sms_reply", gate);
     expect(gate).toBeGreaterThan(-1);
     expect(slide).toBeGreaterThan(gate);

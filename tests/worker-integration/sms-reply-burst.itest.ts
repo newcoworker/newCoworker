@@ -1,7 +1,14 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { SMS_BURST_ANSWER_NOTE } from "../../supabase/functions/_shared/sms_reply_window";
-import { getSmsJob, seedBusiness, serviceDb, tickSmsWorker } from "./harness";
+import {
+  createFlow,
+  enqueueRun,
+  getSmsJob,
+  seedBusiness,
+  serviceDb,
+  tickSmsWorker
+} from "./harness";
 import { startFakeRowboat, type FakeRowboat } from "./fake-rowboat";
 
 /**
@@ -67,6 +74,9 @@ async function seedJob(
       status: "pending",
       customer_e164: TOM,
       suppress_reply: false,
+      // Seeds bypass the webhook evaluation, so the decision is final by
+      // default. Tests for the claim gate override it back to null.
+      reply_decision_final_at: new Date().toISOString(),
       payload: envelope(text, text.length === 0),
       ...over
     })
@@ -485,5 +495,252 @@ describe("jobs that must not wait", () => {
     });
     if (goneErr) throw new Error(goneErr.message);
     expect((gone as { action: string }).action).toBe("skip");
+  });
+});
+
+describe("reply decision gate and suppressed backstop", () => {
+  async function claimIds(): Promise<string[]> {
+    const { data, error } = await db.rpc("claim_sms_inbound_jobs", { p_limit: 50 });
+    if (error) throw new Error(error.message);
+    return ((data ?? []) as { id: string }[]).map((row) => row.id);
+  }
+
+  async function fullJob(jobId: string) {
+    const { data, error } = await db
+      .from("sms_inbound_jobs")
+      .select(
+        "status, suppress_reply, last_error, reply_decision_final_at, suppressing_run_ids, suppressed_backstop_at, attempt_count"
+      )
+      .eq("id", jobId)
+      .single();
+    if (error) throw new Error(error.message);
+    return data as {
+      status: string;
+      suppress_reply: boolean;
+      last_error: string | null;
+      reply_decision_final_at: string | null;
+      suppressing_run_ids: string[] | null;
+      suppressed_backstop_at: string | null;
+      attempt_count: number;
+    };
+  }
+
+  function otherContactJob(biz: string, phone: string, over: Record<string, unknown> = {}) {
+    return seedJob(biz, "hello", {
+      customer_e164: phone,
+      payload: { data: { payload: { from: { phone_number: phone }, text: "hello" } } },
+      ...over
+    });
+  }
+
+  it("claim skips a non-final customer job, claims it once final, and claims after the 60 second fallback", async () => {
+    const biz = await seedBusiness(db, "IT sms decision gate");
+    const evaluating = await otherContactJob(biz, "+15555550111", {
+      suppress_reply: true,
+      reply_decision_final_at: null
+    });
+    expect(await claimIds()).not.toContain(evaluating);
+    expect((await fullJob(evaluating)).status).toBe("pending");
+
+    const { error: stampErr } = await db
+      .from("sms_inbound_jobs")
+      .update({ reply_decision_final_at: new Date().toISOString() })
+      .eq("id", evaluating);
+    if (stampErr) throw new Error(stampErr.message);
+    expect(await claimIds()).toContain(evaluating);
+
+    const orphaned = await otherContactJob(biz, "+15555550112", {
+      suppress_reply: true,
+      reply_decision_final_at: null,
+      created_at: new Date(Date.now() - 61_000).toISOString()
+    });
+    expect(await claimIds()).toContain(orphaned);
+
+    const staff = await otherContactJob(biz, "+15555550113", {
+      staff_kind: "owner",
+      staff_name: "Brian",
+      reply_decision_final_at: null
+    });
+    expect(await claimIds()).toContain(staff);
+  });
+
+  it("race replay: a fallback-closed suppressed job reopens on unsuppress and gets answered", async () => {
+    const biz = await seedBusiness(db, "IT sms decision race");
+    const jobId = await seedJob(biz, "Can we talk Tuesday?", {
+      suppress_reply: true,
+      reply_decision_final_at: null,
+      suppressing_run_ids: null,
+      telnyx_event_id: `evt-race-${biz}`,
+      created_at: new Date(Date.now() - 61_000).toISOString()
+    });
+
+    // The fallback claim beats the webhook and closes the job suppressed.
+    await tickSmsWorker();
+    let row = await fullJob(jobId);
+    expect(row.status).toBe("done");
+    expect(row.last_error).toBe("suppressed_by_ai_flow");
+    expect(row.reply_decision_final_at).toBeNull();
+
+    // The webhook decision lands: no flow owns the turn, so the close is
+    // reopened instead of swallowing the text.
+    const { error } = await db.rpc("unsuppress_and_slide_sms_reply", {
+      p_business_id: biz,
+      p_telnyx_event_id: `evt-race-${biz}`,
+      p_customer_e164: TOM
+    });
+    if (error) throw new Error(error.message);
+    row = await fullJob(jobId);
+    expect(row.status).toBe("pending");
+    expect(row.suppress_reply).toBe(false);
+    expect(row.last_error).toBeNull();
+    expect(row.reply_decision_final_at).not.toBeNull();
+
+    const before = rowboat.calls.length;
+    rowboat.scriptReply("Tuesday works. What time suits you?");
+    await tickSmsWorker();
+    expect(rowboat.calls.length).toBe(before + 1);
+    const user = rowboat.calls[before].body.messages.at(-1)?.content ?? "";
+    expect(user).toContain("Can we talk Tuesday?");
+  });
+
+  it("a genuinely flow-owned suppressed job never reopens", async () => {
+    const biz = await seedBusiness(db, "IT sms decision genuine");
+    const flowId = await createFlow(db, biz, {
+      version: 1,
+      trigger: { channel: "sms", conditions: [] },
+      steps: [],
+      options: { suppressDefaultReply: true }
+    });
+    const runId = await enqueueRun(db, flowId, biz, { from: TOM }, {}, { status: "done" });
+    const jobId = await seedJob(biz, "Yes Tuesday", {
+      status: "done",
+      suppress_reply: true,
+      last_error: "suppressed_by_ai_flow",
+      suppressing_run_ids: [runId],
+      telnyx_event_id: `evt-genuine-${biz}`,
+      created_at: new Date(Date.now() - 20 * 60_000).toISOString(),
+      reply_decision_final_at: new Date(Date.now() - 20 * 60_000).toISOString()
+    });
+
+    const { error } = await db.rpc("unsuppress_and_slide_sms_reply", {
+      p_business_id: biz,
+      p_telnyx_event_id: `evt-genuine-${biz}`,
+      p_customer_e164: TOM
+    });
+    if (error) throw new Error(error.message);
+    const row = await fullJob(jobId);
+    expect(row.status).toBe("done");
+    expect(row.suppress_reply).toBe(true);
+    expect(row.last_error).toBe("suppressed_by_ai_flow");
+    expect(row.suppressing_run_ids).toEqual([runId]);
+  });
+
+  async function seedSuppressedJob(
+    biz: string,
+    runId: string,
+    text = "Can we talk Tuesday?"
+  ): Promise<string> {
+    return seedJob(biz, text, {
+      status: "done",
+      suppress_reply: true,
+      last_error: "suppressed_by_ai_flow",
+      suppressing_run_ids: [runId],
+      created_at: new Date(Date.now() - 20 * 60_000).toISOString(),
+      reply_decision_final_at: new Date(Date.now() - 20 * 60_000).toISOString()
+    });
+  }
+
+  async function backstopAlerts(biz: string) {
+    const { data, error } = await db
+      .from("notifications")
+      .select("delivery_channel, status, summary, payload")
+      .eq("business_id", biz)
+      .eq("payload->>taskType", "sms_suppressed_unhandled");
+    if (error) throw new Error(error.message);
+    return data as Array<{
+      delivery_channel: string;
+      status: string;
+      summary: string;
+      payload: Record<string, unknown>;
+    }>;
+  }
+
+  it("backstop pages the team once when the owning run neither replied nor alerted", async () => {
+    const biz = await seedBusiness(db, "IT sms backstop alert");
+    const flowId = await createFlow(db, biz, {
+      version: 1,
+      trigger: { channel: "sms", conditions: [] },
+      steps: [],
+      options: { suppressDefaultReply: true }
+    });
+    const runId = await enqueueRun(db, flowId, biz, { from: TOM }, {}, { status: "failed" });
+    const jobId = await seedSuppressedJob(biz, runId);
+
+    await tickSmsWorker();
+    const alerts = await backstopAlerts(biz);
+    const dashboard = alerts.find((r) => r.delivery_channel === "dashboard");
+    expect(dashboard?.status).toBe("sent");
+    expect(dashboard?.summary).toContain("Can we talk Tuesday?");
+    expect(dashboard?.payload.jobId).toBe(jobId);
+    expect((await fullJob(jobId)).suppressed_backstop_at).not.toBeNull();
+
+    const { data: telemetry, error: telemetryErr } = await db
+      .from("telemetry_events")
+      .select("payload")
+      .eq("event_type", "sms_suppressed_unhandled_backstop")
+      .order("id", { ascending: false })
+      .limit(20);
+    if (telemetryErr) throw new Error(telemetryErr.message);
+    const mine = (telemetry ?? []).filter(
+      (r) => (r.payload as { job_id?: string })?.job_id === jobId
+    );
+    expect(mine).toHaveLength(1);
+
+    // Marker makes the alert once-only across sweeps.
+    await tickSmsWorker();
+    expect(await backstopAlerts(biz)).toHaveLength(alerts.length);
+  });
+
+  it("backstop stays silent when the owning run already replied to the lead", async () => {
+    const biz = await seedBusiness(db, "IT sms backstop handled");
+    const flowId = await createFlow(db, biz, {
+      version: 1,
+      trigger: { channel: "sms", conditions: [] },
+      steps: [],
+      options: { suppressDefaultReply: true }
+    });
+    const runId = await enqueueRun(db, flowId, biz, { from: TOM }, {}, { status: "done" });
+    const jobId = await seedSuppressedJob(biz, runId);
+    const { error: outErr } = await db.from("sms_outbound_log").insert({
+      business_id: biz,
+      to_e164: TOM,
+      from_e164: "+15555550100",
+      body: "Tuesday works. What time suits you?",
+      source: "ai_flow",
+      run_id: runId,
+      flow_id: flowId,
+      created_at: new Date(Date.now() - 10 * 60_000).toISOString()
+    });
+    if (outErr) throw new Error(outErr.message);
+
+    await tickSmsWorker();
+    expect(await backstopAlerts(biz)).toHaveLength(0);
+    expect((await fullJob(jobId)).suppressed_backstop_at).not.toBeNull();
+  });
+
+  it("backstop waits while the owning run is still nonterminal", async () => {
+    const biz = await seedBusiness(db, "IT sms backstop waiting");
+    const flowId = await createFlow(db, biz, {
+      version: 1,
+      trigger: { channel: "sms", conditions: [] },
+      steps: [],
+      options: { suppressDefaultReply: true }
+    });
+    const runId = await enqueueRun(db, flowId, biz, { from: TOM }, {}, { status: "queued" });
+    const jobId = await seedSuppressedJob(biz, runId);
+
+    await tickSmsWorker();
+    expect(await backstopAlerts(biz)).toHaveLength(0);
+    expect((await fullJob(jobId)).suppressed_backstop_at).toBeNull();
   });
 });

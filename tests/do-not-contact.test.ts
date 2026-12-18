@@ -2049,11 +2049,16 @@ describe("lockstep and wiring", () => {
       const migrationSql = migrations.map((f) =>
         readFileSync(join(ROOT, "supabase/migrations", f), "utf8")
       );
+      // Scope to the reclaim function itself: a migration may redefine it
+      // alongside unrelated functions that legitimately mention done rows.
       const reclaimSql = migrationSql
         .filter(
           (sql) =>
             sql.includes("sms_reclaim_stale_processing_jobs") &&
             (sql.includes("status = 'claimed'") || sql.includes("status = 'confirming'"))
+        )
+        .map((sql) =>
+          sql.slice(sql.indexOf("create or replace function sms_reclaim_stale_processing_jobs"))
         )
         .join("\n");
       const confirmingMigration = migrationSql.filter(
@@ -2262,9 +2267,13 @@ describe("lockstep and wiring", () => {
         return sql.includes("create or replace function sms_reclaim_stale_processing_jobs");
       });
       const latestReclaim = reclaimFiles.sort().at(-1) as string;
-      const reclaimSql = readFileSync(
+      const latestReclaimSql = readFileSync(
         join(ROOT, "supabase/migrations", latestReclaim),
         "utf8"
+      );
+      // Scope to the reclaim function itself, as in round 6 above.
+      const reclaimSql = latestReclaimSql.slice(
+        latestReclaimSql.indexOf("create or replace function sms_reclaim_stale_processing_jobs")
       );
       const persistFn = inbound.slice(
         inbound.indexOf("async function persistExplicitStop"),

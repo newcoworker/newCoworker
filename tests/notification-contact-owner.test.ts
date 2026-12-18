@@ -912,10 +912,11 @@ describe("filterUnownedBroadcastTeam", () => {
 });
 
 describe("CONTACT_SCOPED_TASK_TYPES", () => {
-  it("redirects the two alert kinds that are about one contact", () => {
+  it("redirects the alert kinds that are about one contact", () => {
     expect([...CONTACT_SCOPED_TASK_TYPES].sort()).toEqual([
       "sms_customer_reply",
-      "sms_needs_human"
+      "sms_needs_human",
+      "sms_suppressed_unhandled"
     ]);
   });
 

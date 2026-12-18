@@ -77,11 +77,13 @@ describe("resumeAwaitingReplyRun", () => {
     const { db, calls } = makeDb([]);
     expect(await resumeAwaitingReplyRun(db, BIZ, null, "hi")).toEqual({
       resumedIds: [],
-      suppressCoworker: false
+      suppressCoworker: false,
+      suppressingResumedIds: []
     });
     expect(await resumeAwaitingReplyRun(db, BIZ, "", "hi")).toEqual({
       resumedIds: [],
-      suppressCoworker: false
+      suppressCoworker: false,
+      suppressingResumedIds: []
     });
     expect(calls).toHaveLength(0);
   });
@@ -95,7 +97,8 @@ describe("resumeAwaitingReplyRun", () => {
     };
     expect(await resumeAwaitingReplyRun(db, BIZ, FROM, "hi")).toEqual({
       resumedIds: [],
-      suppressCoworker: false
+      suppressCoworker: false,
+      suppressingResumedIds: []
     });
     err.mockRestore();
   });
@@ -104,7 +107,8 @@ describe("resumeAwaitingReplyRun", () => {
     const { db } = makeDb([{ data: [], error: null }]);
     expect(await resumeAwaitingReplyRun(db, BIZ, FROM, "hi")).toEqual({
       resumedIds: [],
-      suppressCoworker: false
+      suppressCoworker: false,
+      suppressingResumedIds: []
     });
   });
 
@@ -112,7 +116,8 @@ describe("resumeAwaitingReplyRun", () => {
     const { db } = makeDb([{ data: null, error: null }]);
     expect(await resumeAwaitingReplyRun(db, BIZ, FROM, "hi")).toEqual({
       resumedIds: [],
-      suppressCoworker: false
+      suppressCoworker: false,
+      suppressingResumedIds: []
     });
   });
 
@@ -124,7 +129,7 @@ describe("resumeAwaitingReplyRun", () => {
       { data: [{ id: FLOW_ID, definition: { options: {} } }], error: null }
     ]);
     const res = await resumeAwaitingReplyRun(db, BIZ, FROM, "I booked, unsure of the time");
-    expect(res).toEqual({ resumedIds: [RUN_ID], suppressCoworker: false });
+    expect(res).toEqual({ resumedIds: [RUN_ID], suppressCoworker: false, suppressingResumedIds: [] });
     expect(calls.some((c) => c.name === "rpc" && c.args[0] === "telemetry_record")).toBe(true);
     const update = calls.find((c) => c.table === "ai_flow_runs" && c.name === "update");
     const ctx = (update?.args[0] as { context: Record<string, unknown> }).context;
@@ -220,7 +225,7 @@ describe("resumeAwaitingReplyRun", () => {
       }
     ]);
     const res = await resumeAwaitingReplyRun(db, BIZ, FROM, "yes call me");
-    expect(res).toEqual({ resumedIds: [RUN_ID], suppressCoworker: true });
+    expect(res).toEqual({ resumedIds: [RUN_ID], suppressCoworker: true, suppressingResumedIds: [RUN_ID] });
   });
 
   it("mutes when any resumed flow owns the turn", async () => {
@@ -246,6 +251,8 @@ describe("resumeAwaitingReplyRun", () => {
     const res = await resumeAwaitingReplyRun(db, BIZ, FROM, "hi");
     expect(res.resumedIds).toEqual([RUN_ID, run2]);
     expect(res.suppressCoworker).toBe(true);
+    // Only the flow that owns the turn is recorded as the suppressor.
+    expect(res.suppressingResumedIds).toEqual([run2]);
   });
 
   it("a resume error skips that run and continues", async () => {
@@ -256,7 +263,8 @@ describe("resumeAwaitingReplyRun", () => {
     ]);
     expect(await resumeAwaitingReplyRun(db, BIZ, FROM, "hi")).toEqual({
       resumedIds: [],
-      suppressCoworker: false
+      suppressCoworker: false,
+      suppressingResumedIds: []
     });
     err.mockRestore();
   });
@@ -268,7 +276,8 @@ describe("resumeAwaitingReplyRun", () => {
     ]);
     expect(await resumeAwaitingReplyRun(db, BIZ, FROM, "hi")).toEqual({
       resumedIds: [],
-      suppressCoworker: false
+      suppressCoworker: false,
+      suppressingResumedIds: []
     });
   });
 
@@ -279,7 +288,8 @@ describe("resumeAwaitingReplyRun", () => {
     ]);
     expect(await resumeAwaitingReplyRun(db, BIZ, FROM, "hi")).toEqual({
       resumedIds: [],
-      suppressCoworker: false
+      suppressCoworker: false,
+      suppressingResumedIds: []
     });
   });
 
@@ -291,7 +301,8 @@ describe("resumeAwaitingReplyRun", () => {
     ]);
     expect(await resumeAwaitingReplyRun(db, BIZ, FROM, "hi")).toEqual({
       resumedIds: [RUN_ID],
-      suppressCoworker: true
+      suppressCoworker: true,
+      suppressingResumedIds: [RUN_ID]
     });
   });
 
@@ -303,7 +314,8 @@ describe("resumeAwaitingReplyRun", () => {
     ]);
     expect(await resumeAwaitingReplyRun(db, BIZ, FROM, "hi")).toEqual({
       resumedIds: [RUN_ID],
-      suppressCoworker: true
+      suppressCoworker: true,
+      suppressingResumedIds: [RUN_ID]
     });
   });
 
@@ -317,7 +329,8 @@ describe("resumeAwaitingReplyRun", () => {
     ]);
     expect(await resumeAwaitingReplyRun(db, BIZ, FROM, "hi")).toEqual({
       resumedIds: [RUN_ID],
-      suppressCoworker: true
+      suppressCoworker: true,
+      suppressingResumedIds: [RUN_ID]
     });
     err.mockRestore();
   });
@@ -332,7 +345,8 @@ describe("resumeAwaitingReplyRun", () => {
     ]);
     expect(await resumeAwaitingReplyRun(db, BIZ, FROM, "hi")).toEqual({
       resumedIds: [RUN_ID],
-      suppressCoworker: true
+      suppressCoworker: true,
+      suppressingResumedIds: [RUN_ID]
     });
     err.mockRestore();
   });
@@ -346,7 +360,8 @@ describe("resumeAwaitingReplyRun", () => {
     ]);
     expect(await resumeAwaitingReplyRun(db, BIZ, FROM, "hi")).toEqual({
       resumedIds: [RUN_ID],
-      suppressCoworker: false
+      suppressCoworker: false,
+      suppressingResumedIds: []
     });
   });
 
@@ -360,7 +375,7 @@ describe("resumeAwaitingReplyRun", () => {
     ]);
     expect(
       await resumeAwaitingReplyRun(expired.db, BIZ, FROM, "1", { nowMs })
-    ).toEqual({ resumedIds: [], suppressCoworker: false });
+    ).toEqual({ resumedIds: [], suppressCoworker: false, suppressingResumedIds: [] });
     expect(expired.calls.some((c) => c.name === "update")).toBe(false);
 
     const stale = makeDb([
@@ -371,7 +386,8 @@ describe("resumeAwaitingReplyRun", () => {
     ]);
     expect(await resumeAwaitingReplyRun(stale.db, BIZ, FROM, "hi", { nowMs })).toEqual({
       resumedIds: [],
-      suppressCoworker: false
+      suppressCoworker: false,
+      suppressingResumedIds: []
     });
   });
 
@@ -397,7 +413,7 @@ describe("resumeAwaitingReplyRun", () => {
         nowMs,
         latestPromptAtMs: Date.parse("2026-10-19T17:00:00.000Z")
       })
-    ).toEqual({ resumedIds: [], suppressCoworker: false });
+    ).toEqual({ resumedIds: [], suppressCoworker: false, suppressingResumedIds: [] });
     expect(calls.some((c) => c.name === "update")).toBe(false);
   });
 
@@ -425,9 +441,23 @@ describe("resumeAwaitingReplyRun", () => {
     ]);
     expect(
       await resumeAwaitingReplyRun(db, BIZ, FROM, "still here", { nowMs, latestPromptAtMs: null })
-    ).toEqual({ resumedIds: [openId], suppressCoworker: false });
+    ).toEqual({ resumedIds: [openId], suppressCoworker: false, suppressingResumedIds: [] });
     const updates = calls.filter((c) => c.name === "update");
     expect(updates).toHaveLength(1);
+  });
+
+  it("a flow row without an id does not own the turn", async () => {
+    const { db } = makeDb([
+      { data: [parkedRun()], error: null },
+      { data: [{ id: RUN_ID }], error: null },
+      { error: null },
+      { data: [{ definition: { options: { suppressDefaultReply: true } } }], error: null }
+    ]);
+    expect(await resumeAwaitingReplyRun(db, BIZ, FROM, "hi")).toEqual({
+      resumedIds: [RUN_ID],
+      suppressCoworker: false,
+      suppressingResumedIds: []
+    });
   });
 
   it("a null flow-lookup payload is treated as no rows", async () => {
@@ -439,7 +469,8 @@ describe("resumeAwaitingReplyRun", () => {
     ]);
     expect(await resumeAwaitingReplyRun(db, BIZ, FROM, "hi")).toEqual({
       resumedIds: [RUN_ID],
-      suppressCoworker: false
+      suppressCoworker: false,
+      suppressingResumedIds: []
     });
   });
 });
