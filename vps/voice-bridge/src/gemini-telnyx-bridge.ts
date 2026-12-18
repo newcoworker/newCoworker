@@ -1791,6 +1791,11 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
           voicemailReachedAccepted = result.ok;
           if (script) {
             voicemailScriptGiven = true;
+            // SILENCE HANGUP: the model is about to read the script aloud
+            // into the mailbox; pause the clock now so the read never trips
+            // the 30 s hangup. The leg stays in voicemail mode until the
+            // call ends, so the pause is never lifted mid-read.
+            syncSilencePause();
             voicemailScriptGivenAtMs = Date.now();
             voicemailScriptChars = script.length;
           }
