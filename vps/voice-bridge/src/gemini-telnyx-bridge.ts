@@ -97,6 +97,22 @@ import {
 } from "./ivr-gate-press.js";
 import { decideTransferStart } from "./transfer-gate.js";
 import {
+  decidePartnerCapture,
+  PARTNER_TRANSFER_FIRST_CUE
+} from "./partner-transfer-fast-path.js";
+import {
+  createPartnerIntakeMachine,
+  PARTNER_VOICEMAIL_CEILING_MS,
+  type PartnerIntakeAction
+} from "./partner-intake-state.js";
+import {
+  createScreenerHold,
+  resolveVoiceLeadType,
+  sellerPitchSuppressed,
+  SELLER_PITCH_SUPPRESSED_CUE,
+  type VoiceLeadType
+} from "./outbound-call-guards.js";
+import {
   callerIsLive,
   VOICEMAIL_REFUSAL_AFTER_FAILED_TRANSFER
 } from "./transfer-live-lead.js";
@@ -448,6 +464,12 @@ export type IntakeCapability = {
    * spoken-number guard learns the script's numbers as legitimate.
    */
   voicemailScript?: string;
+  /**
+   * Resolved lead_type for an outbound call (buyer/seller/both). When
+   * absent the bridge resolves it from the context note and persona text;
+   * unknown stays strict under the seller-pitch guard.
+   */
+  leadType?: VoiceLeadType | null;
 };
 
 export type { CapturedLead } from "./intake.js";
@@ -1054,7 +1076,10 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
   let voicemailReachedAccepted = false;
   let heardMachinePhrase = false;
   let beepSpeakIssued = false;
-  const beepDetector = opts.deterministicVoicemail ? createBeepDetector() : null;
+  const beepDetector =
+    opts.deterministicVoicemail || (opts.dtmf && opts.intake?.ivrGate)
+      ? createBeepDetector()
+      : null;
   let callerBeepBuf = "";
   // SPOKEN-NUMBER FIREWALL state. `modelAudioMuted` is permanent for the rest
   // of the call (machine legs); `suppressTurnAudio` drops the remainder of the
@@ -1078,6 +1103,20 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
   );
   /** Set once a forward was tried and did not connect: opens the booking tools. */
   let forwardTried = false;
+  // Outbound-call guards (outbound-call-guards.ts): screener hold silence
+  // and strict lead_type scoping with a send-time seller-pitch guard. Only
+  // armed on calls WE placed; inbound callers are never screened by us.
+  const outboundGuardsArmed = opts.direction === "outbound";
+  const screenerHold = createScreenerHold();
+  const resolvedLeadType: VoiceLeadType | null =
+    opts.intake?.leadType ??
+    resolveVoiceLeadType([opts.intake?.contextNote, opts.intake?.persona]);
+  let sellerPitchCuesSent = 0;
+  // Partner intake state machine (partner-intake-state.ts), enforced only
+  // on IVR-gated legs: menu silence, say-hi-at-the-beep, seller voicemail
+  // with a hard message-or-hangup ceiling, never a transfer to a mailbox.
+  const partnerIntake = createPartnerIntakeMachine();
+  let partnerVoicemailTimer: ReturnType<typeof setTimeout> | null = null;
   /** The phone call back booked after a failed forward. */
   let callbackBooking: { startLocal: string; withName?: string } | null = null;
   // Set the moment a transfer fails while the caller is live on the line
@@ -1723,6 +1762,83 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
     }
   };
 
+  /**
+   * SELLER_VOICEMAIL terminal action: record the machine verdict through
+   * the voicemail capability (owner summary reads voicemail, never a live
+   * transfer), then leave the configured script after the beep or hang up
+   * cleanly when no script allows a message. Runs at the beep or at the
+   * ceiling, whichever comes first, exactly once.
+   */
+  const runPartnerVoicemailAction = (): void => {
+    partnerIntake.noteVoicemailActionTaken();
+    if (partnerVoicemailTimer) {
+      clearTimeout(partnerVoicemailTimer);
+      partnerVoicemailTimer = null;
+    }
+    emitDiag("voice_bridge_partner_voicemail_action", {});
+    void (async () => {
+      let script: string | undefined;
+      if (opts.voicemail) {
+        try {
+          const result = await opts.voicemail.execute();
+          script = result.script?.trim() || undefined;
+          if (result.alreadyBeingLeft) {
+            // The edge is already speaking the message into this mailbox:
+            // hanging up would cut it off, so this side just goes quiet
+            // and lets the edge end the call.
+            return;
+          }
+          voicemailReachedAccepted = result.ok;
+          if (script) {
+            voicemailScriptGiven = true;
+            voicemailScriptGivenAtMs = Date.now();
+            voicemailScriptChars = script.length;
+          }
+        } catch (err) {
+          console.error("gemini-bridge: partner voicemail record failed", err);
+        }
+      }
+      if (script) {
+        try {
+          session.sendRealtimeInput({
+            text:
+              "[Coordinator, speak aloud now] That was the seller's voicemail. Leave exactly " +
+              `this one message, once, and nothing else: "${script}" Then call end_call and ` +
+              "say nothing more. Never attempt a transfer to a recording."
+          });
+          return;
+        } catch (err) {
+          console.error("gemini-bridge: partner voicemail cue failed", err);
+        }
+      }
+      // No script (or the cue could not land): hang up cleanly rather
+      // than sit silent in a mailbox until the recording limit.
+      try {
+        await opts.hangup?.execute({ reason: "partner seller voicemail, no message" });
+      } catch (err) {
+        console.error("gemini-bridge: partner voicemail hangup failed", err);
+      }
+    })();
+  };
+
+  const handlePartnerIntakeAction = (action: PartnerIntakeAction): void => {
+    if (action === "leave_message_or_hangup") {
+      runPartnerVoicemailAction();
+    } else if (action === "greet") {
+      emitDiag("voice_bridge_partner_seller_live", {});
+    }
+  };
+
+  /** Arm the hard voicemail ceiling once the mailbox greeting is heard. */
+  const armPartnerVoicemailCeiling = (): void => {
+    if (partnerVoicemailTimer) return;
+    partnerVoicemailTimer = setTimeout(() => {
+      partnerVoicemailTimer = null;
+      if (ended) return;
+      handlePartnerIntakeAction(partnerIntake.tick(Date.now()));
+    }, PARTNER_VOICEMAIL_CEILING_MS);
+  };
+
   /** One blind re-press if the first Telnyx-OK tone did not connect a human. */
   const armIvrRefallback = (): void => {
     if (!ivrGate || ivrRefallbackArmed) return;
@@ -1817,6 +1933,7 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
         });
       } else {
         emitDiag("voice_bridge_ivr_gate_pressed", { digits, source });
+        partnerIntake.noteAcceptPressed();
         sendPostAcceptCue();
         armIvrRefallback();
       }
@@ -2057,7 +2174,7 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
     declarations.push({
       name: "transfer_to_owner",
       description: intakeInboundForward
-        ? `Connect this live caller to ${transferTargetName || "the right person on the team"}. Call it once you have their name and callback number, or right away if they ask for a person. Before calling this tool, tell them one moment while you get ${transferTargetName || "the right person"} on the line.`
+        ? `Connect this live caller to ${transferTargetName || "the right person on the team"}. Call it immediately after your opening line, before collecting any name, callback number, or email. Before calling this tool, tell them one moment while you get ${transferTargetName || "the right person"} on the line.`
         : intake
         ? `Warm-transfer this live call to ${transferTargetName || "the team member handling this lead"}. Call ONLY after the person confirms that now is a good time to talk. Before calling this tool, tell them one moment while you get ${transferTargetName || "the right person"} on the line.`
         : "Warm-transfer the live phone call to the business owner/staff. Call ONLY when the caller explicitly asks for a human, indicates urgency, or raises a matter you cannot handle. Before calling this tool, briefly reassure the caller you're connecting them now.",
@@ -2281,7 +2398,8 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
               agentName: intake.transferAgentName,
               canBook: declarations.some((d) => d.name === "calendar_book_appointment")
             }
-          : undefined
+          : undefined,
+        outboundGuardsArmed ? resolvedLeadType : undefined
       )
     : systemInstructionForBusiness(
         opts.businessName,
@@ -2459,8 +2577,40 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
         if (transcriptFrame.callerText) {
           callerBeepBuf += transcriptFrame.callerText;
           if (looksMachineGenerated(callerBeepBuf)) heardMachinePhrase = true;
+          if (outboundGuardsArmed) {
+            if (screenerHold.noteCallerText(transcriptFrame.callerText)) {
+              // Entering SCREENER_HOLD: clear anything already queued so
+              // the pitch does not finish playing into the screen.
+              try {
+                const holdSock = openMediaSocket();
+                if (holdSock) holdSock.send(telnyxClearMessage());
+              } catch (err) {
+                console.error("gemini-bridge: telnyx clear failed (screener hold)", err);
+              }
+              emitDiag("voice_bridge_screener_hold_entered", {});
+            }
+          }
         }
-        if (transcriptFrame.turnComplete) callerBeepBuf = "";
+        if (ivrGate && transcriptFrame.callerText) {
+          const partnerStateBefore = partnerIntake.state();
+          const partnerAction = partnerIntake.noteCallerText(
+            transcriptFrame.callerText,
+            Date.now()
+          );
+          if (
+            partnerStateBefore !== "SELLER_VOICEMAIL" &&
+            partnerIntake.state() === "SELLER_VOICEMAIL"
+          ) {
+            heardMachinePhrase = true;
+            emitDiag("voice_bridge_partner_seller_voicemail", {});
+            armPartnerVoicemailCeiling();
+          }
+          handlePartnerIntakeAction(partnerAction);
+        }
+        if (transcriptFrame.turnComplete) {
+          callerBeepBuf = "";
+          if (outboundGuardsArmed) screenerHold.noteAssistantTurnComplete();
+        }
         if (transcriptRecorder) {
           void transcriptRecorder.ingest(message, { assistantMuted: modelAudioMuted });
         }
@@ -2493,6 +2643,37 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
           if (leaks.length > 0) handleProtocolLeak(leaks);
         }
         if (transcriptFrame.turnComplete) protocolFirewall.endAssistantTurn();
+        // SELLER-PITCH GUARD, before the audio loop like the firewalls
+        // above: a buyer (or unknown-type) lead never hears a valuation
+        // pitch on an outbound call. Same clear-and-suppress ordering.
+        if (
+          outboundGuardsArmed &&
+          transcriptFrame.assistantText &&
+          sellerPitchSuppressed({
+            leadType: resolvedLeadType,
+            assistantText: transcriptFrame.assistantText,
+            callerText: callerSpeech.turns().join(" ")
+          })
+        ) {
+          suppressTurnAudio = true;
+          try {
+            const pitchSock = openMediaSocket();
+            if (pitchSock) pitchSock.send(telnyxClearMessage());
+          } catch (err) {
+            console.error("gemini-bridge: telnyx clear failed (seller pitch)", err);
+          }
+          emitDiag("voice_bridge_seller_pitch_suppressed", {
+            lead_type: resolvedLeadType
+          });
+          if (!modelAudioMuted && sellerPitchCuesSent < GUARD_MAX_CUES) {
+            sellerPitchCuesSent++;
+            try {
+              session.sendRealtimeInput({ text: SELLER_PITCH_SUPPRESSED_CUE });
+            } catch (err) {
+              console.error("gemini-bridge: seller-pitch cue failed", err);
+            }
+          }
+        }
         if (transcriptFrame.assistantText) {
           const callerText = callerSpeech.turns().join(" ");
           if (
@@ -2551,7 +2732,13 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
         // Withheld audio is COUNTED, never silently vanished: mutedChunks in
         // the teardown diag is how a "the AI went quiet" report is told apart
         // from a session that generated nothing.
-        if (audioChunks.length > 0 && (modelAudioMuted || suppressTurnAudio)) {
+        if (
+          audioChunks.length > 0 &&
+          (modelAudioMuted ||
+            suppressTurnAudio ||
+            (outboundGuardsArmed && screenerHold.suppressAssistantAudio()) ||
+            (ivrGate != null && partnerIntake.suppressAssistantAudio()))
+        ) {
           diag.mutedChunks += audioChunks.length;
         } else {
           for (const chunk of audioChunks) {
@@ -2969,6 +3156,17 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
       }
 
       if (name === "capture_lead" && intake) {
+        // Partner live-transfer fast path (partner-transfer-fast-path.ts):
+        // capture before any transfer attempt does not run intake, it
+        // starts the transfer. Fields the model already holds are still
+        // merged below so nothing learned is lost, but the tool answer
+        // and the coordinator cue both send it to transfer_to_owner now.
+        // After a failed transfer capture proceeds as today.
+        const partnerDecision = decidePartnerCapture({
+          inboundForward: intakeInboundForward,
+          transferAttempted: transferAttemptCount > 0,
+          transferFailed: forwardTried || transferFailedLiveLead
+        });
         // Bridge-local: merge the captured fields so getLead() can return them
         // for the post-call SMS. Non-empty string values only.
         const args = (call.args ?? {}) as Record<string, unknown>;
@@ -2980,6 +3178,18 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
             merged.push(field);
           }
         }
+        if (partnerDecision.action === "transfer_first") {
+          emitDiag("voice_bridge_partner_capture_redirected_to_transfer", {
+            captured_fields: merged
+          });
+          try {
+            session.sendRealtimeInput({ text: PARTNER_TRANSFER_FIRST_CUE });
+          } catch (err) {
+            console.error("gemini-bridge: partner transfer-first cue failed", err);
+          }
+          sendToolResponse(call.id, name, { ok: false, detail: partnerDecision.detail });
+          continue;
+        }
         sendToolResponse(call.id, name, {
           ok: merged.length > 0,
           detail: merged.length > 0 ? `captured: ${merged.join(", ")}` : "empty_capture"
@@ -2988,6 +3198,22 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
       }
 
       if (name === "transfer_to_owner" && opts.transfer) {
+        // Partner intake state machine: a transfer is only ever attempted
+        // to a live seller, never to the partner menu, the connecting
+        // wait, or the seller's voicemail greeting.
+        if (ivrGate && !partnerIntake.transferAllowed()) {
+          emitDiag("voice_bridge_partner_transfer_refused", {
+            state: partnerIntake.state()
+          });
+          sendToolResponse(call.id, name, {
+            ok: false,
+            detail:
+              partnerIntake.state() === "SELLER_VOICEMAIL"
+                ? "that is the seller's voicemail, not a live person: never transfer a recording"
+                : "the seller is not live on the line yet: stay silent and wait to be connected"
+          });
+          continue;
+        }
         const reason = typeof call.args?.reason === "string" ? (call.args.reason as string) : undefined;
         // Decide and latch BEFORE the async IIFE. The handler used to return
         // immediately via `void (async () => execute())()`, so a second
@@ -4028,7 +4254,11 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
           if (a > peak) peak = a;
         }
         if (peak > diag.uplinkPeakSampleWindow) diag.uplinkPeakSampleWindow = peak;
-        if (beepDetector && opts.onBeepDetected && !beepSpeakIssued && !ended) {
+        if (beepDetector && ivrGate && !ended) {
+          if (beepDetector.push(samples)) {
+            handlePartnerIntakeAction(partnerIntake.noteBeep(Date.now()));
+          }
+        } else if (beepDetector && opts.onBeepDetected && !beepSpeakIssued && !ended) {
           if (beepDetector.push(samples)) {
             const decision = shouldSpeakOnBridgeBeep({
               iosScreening,

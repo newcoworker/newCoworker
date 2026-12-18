@@ -69,6 +69,8 @@ import {
 import { readLeadSourceDisplayNames } from "./public-lead-source.js";
 import { callerSavedNameLine } from "./greeting-name.js";
 import { loadVoiceContactTimeline } from "./contact-context.js";
+import { loadVoiceCallbackContext } from "./callback-context.js";
+import { resolveVoiceLeadType } from "./outbound-call-guards.js";
 import {
   loadContactPreferredLanguage,
   resolveVoiceLanguagePrefs
@@ -2614,6 +2616,16 @@ async function bootGeminiCall(args: {
             const summary = (memRow as { summary_md?: string | null }).summary_md?.trim();
             if (summary) segments.push(summary);
             customerMemorySummary = segments.length > 0 ? segments.join("\n") : undefined;
+            // Strict lead_type scoping on outbound calls: resolve from
+            // stored facts (pinned notes / summary carry the cadence
+            // writers' `lead_type:` line) plus the run context note.
+            if (intake && callDirection === "outbound" && !intake.leadType) {
+              intake.leadType = resolveVoiceLeadType([
+                intake.contextNote,
+                pinned,
+                summary
+              ]);
+            }
           }
         } catch (memErr) {
           console.warn("voice-bridge: customer_memories lookup failed (non-fatal)", {
@@ -2648,6 +2660,25 @@ async function bootGeminiCall(args: {
         recentInteractionsNote =
           (await loadVoiceContactTimeline(supabase, businessId, trustedFromE164)) ??
           undefined;
+      }
+
+      // Inbound callback context (callback-context.ts): recent outbound
+      // attempts to this caller + the assigned agent, so a seller calling
+      // back minutes later hears "our office called you, let me connect
+      // you with your agent" instead of "I cannot see who called".
+      // Inbound only: on a call WE placed the attempts are this call.
+      // Same trusted-number, non-staff, fail-open gates as above.
+      if (trustedFromE164 && !callerIsStaff && callDirection === "inbound") {
+        const callbackNote = await loadVoiceCallbackContext(
+          supabase,
+          businessId,
+          trustedFromE164
+        );
+        if (callbackNote) {
+          recentInteractionsNote = recentInteractionsNote
+            ? `${recentInteractionsNote}\n${callbackNote}`
+            : callbackNote;
+        }
       }
 
       // Booking-status line (booking-context.ts): the caller's live

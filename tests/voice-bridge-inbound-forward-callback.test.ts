@@ -85,7 +85,9 @@ describe("inbound warm forward: greeting cue", () => {
     expect(cue).toContain('("Hi there")');
     expect(cue).toContain("Gabrielle Mota");
     expect(cue).toContain("transfer_to_owner");
-    expect(cue).toContain("best callback number");
+    // Dec 18 audit fast path: transfer first, no pre-transfer callback ask.
+    expect(cue).not.toContain("best callback number");
+    expect(cue).toContain("Do not ask for a callback number or email before the transfer");
   });
 });
 
