@@ -2126,6 +2126,78 @@ describe("availability guard late-join gate", () => {
     });
   });
 
+  it.each([
+    ["an Error", new Error("notify down")],
+    ["a non-Error", "notify down"]
+  ])("still rewrites when the team notify throws %s", async (_label, thrown) => {
+    const result = await guardOutgoingTimeConfirmation(
+      {
+        businessId: BIZ,
+        reply: invite,
+        customerText: ask,
+        now: lateNow,
+        timezone: "America/Phoenix",
+        customerPhone: "+15555550101"
+      },
+      {
+        lateJoinCalendar: async () => ({
+          readable: true,
+          contactMeetingActive: true,
+          nextEventStartsAt: "2026-12-18T18:30:00.000Z",
+          bookingLink: "https://book.example.com/test"
+        }),
+        notifyTeam: async () => {
+          throw thrown;
+        }
+      }
+    );
+    expect(result.rewritten).toBe(true);
+    expect(result.reason).toBe("late_join_next_event_soon");
+    expect(result.reply).toContain("https://book.example.com/test");
+    expect(result.reply).not.toContain("jump on in");
+  });
+
+  it("fails closed on a bare affirmation with no identity and no clock", async () => {
+    const alerts: string[] = [];
+    const result = await guardOutgoingTimeConfirmation(
+      {
+        businessId: BIZ,
+        reply: "Yes, absolutely, go ahead.",
+        customerText: ask,
+        timezone: "America/Phoenix"
+      },
+      {
+        notifyTeam: async (_id, reason) => {
+          alerts.push(reason);
+        }
+      }
+    );
+    expect(result.rewritten).toBe(true);
+    expect(result.reason).toBe("late_join_calendar_unreadable");
+    expect(alerts).toEqual(["late_join_calendar_unreadable"]);
+  });
+
+  it("fails closed when the calendar throws a non-Error, default notify", async () => {
+    const result = await guardOutgoingTimeConfirmation(
+      {
+        businessId: BIZ,
+        reply: invite,
+        customerText: ask,
+        now: lateNow,
+        timezone: "America/Phoenix",
+        customerPhone: "+15555550101"
+      },
+      {
+        lateJoinCalendar: async () => {
+          throw "calendar down";
+        }
+      }
+    );
+    expect(result.rewritten).toBe(true);
+    expect(result.reason).toBe("late_join_calendar_unreadable");
+    expect(result.reply).not.toContain("jump on in");
+  });
+
   it("fails closed when the calendar cannot be read", async () => {
     const result = await guardOutgoingTimeConfirmation(
       {

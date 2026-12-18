@@ -7,7 +7,8 @@ describe("isLeadNotificationSms", () => {
     "New Portal Lead! Name: Test Lead B",
     "Lead alert Name: Test Lead A Email: lead@example.com",
     "Viewed Property: 123 Example Street Name: Test Lead A",
-    "Requested a tour Name: Test Lead A Phone: +15555550101"
+    "Requested a tour Name: Test Lead A Phone: +15555550101",
+    "Lead details Name: Test Lead A Phone: +15555550101 Email: lead@example.com"
   ])("detects %s", (text) => {
     expect(isLeadNotificationSms(text)).toBe(true);
   });
@@ -17,6 +18,8 @@ describe("isLeadNotificationSms", () => {
     "your lead agent was great",
     "Can you send me the property details?",
     "Name: Test Lead A",
+    "Name: Test A Phone: +15555550101 Email: a@example.com",
+    "Lead Name: Test A Phone: +15555550101",
     ""
   ])("does not detect %s", (text) => {
     expect(isLeadNotificationSms(text)).toBe(false);

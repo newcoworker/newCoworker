@@ -60,6 +60,9 @@ describe("parseFollowUpStopReply", () => {
     "Stop by tomorrow",
     "F, Test Lead A",
     "Stop follow up",
+    "S, !",
+    "Stop stop",
+    "S, unsubscribe",
     ""
   ])("rejects %s", (text) => {
     expect(parseFollowUpStopReply(text)).toBeNull();
@@ -81,6 +84,24 @@ describe("handleFollowUpStopReply", () => {
     expect(fx.cancelScheduledSms).toHaveBeenCalledWith(leadA);
     expect(fx.reply).toHaveBeenCalledWith(
       expect.stringContaining("Stopped AI follow-up for Test Lead A"),
+      "fu-stop-ok"
+    );
+  });
+
+  it("falls back to the command name and singularizes one run", async () => {
+    const fx = effects();
+    fx.cancelFollowUpRuns.mockResolvedValue(1);
+    fx.cancelScheduledSms.mockResolvedValue(3);
+    const unnamed = { ...leadA, name: "  " };
+    const outcome = await handleFollowUpStopReply({
+      isStaff: true,
+      name: "",
+      candidates: [unnamed],
+      effects: fx
+    });
+    expect(outcome).toMatchObject({ kind: "stopped", canceledRuns: 1, canceledScheduledSms: 3 });
+    expect(fx.reply).toHaveBeenCalledWith(
+      expect.stringContaining("canceled 1 follow-up run and 3 scheduled texts."),
       "fu-stop-ok"
     );
   });
