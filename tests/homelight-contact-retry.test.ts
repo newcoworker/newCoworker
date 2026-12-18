@@ -15,6 +15,7 @@ import {
   decideHomeLightContactRetry,
   findHomeLightContactEmailStep,
   flowHasDetailsNotify,
+  homeLightContactBrowseHandoffLogsAsError,
   homeLightContactExhaustedLog,
   isHomeLightContactDetailsStep,
   isHomeLightDetailsNotify,
@@ -321,6 +322,19 @@ describe("HomeLight contact browse fallback and resume", () => {
     expect(contactBrowseFailureIsTerminal(spendCap)).toBe(true);
     expect(contactBrowseFailureIsTerminal("browse_action: spend cap reached")).toBe(false);
     expect(contactBrowseFailureIsTerminal("Timeout 10000ms exceeded")).toBe(false);
+    const miss = 'browse_action: click_text "Contact Details": no matching control on the page';
+    expect(homeLightContactBrowseHandoffLogsAsError({ websiteKind: "ok" })).toBe(false);
+    expect(homeLightContactBrowseHandoffLogsAsError({ websiteKind: "defer", websiteError: spendCap })).toBe(
+      false
+    );
+    expect(homeLightContactBrowseHandoffLogsAsError({ websiteKind: "fail", websiteError: miss })).toBe(false);
+    expect(homeLightContactBrowseHandoffLogsAsError({ websiteKind: "fail" })).toBe(false);
+    expect(
+      homeLightContactBrowseHandoffLogsAsError({
+        websiteKind: "fail",
+        websiteError: `browse_action: ${spendCap}`
+      })
+    ).toBe(true); // pragma: allowlist secret
   });
 
   it("covers the empty and refused edges of the decision helpers", () => {
