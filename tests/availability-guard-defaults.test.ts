@@ -10,8 +10,16 @@ vi.mock("@/lib/booking-page/service", () => ({
 vi.mock("@/lib/db/businesses", () => ({
   getBusinessTimezone: vi.fn()
 }));
+vi.mock("@/lib/calendar-tools/event-search", () => ({
+  searchWorkspaceCalendars: vi.fn()
+}));
+vi.mock("@/lib/voice-tools/connections", () => ({
+  resolveCalendarConnection: vi.fn()
+}));
 
-import { findCalendarSlots } from "@/lib/calendar-tools/handlers";
+import { findCalendarSlots, getWorkspaceBusyBlocks } from "@/lib/calendar-tools/handlers";
+import { searchWorkspaceCalendars } from "@/lib/calendar-tools/event-search";
+import { resolveCalendarConnection } from "@/lib/voice-tools/connections";
 import { listSlotsForBusiness } from "@/lib/booking-page/service";
 import { getBusinessTimezone } from "@/lib/db/businesses";
 import { guardOutgoingTimeConfirmation } from "@/lib/calendar-tools/availability-guard";
@@ -26,6 +34,9 @@ describe("availability guard default dependencies", () => {
     vi.mocked(findCalendarSlots).mockReset();
     vi.mocked(listSlotsForBusiness).mockReset();
     vi.mocked(getBusinessTimezone).mockReset();
+    vi.mocked(getWorkspaceBusyBlocks).mockReset();
+    vi.mocked(searchWorkspaceCalendars).mockReset();
+    vi.mocked(resolveCalendarConnection).mockReset();
   });
 
   it("uses the platform calendar lookup and the stored business timezone", async () => {
@@ -308,5 +319,118 @@ describe("availability guard default dependencies", () => {
     expect(result.reason).toBe("owner_schedule_paste");
     expect(findSlots).not.toHaveBeenCalled();
     expect(notifyTeam).not.toHaveBeenCalled();
+  });
+});
+
+
+describe("availability guard default late-join calendar evidence", () => {
+  const lateNow = new Date("2026-12-18T15:00:00.000Z");
+  const baseArgs = {
+    businessId: "11111111-1111-4111-8111-111111111111",
+    reply: "No worries, jump on in: https://example.com/meet",
+    customerText: "Sorry, is it too late to jump on?",
+    customerEmail: "lead@example.com",
+    customerPhone: "+15555550101",
+    now: lateNow,
+    timezone: "America/Phoenix"
+  };
+  const event = (patch: Record<string, unknown> = {}) => ({
+    id: "evt-1",
+    title: "Call",
+    start: "2026-12-18T14:30:00.000Z",
+    end: "2026-12-18T15:30:00.000Z",
+    allDay: false,
+    attendees: [],
+    ...patch
+  });
+  const search = (events: unknown[], patch: Record<string, unknown> = {}) =>
+    vi.mocked(searchWorkspaceCalendars).mockResolvedValue({
+      events,
+      incomplete: false,
+      unreadable: false,
+      ...patch
+    } as never);
+  const run = () =>
+    guardOutgoingTimeConfirmation(baseArgs, { notifyTeam: vi.fn(async () => undefined) });
+
+  it("fails closed on incomplete and unreadable searches", async () => {
+    search([], { incomplete: true });
+    expect((await run()).reason).toBe("late_join_calendar_unreadable");
+    search([], { unreadable: true });
+    expect((await run()).reason).toBe("late_join_calendar_unreadable");
+  });
+
+  it("fails closed when no usable calendar connection exists", async () => {
+    search([event()]);
+    vi.mocked(resolveCalendarConnection).mockResolvedValue(null as never);
+    expect((await run()).reason).toBe("late_join_calendar_unreadable");
+    vi.mocked(resolveCalendarConnection).mockResolvedValue({
+      provider: "google",
+      needsReauth: true
+    } as never);
+    expect((await run()).reason).toBe("late_join_calendar_unreadable");
+    vi.mocked(resolveCalendarConnection).mockResolvedValue({
+      provider: "caldav"
+    } as never);
+    expect((await run()).reason).toBe("late_join_calendar_unreadable");
+  });
+
+  it("fails closed when busy blocks are missing or incomplete", async () => {
+    search([event()]);
+    vi.mocked(resolveCalendarConnection).mockResolvedValue({ provider: "microsoft" } as never);
+    vi.mocked(getWorkspaceBusyBlocks).mockResolvedValue(null as never);
+    expect((await run()).reason).toBe("late_join_calendar_unreadable");
+    vi.mocked(getWorkspaceBusyBlocks).mockResolvedValue({
+      complete: false,
+      busy: []
+    } as never);
+    expect((await run()).reason).toBe("late_join_calendar_unreadable");
+  });
+
+  it("allows an active meeting and ignores unusable events and distant blocks", async () => {
+    search([
+      event({ allDay: true }),
+      event({ start: null }),
+      event({ start: "not-a-date" }),
+      event({ start: "2026-12-18T16:00:00.000Z" }),
+      event({ end: "not-a-date" }),
+      event({ end: null })
+    ]);
+    vi.mocked(resolveCalendarConnection).mockResolvedValue({ provider: "google" } as never);
+    vi.mocked(getWorkspaceBusyBlocks).mockResolvedValue({
+      complete: true,
+      busy: [
+        { start: new Date("2026-12-18T14:30:00.000Z"), end: new Date("2026-12-18T15:30:00.000Z") },
+        { start: new Date("2026-12-18T15:20:00.000Z"), end: new Date("2026-12-18T16:00:00.000Z") },
+        { start: new Date("invalid"), end: new Date("invalid") }
+      ]
+    } as never);
+    const result = await run();
+    expect(result.rewritten).toBe(false);
+    expect(result.reason).toBe("late_join_meeting_active");
+  });
+
+  it("rewrites when another event starts within 15 minutes", async () => {
+    search([event()]);
+    vi.mocked(resolveCalendarConnection).mockResolvedValue({ provider: "google" } as never);
+    vi.mocked(getWorkspaceBusyBlocks).mockResolvedValue({
+      complete: true,
+      busy: [
+        { start: new Date("2026-12-18T15:10:00.000Z"), end: new Date("2026-12-18T16:00:00.000Z") },
+        { start: new Date("2026-12-18T15:01:00.000Z"), end: new Date("2026-12-18T15:30:00.000Z") }
+      ]
+    } as never);
+    const result = await run();
+    expect(result.rewritten).toBe(true);
+    expect(result.reason).toBe("late_join_next_event_soon");
+  });
+
+  it("rewrites when no contact meeting is active", async () => {
+    search([event({ end: "2026-12-18T14:45:00.000Z" })]);
+    vi.mocked(resolveCalendarConnection).mockResolvedValue({ provider: "google" } as never);
+    vi.mocked(getWorkspaceBusyBlocks).mockResolvedValue({ complete: true, busy: [] } as never);
+    const result = await run();
+    expect(result.rewritten).toBe(true);
+    expect(result.reason).toBe("late_join_meeting_not_active");
   });
 });

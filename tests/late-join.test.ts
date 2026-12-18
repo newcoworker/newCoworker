@@ -28,6 +28,8 @@ describe("late-join detector", () => {
 
   it("leaves ordinary replies alone", () => {
     expect(inboundAsksLateJoin("I will be 5 mins late")).toBe(false);
+    expect(inboundAsksLateJoin("")).toBe(false);
+    expect(replyInvitesImmediateJoin("")).toBe(false);
     expect(replyInvitesImmediateJoin("Thanks, see you tomorrow.")).toBe(false);
     expect(
       lateJoinNeedsCalendarCheck({
@@ -65,6 +67,15 @@ describe("late-join decision", () => {
         }
       })
     ).toEqual({ allowed: true, reason: "late_join_meeting_active" });
+  });
+
+  it("rewrites when the contact meeting is not active", () => {
+    expect(
+      lateJoinDecision({
+        now,
+        evidence: { readable: true, contactMeetingActive: false }
+      })
+    ).toEqual({ allowed: false, reason: "late_join_meeting_not_active" });
   });
 
   it("fails closed when the calendar cannot be read", () => {
