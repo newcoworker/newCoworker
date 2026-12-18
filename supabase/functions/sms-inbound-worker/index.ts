@@ -1331,7 +1331,7 @@ async function runSuppressedSmsBackstopSweep(
         .lte("created_at", cutoffIso)
         .or("suppressing_run_ids.not.is.null,reply_decision_final_at.is.null")
         .order("created_at", { ascending: true })
-        .limit(10);
+        .limit(25);
     const [doneRes, pendingRes] = await Promise.all([
       baseQuery().eq("status", "done").eq("last_error", "suppressed_by_ai_flow"),
       baseQuery().eq("status", "pending")

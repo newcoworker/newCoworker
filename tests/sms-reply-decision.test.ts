@@ -30,6 +30,8 @@ describe("reply decision migration", () => {
     expect(migration).toContain("add column if not exists suppressing_run_ids uuid[]");
     expect(migration).toContain("add column if not exists suppressed_backstop_at timestamptz");
     expect(migration).toContain("sms_inbound_jobs_suppressed_backstop_idx");
+    // Historical suppressed closes are marked handled, not paged on deploy.
+    expect(migration).toContain("set suppressed_backstop_at = pg_catalog.now()");
   });
 
   it("claim skips non-final customer jobs with a 60 second fallback, staff exempt", () => {

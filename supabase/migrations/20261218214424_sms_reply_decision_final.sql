@@ -49,6 +49,15 @@ comment on column public.sms_inbound_jobs.suppressing_run_ids is
 comment on column public.sms_inbound_jobs.suppressed_backstop_at is
   'When the suppressed-reply backstop handled this row: owning-run reply or team alert evidence found, or the backstop team alert sent. Null means the sweep still owes this row a check.';
 
+-- Historical suppressed closes predate owner recording, so the sweep
+-- cannot judge them and must not page the team for old leads on deploy.
+-- Mark them handled; only rows suppressed from here on are swept.
+update public.sms_inbound_jobs
+set suppressed_backstop_at = pg_catalog.now()
+where status = 'done'
+  and last_error = 'suppressed_by_ai_flow'
+  and suppressed_backstop_at is null;
+
 create index if not exists sms_inbound_jobs_suppressed_backstop_idx
   on public.sms_inbound_jobs (created_at)
   where suppress_reply = true
