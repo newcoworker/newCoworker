@@ -142,6 +142,7 @@ import {
   type Tapback
 } from "../_shared/sms_tapback.ts";
 import { autoResponderVerdict, isReplyFlood } from "../_shared/sms_auto_responder.ts";
+import { isLeadNotificationSms } from "../_shared/lead_notification_sms.ts";
 import {
   assistantMessageInvitesReply,
   formatEmojiOnlyAnswerNote,
@@ -2321,6 +2322,49 @@ serve(async (req: Request) => {
       await telemetryRecord(supabase, "sms_worker_suppressed_ai_flow", {
         job_id: job.id,
         business_id: job.business_id
+      });
+      processed += 1;
+      continue;
+    }
+
+
+    // Third-party lead notifications are machine notices about a lead, not
+    // the lead speaking. A suppressing AiFlow above may own intake; otherwise
+    // the default coworker must not reply to the alert sender as the buyer.
+    // The inbound still lands on the sender timeline for audit.
+    if (!job.staff_kind && fromE164 && isLeadNotificationSms(userText)) {
+      await supabase.rpc("complete_sms_inbound_job", {
+        p_job_id: job.id,
+        p_status: "done",
+        p_telnyx_outbound_message_id: null,
+        p_rowboat_conversation_id: null,
+        p_last_error: "suppressed_lead_notification"
+      });
+      await clearJobReplyCache(supabase, job.id);
+      const { error: stampErr } = await supabase
+        .from("sms_inbound_jobs")
+        .update({ customer_e164: fromE164 })
+        .eq("id", job.id)
+        .is("customer_e164", null);
+      if (stampErr) console.error("lead notification customer_e164 stamp", stampErr);
+      const { error: memErr } = await supabase.rpc("record_customer_interaction", {
+        p_business_id: job.business_id,
+        p_customer_e164: fromE164,
+        p_channel: "sms",
+        p_display_name: null
+      });
+      if (memErr) console.error("record_customer_interaction (lead notification sms)", memErr);
+      await telemetryRecord(supabase, "sms_worker_suppressed_lead_notification", {
+        job_id: job.id,
+        business_id: job.business_id
+      });
+      await systemLog(supabase, {
+        businessId: job.business_id,
+        source: "sms_worker",
+        level: "info",
+        event: "sms_lead_notification_suppressed",
+        message: `No reply sent to lead-notification sender ${fromE164}`,
+        payload: { job_id: job.id, preview: userText.slice(0, 120) }
       });
       processed += 1;
       continue;

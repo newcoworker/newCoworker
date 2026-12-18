@@ -108,6 +108,12 @@ import {
   type FollowUpContactRow
 } from "../_shared/ai_flows/follow_up_reply.ts";
 import {
+  handleFollowUpStopReply,
+  parseFollowUpStopReply,
+  type FollowUpStopCandidate
+} from "../_shared/ai_flows/follow_up_stop_reply.ts";
+import { flowIsLeadFollowUp } from "../_shared/ai_flows/customer_called.ts";
+import {
   contactAliasOrFilter,
   emailContactKey,
   emailIlikePattern,
@@ -2818,6 +2824,251 @@ async function tryFollowUpTag(args: FollowUpTagArgs): Promise<Response | null> {
   });
 }
 
+
+/**
+ * Stop AI follow-up for a named lead from a teammate text ("Stop Test Lead A",
+ * "S, Test Lead A"). This is not carrier opt-out: the lead can still text in
+ * and be answered. Only the follow-up machinery is stopped.
+ */
+async function tryFollowUpStop(args: FollowUpTagArgs): Promise<Response | null> {
+  const {
+    supabase,
+    businessId,
+    from,
+    body,
+    ackTo,
+    eventId,
+    envelope,
+    telnyxApiKey,
+    messagingProfileId,
+    smsFromE164
+  } = args;
+  const name = parseFollowUpStopReply(body);
+  if (!name) return null;
+
+  const { data: memberRow, error: memberErr } = await supabase
+    .from("ai_flow_team_members")
+    .select("id")
+    .eq("business_id", businessId)
+    .eq("phone_e164", from)
+    .eq("active", true)
+    .maybeSingle();
+  if (memberErr) {
+    console.error("follow-up stop roster gate", memberErr);
+    return new Response(JSON.stringify({ ok: false, error: "team_lookup_failed" }), {
+      status: 503,
+      headers: { "Content-Type": "application/json" }
+    });
+  }
+  let isOwner = false;
+  if (!memberRow) {
+    const ownerCheck = await isBusinessOwnerPhone(supabase, businessId, from);
+    if (ownerCheck.readFailed) {
+      return new Response(JSON.stringify({ ok: false, error: "team_lookup_failed" }), {
+        status: 503,
+        headers: { "Content-Type": "application/json" }
+      });
+    }
+    isOwner = ownerCheck.owner;
+  }
+  if (!memberRow && !isOwner) return null;
+
+  const ackProfile = messagingProfileId;
+  const ackFrom = ackTo || smsFromE164;
+  const ack = async (text: string, keySuffix: string): Promise<Response> => {
+    let ackSent: string | null = null;
+    if (telnyxApiKey && ackProfile) {
+      const send = await sendQuotaReservedSms(supabase, businessId, {
+        apiKey: telnyxApiKey,
+        messagingProfileId: ackProfile,
+        fromE164: ackFrom,
+        toE164: from,
+        text,
+        idempotencyKey: `${eventId}:${keySuffix}`
+      }, { surface: "follow_up_stop_ack" });
+      if (!send.ok) console.error("follow-up stop ack reply", send.status, send.body.slice(0, 300));
+      else ackSent = text;
+    }
+    await persistOfferReplyJob({
+      supabase,
+      businessId,
+      eventId,
+      envelope,
+      from,
+      staffKind: "team",
+      ackSent
+    });
+    return new Response(JSON.stringify({ ok: true, follow_up_stop: keySuffix }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" }
+    });
+  };
+
+  const firstToken = name.split(/\s+/)[0].replace(/[%_\\]/g, "\\$&");
+  const select =
+    "id, display_name, customer_e164, email, tags, type, never_auto_follow_up, updated_at";
+  const [namedRes, recentRes] = await Promise.all([
+    supabase
+      .from("contacts")
+      .select(select)
+      .eq("business_id", businessId)
+      .ilike("display_name", `%${firstToken}%`)
+      .order("updated_at", { ascending: false })
+      .limit(100),
+    supabase
+      .from("contacts")
+      .select(select)
+      .eq("business_id", businessId)
+      .order("updated_at", { ascending: false })
+      .limit(FOLLOW_UP_CANDIDATE_SCAN)
+  ]);
+  if (namedRes.error || recentRes.error) {
+    console.error("follow-up stop candidate lookup", namedRes.error ?? recentRes.error);
+    return await ack(
+      "Could not look up that lead just now, so nothing was stopped. Please try again.",
+      "fu-stop-lookup-error"
+    );
+  }
+  const staff = await loadStaffMatcher(supabase, businessId);
+  if (staff.readFailed) {
+    return await ack(
+      "Could not verify our team's numbers just now, so nothing was stopped. Please try again.",
+      "fu-stop-staff-error"
+    );
+  }
+  const byId = new Map<string, Record<string, unknown>>();
+  for (const row of [...(namedRes.data ?? []), ...(recentRes.data ?? [])]) {
+    if (row && typeof row.id === "string" && !byId.has(row.id)) byId.set(row.id, row);
+  }
+  const rows = [...byId.values()] as Array<FollowUpContactRow & {
+    never_auto_follow_up?: boolean | null;
+  }>;
+  const neverById = new Map(rows.map((row) => [row.id, row.never_auto_follow_up === true]));
+  const candidates: FollowUpStopCandidate[] = followUpCandidatesFrom(rows, {
+    senderE164: from
+  })
+    .filter((candidate) => !staff.isStaff(candidate.phone, candidate.type))
+    .map((candidate) => ({
+      ...candidate,
+      neverAutoFollowUp: neverById.get(candidate.contactId) ?? false
+    }));
+
+  let ackResponse: Response | null = null;
+  await handleFollowUpStopReply({
+    isStaff: true,
+    name,
+    candidates,
+    effects: {
+      updateContact: async (candidate, nextTags) => {
+        const { error } = await supabase
+          .from("contacts")
+          .update({
+            never_auto_follow_up: true,
+            tags: nextTags,
+            updated_at: new Date().toISOString()
+          })
+          .eq("id", candidate.contactId)
+          .eq("business_id", businessId);
+        if (error) throw error;
+      },
+      cancelFollowUpRuns: async (candidate) => {
+        const phone = candidate.phone;
+        const match = [
+          `context->trigger->>from.eq.${phone}`,
+          `context->vars->>lead_phone.eq.${phone}`,
+          `context->waiting_reply->>from.eq.${phone}`,
+          `context->waiting_call->>to.eq.${phone}`
+        ].join(",");
+        const { data: runs, error: runsErr } = await supabase
+          .from("ai_flow_runs")
+          .select("id, flow_id, status, context, revision")
+          .eq("business_id", businessId)
+          .in("status", [
+            "queued",
+            "running",
+            "awaiting_reply",
+            "awaiting_call",
+            "awaiting_approval",
+            "awaiting_agent"
+          ])
+          .or(match)
+          .limit(100);
+        if (runsErr) throw runsErr;
+        const runRows = (runs ?? []) as Array<{
+          id: string;
+          flow_id?: string | null;
+          status: string;
+          context?: Record<string, unknown> | null;
+          revision: number;
+        }>;
+        const flowIds = [...new Set(runRows.flatMap((run) => (run.flow_id ? [run.flow_id] : [])))];
+        const followUpFlowIds = new Set<string>();
+        if (flowIds.length > 0) {
+          const { data: flows, error: flowsErr } = await supabase
+            .from("ai_flows")
+            .select("id, definition")
+            .eq("business_id", businessId)
+            .in("id", flowIds);
+          if (flowsErr) throw flowsErr;
+          for (const flow of flows ?? []) {
+            if (flowIsLeadFollowUp(flow.definition)) followUpFlowIds.add(flow.id);
+          }
+        }
+        let canceled = 0;
+        const nowIso = new Date().toISOString();
+        for (const run of runRows) {
+          if (!run.flow_id || !followUpFlowIds.has(run.flow_id)) continue;
+          const { data: updated, error: updateErr } = await supabase
+            .from("ai_flow_runs")
+            .update({
+              status: "canceled",
+              context: {
+                ...(run.context ?? {}),
+                canceled: {
+                  by: "owner_stop_follow_up",
+                  at: nowIso,
+                  from_status: run.status
+                }
+              },
+              claimed_at: null,
+              respond_by_at: null,
+              updated_at: nowIso
+            })
+            .eq("id", run.id)
+            .eq("revision", run.revision)
+            .in("status", [
+              "queued",
+              "running",
+              "awaiting_reply",
+              "awaiting_call",
+              "awaiting_approval",
+              "awaiting_agent"
+            ])
+            .select("id");
+          if (updateErr) throw updateErr;
+          if ((updated ?? []).length > 0) canceled += 1;
+        }
+        return canceled;
+      },
+      cancelScheduledSms: async (candidate) => {
+        const { data, error } = await supabase
+          .from("scheduled_sms")
+          .update({ status: "canceled", error: "owner_stop_follow_up" })
+          .eq("business_id", businessId)
+          .eq("to_e164", candidate.phone)
+          .eq("status", "pending")
+          .select("id");
+        if (error) throw error;
+        return (data ?? []).length;
+      },
+      reply: async (text, keySuffix) => {
+        ackResponse = await ack(text, keySuffix);
+      }
+    }
+  });
+  return ackResponse;
+}
+
 type FollowUpTagTarget = { contactId: string; name: string; phone: string; tags: string[] };
 
 /**
@@ -4500,6 +4751,20 @@ serve(async (req: Request) => {
       // not a digit at all and cannot collide with them, and before the
       // customer path so a teammate's instruction is never answered by the
       // Coworker as if it were a customer message.
+      const followUpStopHandled = await tryFollowUpStop({
+        supabase,
+        businessId,
+        from,
+        body: replyBody,
+        ackTo: to,
+        eventId,
+        envelope,
+        telnyxApiKey,
+        messagingProfileId,
+        smsFromE164
+      });
+      if (followUpStopHandled) return followUpStopHandled;
+
       const followUpHandled = await tryFollowUpTag({
         supabase,
         businessId,

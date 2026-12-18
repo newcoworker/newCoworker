@@ -1,0 +1,24 @@
+import { describe, expect, it } from "vitest";
+import { isLeadNotificationSms } from "../supabase/functions/_shared/lead_notification_sms.ts";
+
+describe("isLeadNotificationSms", () => {
+  it.each([
+    "Your lead Name: Test Lead A Phone: +15555550101 Favorited 123 Example Street",
+    "New Portal Lead! Name: Test Lead B",
+    "Lead alert Name: Test Lead A Email: lead@example.com",
+    "Viewed Property: 123 Example Street Name: Test Lead A",
+    "Requested a tour Name: Test Lead A Phone: +15555550101"
+  ])("detects %s", (text) => {
+    expect(isLeadNotificationSms(text)).toBe(true);
+  });
+
+  it.each([
+    "Hi, I favorited a house on your site",
+    "your lead agent was great",
+    "Can you send me the property details?",
+    "Name: Test Lead A",
+    ""
+  ])("does not detect %s", (text) => {
+    expect(isLeadNotificationSms(text)).toBe(false);
+  });
+});
