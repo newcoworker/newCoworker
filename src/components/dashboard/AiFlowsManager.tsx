@@ -1220,7 +1220,8 @@ function sanitizeStepForSave(step: FlowStep): FlowStep {
     return {
       id: step.id,
       type: step.type,
-      urlVar: step.urlVar,
+      ...(step.url ? { url: step.url } : {}),
+      ...(step.urlVar ? { urlVar: step.urlVar } : {}),
       actions: step.actions,
       forEachLink: step.forEachLink,
       ...(step.forEachLinkMatchVar ? { forEachLinkMatchVar: step.forEachLinkMatchVar } : {}),
@@ -4381,9 +4382,15 @@ function StepFields({
       <div className="space-y-2">
         <Field
           label="Which saved link to open"
-          value={step.urlVar}
-          onChange={(v) => patchStep(index, { urlVar: v })}
-          help="The name of a link an earlier step saved (e.g. lead_url)."
+          value={step.urlVar ?? ""}
+          onChange={(v) => patchStep(index, { urlVar: v.trim() ? v.trim() : undefined })}
+          help="The name of a link an earlier step saved (e.g. lead_url). Leave blank to open the fixed page URL below instead."
+        />
+        <Field
+          label="Fixed page URL (optional)"
+          value={step.url ?? ""}
+          onChange={(v) => patchStep(index, { url: v.trim() ? v.trim() : undefined })}
+          help="A known page to open when no saved link is set, e.g. https://example.com/today. When both are set, the saved link wins and this is the fallback."
         />
         <AlreadyDoneMarkers
           stopValue={step.skipWhenText ?? ""}
@@ -6056,7 +6063,18 @@ function StepFields({
   if (step.type === "browse_action") {
     return (
       <div className="space-y-2">
-        <Field label="URL variable" value={step.urlVar} onChange={(v) => patchStep(index, { urlVar: v })} />
+        <Field
+          label="URL variable"
+          value={step.urlVar ?? ""}
+          onChange={(v) => patchStep(index, { urlVar: v.trim() ? v.trim() : undefined })}
+          help="The name of a link an earlier step saved (e.g. lead_url). Leave blank to open the fixed page URL below instead."
+        />
+        <Field
+          label="Fixed page URL (optional)"
+          value={step.url ?? ""}
+          onChange={(v) => patchStep(index, { url: v.trim() ? v.trim() : undefined })}
+          help="A known page to open when no saved link is set, e.g. https://example.com/today. When both are set, the saved link wins and this is the fallback."
+        />
         <Field
           label="Login integration label (optional; for pages behind the owner's account)"
           value={step.auth?.integrationLabel ?? ""}

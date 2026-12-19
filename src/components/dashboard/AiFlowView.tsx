@@ -307,7 +307,8 @@ function StepBody({ step, coworkerEmail }: { step: FlowStep; coworkerEmail?: str
     case "browse_extract":
       return (
         <>
-          <Row label="URL variable" value={step.urlVar} mono />
+          {step.url && <Row label="Page URL" value={step.url} mono />}
+          {step.urlVar && <Row label="URL variable" value={step.urlVar} mono />}
           {step.fillOnlyEmpty === true && (
             <Row label="Fill mode" value="Only fills details earlier steps left empty" />
           )}
@@ -648,7 +649,8 @@ function StepBody({ step, coworkerEmail }: { step: FlowStep; coworkerEmail?: str
     case "browse_action":
       return (
         <>
-          <Row label="URL variable" value={step.urlVar} mono />
+          {step.url && <Row label="Page URL" value={step.url} mono />}
+          {step.urlVar && <Row label="URL variable" value={step.urlVar} mono />}
           {step.auth?.integrationLabel && (
             <Row label="Login integration" value={step.auth.integrationLabel} />
           )}
