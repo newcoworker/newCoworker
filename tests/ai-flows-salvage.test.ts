@@ -562,6 +562,52 @@ describe("salvageFlowDefinition: semantic repair loop", () => {
     expect(res!.warnings.filter((w) => w.includes("notify-me step was added"))).toHaveLength(1);
   });
 
+  it("mends a browse step whose urlVar is unproduced by keeping its fixed url", () => {
+    const res = salvageFlowDefinition({
+      version: 1,
+      trigger: { channel: "schedule", time: "08:00", timezone: "America/Phoenix" },
+      steps: [
+        {
+          id: "b",
+          type: "browse_extract",
+          url: "https://example.com/today",
+          urlVar: "ghost_url",
+          fields: [{ name: "x" }]
+        },
+        {
+          id: "a",
+          type: "browse_action",
+          url: "https://example.com/today",
+          urlVar: "ghost_url",
+          actions: [{ kind: "click_text", target: "No change" }]
+        }
+      ]
+    });
+    expect(res!.definition.steps.map((s) => s.id)).toEqual(["b", "a"]);
+    for (const s of res!.definition.steps) {
+      expect(s.type === "browse_extract" || s.type === "browse_action").toBe(true);
+      if (s.type === "browse_extract" || s.type === "browse_action") {
+        expect(s.url).toBe("https://example.com/today");
+        expect(s.urlVar).toBeUndefined();
+      }
+    }
+    expect(res!.warnings.join(" ")).toContain("Adjusted step");
+    expect(() => parseAiFlowDefinition(res!.definition)).not.toThrow();
+  });
+
+  it("still drops a browse step whose only page source is an unproduced urlVar", () => {
+    const res = salvageFlowDefinition({
+      version: 1,
+      trigger: { channel: "manual" },
+      steps: [
+        { id: "b", type: "browse_extract", urlVar: "ghost_url", fields: [{ name: "x" }] },
+        { id: "n", type: "notify_owner", message: "hi" }
+      ]
+    });
+    expect(res!.definition.steps.map((s) => s.id)).toEqual(["n"]);
+    expect(res!.warnings.join(" ")).toContain("Removed step 1");
+  });
+
   it("always returns a definition that passes full validation", () => {
     const res = salvageFlowDefinition({
       version: 999,

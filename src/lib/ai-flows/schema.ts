@@ -4405,6 +4405,14 @@ function mendStepForIssue(step: Record<string, unknown>, issue: string): boolean
     delete step.mediaUrlVar;
     return true;
   }
+  // A browse step whose urlVar no earlier step produces but which also
+  // carries a fixed url: strip the optional urlVar and keep the step
+  // browsing the fixed page. A urlVar-only step has nothing to fall back
+  // to, so it is dropped.
+  if (/browses urlVar/.test(issue) && typeof step.url === "string" && step.url) {
+    delete step.urlVar;
+    return true;
+  }
   // A generate_image whose source-image template references an unproduced
   // var: keep the generation, drop the edit source, only when the bad var
   // is confined to inputImageTemplate (a broken promptTemplate still drops
