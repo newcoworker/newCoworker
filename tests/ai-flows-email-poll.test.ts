@@ -3223,7 +3223,8 @@ describe("pollEmailTriggers: thread context and mailbox-sent replies", () => {
           value: [
             { name: "Invoice-1001.pdf", contentType: "application/pdf", size: 1234 },
             { name: "notes.txt" },
-            { name: "  ", contentType: "text/plain", size: 1 }
+            { name: "  ", contentType: "text/plain", size: 1 },
+            { contentType: "text/plain", size: 2 }
           ]
         }
       } as never);
@@ -3279,18 +3280,60 @@ describe("pollEmailTriggers: thread context and mailbox-sent replies", () => {
               from: { emailAddress: { address: "b@example.com" } },
               body: { contentType: "text", content: "second" },
               hasAttachments: true
+            },
+            {
+              id: "ms-3",
+              subject: "Three",
+              from: { emailAddress: { address: "c@example.com" } },
+              body: { contentType: "text", content: "third" },
+              hasAttachments: true
             }
           ]
         }
       } as never)
       .mockRejectedValueOnce("graph down")
-      .mockResolvedValueOnce(null as never);
+      .mockResolvedValueOnce(null as never)
+      .mockResolvedValueOnce({ data: {} } as never);
     const res = await pollEmailTriggers(dbWith([flowRow("f1", emailTrigger())]));
-    expect(res.enqueued).toBe(2);
+    expect(res.enqueued).toBe(3);
     for (const call of vi.mocked(enqueueAiFlowRun).mock.calls) {
       expect(call[0].trigger.attachment_count).toBe(0);
       expect(String(call[0].trigger.windowText)).not.toContain("[inbound attachments]");
     }
     err.mockRestore();
+  });
+
+  it("hints nothing when we replied on the thread but the sender has no history", async () => {
+    vi.mocked(listPriorEmailLogForThreadAndSender).mockResolvedValue([
+      {
+        id: "e-other",
+        thread_id: "t-other",
+        direction: "inbound",
+        from_email: "someone-else@example.com",
+        to_email: null,
+        cc_email: null,
+        bcc_email: null,
+        subject: "Unrelated",
+        body_preview: "Unrelated.",
+        provider_message_id: "m-other",
+        created_at: "2026-11-18T10:00:00Z"
+      }
+    ] as never);
+    vi.mocked(workspaceProxyForBusiness)
+      .mockResolvedValueOnce({ data: { messages: [{ id: "m1" }] } } as never)
+      .mockResolvedValueOnce(
+        gmailMessage("t-new", "new@example.com", "Re: hello", "Following up.") as never
+      )
+      .mockResolvedValueOnce(
+        gmailThread([
+          threadMsg("m-sent", "team@example.com", "Thanks, reviewing.", ["SENT"]),
+          threadMsg("m1", "new@example.com", "Following up.")
+        ]) as never
+      );
+    const res = await pollEmailTriggers(dbWith([flowRow("f1", emailTrigger())]));
+    expect(res.enqueued).toBe(1);
+    const trigger = vi.mocked(enqueueAiFlowRun).mock.calls[0][0].trigger;
+    expect(trigger.thread_has_our_reply).toBe("yes");
+    expect(String(trigger.windowText)).not.toContain("[relationship]");
   });
 });
