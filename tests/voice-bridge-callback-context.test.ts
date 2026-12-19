@@ -78,6 +78,15 @@ describe("formatCallbackContext", () => {
     expect(block).toContain("our office called them");
   });
 
+  it("assigned agent without attempts does not claim our office called", () => {
+    const block = formatCallbackContext({ attempts: [], assignedAgent: "Agent One" });
+    expect(block).toContain("Assigned agent: Agent One.");
+    expect(block).toContain("offer to connect them with Agent One");
+    expect(block).not.toContain("our office called");
+    expect(block).not.toContain("who called");
+    expect(block).not.toContain("Never say you cannot see");
+  });
+
   it("nothing to say renders null, and output is capped", () => {
     expect(formatCallbackContext({ attempts: [], assignedAgent: null })).toBeNull();
     const block = formatCallbackContext({
@@ -143,6 +152,31 @@ describe("loadVoiceCallbackContext", () => {
     expect(block).toContain("no answer");
   });
 
+  it("failed attempts lookup with an assigned agent does not claim a call", async () => {
+    const supabase = fakeSupabase({
+      contacts: {
+        data: {
+          customer_e164: "+15555550100",
+          alias_e164s: [],
+          owner_employee_id: "emp-1"
+        },
+        error: null
+      },
+      ai_flow_team_members: { data: { name: "Agent One" }, error: null },
+      businesses: { data: { data_residency_mode: "central" }, error: null },
+      voice_call_transcripts: { data: null, error: { message: "boom" } }
+    });
+    const block = await loadVoiceCallbackContext(
+      supabase,
+      "biz-1",
+      "+15555550100",
+      { nowMs: NOW, timeZone: "America/Phoenix" }
+    );
+    expect(block).toContain("Assigned agent: Agent One.");
+    expect(block).not.toContain("our office called");
+    expect(block).not.toContain("Recent outbound calls");
+  });
+
   it("lookup failure returns null without throwing", async () => {
     const supabase = {
       from() {
@@ -161,5 +195,8 @@ describe("loadVoiceCallbackContext", () => {
     );
     expect(index).toContain("loadVoiceCallbackContext(");
     expect(index).toContain('callDirection === "inbound"');
+    // Attempt times render in the caller/business zone, not the
+    // bridge runtime zone.
+    expect(index).toContain("timeZone: contactTimezone ?? businessTimezone");
   });
 });

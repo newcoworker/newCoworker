@@ -120,14 +120,24 @@ export function formatCallbackContext(input: {
     lines.push(`Recent outbound calls to this caller (last 24h): ${rendered}.`);
   }
   if (agent) lines.push(`Assigned agent: ${agent}.`);
-  lines.push(
-    "If the caller asks who called them or says they are returning our call, tell them " +
-      "our office called them" +
-      (agent
-        ? ` and offer to connect them with ${agent}, or take a message for ${agent}.`
-        : " and offer to help or take a message for the team.") +
-      " Never say you cannot see who called."
-  );
+  if (input.attempts.length > 0) {
+    // The who-called rule only stands on a recorded attempt: an
+    // assigned agent alone (or a failed attempts lookup) must not make
+    // the model claim our office called when nothing is on record.
+    lines.push(
+      "If the caller asks who called them or says they are returning our call, tell them " +
+        "our office called them" +
+        (agent
+          ? ` and offer to connect them with ${agent}, or take a message for ${agent}.`
+          : " and offer to help or take a message for the team.") +
+        " Never say you cannot see who called."
+    );
+  } else if (agent) {
+    lines.push(
+      `If the caller asks to speak with their agent, offer to connect them with ${agent}, ` +
+        `or take a message for ${agent}.`
+    );
+  }
   const block = lines.join(" ");
   return block.length <= CALLBACK_CONTEXT_MAX_CHARS
     ? block

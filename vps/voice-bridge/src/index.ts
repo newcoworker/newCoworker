@@ -2672,7 +2672,10 @@ async function bootGeminiCall(args: {
         const callbackNote = await loadVoiceCallbackContext(
           supabase,
           businessId,
-          trustedFromE164
+          trustedFromE164,
+          // Attempt times render in the caller's zone when one is on
+          // file, else the business zone, never the bridge runtime's.
+          { timeZone: contactTimezone ?? businessTimezone }
         );
         if (callbackNote) {
           recentInteractionsNote = recentInteractionsNote
