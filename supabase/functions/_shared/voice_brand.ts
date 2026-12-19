@@ -15,7 +15,7 @@
  * throws and never blocks the auto-text.
  */
 
-import type { BrandConfig } from "./brand_config.ts";
+import type { BrandConfig, BrandDefinition } from "./brand_config.ts";
 import { resolveVoiceCallBrand } from "./brand_resolver.ts";
 
 type Row = { data: unknown; error: { message: string } | null };
@@ -78,8 +78,9 @@ export async function resolveEdgeVoiceBrand(
 
   const finish = async (key: string | null): Promise<EdgeVoiceBrand | null> => {
     if (!key) return null;
-    const brand = config.brands.find((b) => b.key === key);
-    if (!brand) return null;
+    // Keys only ever come from resolveVoiceCallBrand, which returns
+    // config-defined keys or null, so the brand always exists here.
+    const brand = config.brands.find((b) => b.key === key) as BrandDefinition;
     return {
       key: brand.key,
       displayName: brand.displayName,

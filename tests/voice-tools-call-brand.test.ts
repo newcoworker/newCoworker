@@ -484,3 +484,54 @@ describe("call-brand without an injected client", () => {
     expect(await brandBookingUrl(BIZ, resolved, db as never)).toContain("/book/brand-y");
   });
 });
+
+describe("resolveCallBrandScope malformed evidence rows", () => {
+  it("missing session row and malformed contact fields degrade cleanly", async () => {
+    const { db } = makeDb({
+      businesses: [bizActive],
+      voice_handoff_sessions: [
+        noRow,
+        { data: "not-a-list", error: null }
+      ],
+      contacts: [
+        {
+          data: {
+            tags: "brandx-lead",
+            lead_source: 42,
+            customer_e164: "not-a-number",
+            alias_e164s: "+15550002009"
+          },
+          error: null
+        }
+      ],
+      sms_rowboat_threads: [{ data: [{ brand: 42 }], error: null }]
+    });
+    const scope = await resolveCallBrandScope(
+      { businessId: BIZ, callControlId: "call-1", callerE164: CALLER },
+      db as never
+    );
+    expect(scope.active).toBe(true);
+    expect(scope.brandKey).toBeNull();
+  });
+});
+
+describe("resolveCallBrandScope lead source", () => {
+  it("resolves from a string lead source naming the brand", async () => {
+    const { db } = makeDb({
+      businesses: [bizActive],
+      contacts: [
+        {
+          data: { tags: [], lead_source: "Brand Y", customer_e164: CALLER, alias_e164s: [] },
+          error: null
+        }
+      ],
+      sms_rowboat_threads: [{ data: [], error: null }],
+      voice_handoff_sessions: [{ data: [], error: null }]
+    });
+    const scope = await resolveCallBrandScope(
+      { businessId: BIZ, callerE164: CALLER },
+      db as never
+    );
+    expect(scope.brandKey).toBe("brandy");
+  });
+});

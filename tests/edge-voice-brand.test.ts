@@ -234,3 +234,103 @@ describe("resolveEdgeVoiceBrand", () => {
     expect(calls).toEqual(["booking_pages"]);
   });
 });
+
+describe("resolveEdgeVoiceBrand malformed evidence rows", () => {
+  it("non-array tags, non-string lead source, and bad numbers are ignored", async () => {
+    const { db } = makeDb({
+      voice_handoff_sessions: [noRow, { data: [{ context: { brand: " " } }, { context: { brand: "brandy" } }], error: null }],
+      contacts: [
+        {
+          data: {
+            tags: "brandx-lead",
+            lead_source: 42,
+            customer_e164: "not-a-number",
+            alias_e164s: "+15550002009"
+          },
+          error: null
+        }
+      ],
+      sms_rowboat_threads: [
+        { data: [{ brand: 42 }, { brand: " " }, null], error: null }
+      ],
+      booking_pages: [emptyList]
+    });
+    expect((await resolveEdgeVoiceBrand(db as never, args()))?.key).toBe("brandy");
+  });
+
+  it("alias numbers join the stored-brand lookup", async () => {
+    const { db } = makeDb({
+      voice_handoff_sessions: [noRow, emptyList],
+      contacts: [
+        {
+          data: {
+            tags: [],
+            lead_source: null,
+            customer_e164: "+15550002009",
+            alias_e164s: [CALLER, "junk", 42]
+          },
+          error: null
+        }
+      ],
+      sms_rowboat_threads: [{ data: [{ brand: "brandx" }], error: null }],
+      booking_pages: [emptyList]
+    });
+    expect((await resolveEdgeVoiceBrand(db as never, args()))?.key).toBe("brandx");
+  });
+
+  it("booking page rows for other brands or with bad refs yield no URL", async () => {
+    const stampY = [{ data: { context: { brand: "brandy" } }, error: null }];
+    const other = makeDb({
+      voice_handoff_sessions: stampY,
+      booking_pages: [
+        {
+          data: [
+            { enabled: true, slug: "brand-x", token: null, brand_name: "Brand X", is_primary: false },
+            { enabled: true, slug: "z", token: null, brand_name: 42, is_primary: false },
+            { enabled: true, slug: 42, token: 43, brand_name: "Brand Y", is_primary: false },
+            null
+          ],
+          error: null
+        }
+      ]
+    });
+    expect(
+      (await resolveEdgeVoiceBrand(other.db as never, args()))?.bookingUrl
+    ).toBeNull();
+
+    const throwing = {
+      from: (table: string) => {
+        if (table === "booking_pages") throw new Error("down");
+        return makeDb({ voice_handoff_sessions: stampY }).db.from(table);
+      }
+    };
+    expect(
+      (await resolveEdgeVoiceBrand(throwing as never, args()))?.bookingUrl
+    ).toBeNull();
+  });
+
+  it("empty brand list config resolves nothing", async () => {
+    const { db, calls } = makeDb({});
+    expect(
+      await resolveEdgeVoiceBrand(db as never, args({ config: { brands: [] } }))
+    ).toBeNull();
+    expect(calls).toEqual([]);
+  });
+});
+
+describe("resolveEdgeVoiceBrand lead source", () => {
+  it("resolves from a string lead source naming the brand", async () => {
+    const { db } = makeDb({
+      voice_handoff_sessions: [noRow, emptyList],
+      contacts: [
+        {
+          data: { tags: [], lead_source: "Brand Y", customer_e164: CALLER, alias_e164s: [] },
+          error: null
+        }
+      ],
+      sms_rowboat_threads: [emptyList],
+      booking_pages: [emptyList]
+    });
+    expect((await resolveEdgeVoiceBrand(db as never, args()))?.key).toBe("brandy");
+  });
+});

@@ -1290,3 +1290,55 @@ describe("handleInboundCallCompleted brand separation", () => {
     expect(String(scope.windowText)).not.toContain("brand:");
   });
 });
+
+describe("handleInboundCallCompleted brand without booking page", () => {
+  it("names the brand in scope with no booking_url and no call id", async () => {
+    const BRAND_CONFIG = {
+      brands: [
+        { key: "brandx", displayName: "Brand X", numbers: ["+15550001001"] },
+        {
+          key: "brandy",
+          displayName: "Brand Y",
+          tagMapping: { "brandy-lead": "brandy" },
+          numbers: ["+15550001002"]
+        }
+      ]
+    };
+    const script = makeDb([
+      transcript(),
+      turns(),
+      ...exclusions({
+        biz: { data: { phone: null, brand_config: BRAND_CONFIG }, error: null },
+        contact: contact({ display_name: "Ada", email: "ada@example.com" })
+      }),
+      contact({ display_name: "Ada", email: "ada@example.com", tags: [] }),
+      ok,
+      // Brand scope without a call id: config, contact tags, stored
+      // SMS, prior call, then booking pages (none for the brand).
+      { data: { brand_config: BRAND_CONFIG }, error: null },
+      {
+        data: { tags: ["brandy-lead"], lead_source: null, customer_e164: PHONE, alias_e164s: [] },
+        error: null
+      },
+      { data: [], error: null },
+      { data: [], error: null },
+      { data: [], error: null },
+      { data: [flow()], error: null },
+      { data: [], error: null },
+      ok
+    ]);
+    const result = await handleInboundCallCompleted(script.db, {
+      businessId: BIZ,
+      transcriptId: TRANSCRIPT,
+      nowMs: NOW
+    });
+    expect(result).toEqual({ action: "enrolled", reason: "enrolled", enqueued: 1 });
+    const run = script.inserts.find((i) => i.table === "ai_flow_runs");
+    const scope = (run?.values.context as { trigger: Record<string, unknown> }).trigger;
+    expect(scope.brand).toBe("brandy");
+    expect(scope.business_name).toBe("Brand Y");
+    expect(scope.booking_url).toBeUndefined();
+    expect(String(scope.windowText)).toContain("brand: Brand Y");
+    expect(String(scope.windowText)).not.toContain("booking_url:");
+  });
+});

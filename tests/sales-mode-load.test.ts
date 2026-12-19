@@ -401,3 +401,23 @@ describe("loadSalesModeState brand identity", () => {
     ).rejects.toThrow("sales-mode booking_pages: pages down");
   });
 });
+
+describe("loadSalesModeState brand page token ref", () => {
+  it("uses the token when the brand page has no slug", async () => {
+    const client = db({
+      business_configs: { data: { sales_mode_enabled: true, sales_playbook: null }, error: null },
+      businesses: { data: { name: "Example Co" }, error: null },
+      booking_pages: {
+        data: [
+          { enabled: true, slug: "example", token: "tok-primary", brand_name: null, is_primary: true },
+          { enabled: true, slug: null, token: "tok-y", brand_name: "Brand Y", is_primary: false }
+        ],
+        error: null
+      }
+    });
+    const state = await loadSalesModeState(OTHER, client as never, {
+      brandIdentity: { key: "brandy", displayName: "Brand Y" }
+    });
+    expect(state.facts.bookingUrl).toBe(siteUrl("/book/tok-y"));
+  });
+});

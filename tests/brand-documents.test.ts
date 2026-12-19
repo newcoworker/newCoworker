@@ -148,3 +148,12 @@ describe("isDocumentShareableForBrand", () => {
     expect(filterDocumentsForBrand(docs, inactive)).toBe(docs);
   });
 });
+
+describe("documentMarkedBrandKeys degenerate config", () => {
+  it("a blank display name or key never marks a document", () => {
+    const degenerate = {
+      brands: [{ key: " ", displayName: "  " }]
+    } as never;
+    expect(documentMarkedBrandKeys({ title: "Price sheet" }, degenerate)).toEqual([]);
+  });
+});
