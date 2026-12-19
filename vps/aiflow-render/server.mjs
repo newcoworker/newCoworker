@@ -1050,6 +1050,9 @@ async function respondWithActions(
       // failing request explains a control that never appeared far better than
       // "no matching control on the page" does.
       ...(await diagnosticsField(page.__diag)),
+      // The worker reads referral ids off this URL when already_satisfied
+      // extraction runs on the failure page. Success responses already send it.
+      finalUrl: page.url(),
       ...(screenshotBase64 ? { screenshotBase64 } : {}),
       ...(pageSource ? { pageSource } : {}),
       ...(beforeBase64 ? { screenshotBeforeBase64: beforeBase64 } : {}),

@@ -423,9 +423,11 @@ import {
 } from "../_shared/ai_flows/browse.ts";
 import {
   applyForceWhenText,
+  browseActionSkipShouldExtractFields,
   classifyBrowseActionFailure,
   classifyPageMarkers,
   firstMatchingMarker,
+  mergeBrowseActionExtractedFields,
   MISSING_CONTROL_VAR_VALUE
 } from "../_shared/ai_flows/page_markers.ts";
 import {
@@ -9235,6 +9237,121 @@ async function browseActionStepAttempt(
               scope.vars.claim_state = "NOT CONFIRMED, claim by hand now";
             }
           }
+          // already_satisfied: the failure page is the post-action screen, so
+          // read action.fields off the HTML we already hold. already_done and
+          // missing_control_continue are not that screen; extracting there
+          // would invent a lead from the wrong page. The following
+          // fillOnlyEmpty browse_extract can then keep these values when the
+          // invitation URL no longer shows the contact card.
+          let extractedVars: Record<string, string> | undefined;
+          const heldHtml = readPageSource(parsedBody) ?? "";
+          let heldText = "";
+          // action_failed historically omitted finalUrl. Fall back to the URL
+          // this step asked the renderer to open so rememberReferralId can
+          // still read a HomeLight referralId from the query string.
+          let heldFinalUrl = safe;
+          if (parsedBody && typeof parsedBody === "object") {
+            const rec = parsedBody as Record<string, unknown>;
+            if (typeof rec.text === "string") heldText = rec.text;
+            if (typeof rec.finalUrl === "string" && rec.finalUrl) heldFinalUrl = rec.finalUrl;
+          }
+          const heldPageText = heldText || (heldHtml ? htmlToText(heldHtml) : "");
+          const skipFields = action.fields ?? [];
+          if (browseActionSkipShouldExtractFields(actionVerdict, skipFields, heldPageText)) {
+            let extracted: Record<string, string> | undefined;
+            let extractError: unknown;
+            // Retry the extract on the page we already hold. Throwing would
+            // re-queue the browse, and a Clever retry opens the already-claimed
+            // card, matches skipWhenText, and ends the run before read_details.
+            for (let extractAttempt = 0; extractAttempt < 2; extractAttempt++) {
+              try {
+                extracted = await extractFieldsOrRecover(
+                  supabase,
+                  run,
+                  scope,
+                  skipFields,
+                  heldPageText
+                );
+                extractError = undefined;
+                break;
+              } catch (e) {
+                if (e instanceof SpendCapError) {
+                  return {
+                    kind: "fail",
+                    error: `browse_action: ${e.message}`,
+                    ...(Object.keys(diag).length > 0 ? { result: diag } : {})
+                  };
+                }
+                extractError = e;
+              }
+            }
+            if (!extracted) {
+              const message =
+                extractError instanceof Error ? extractError.message : String(extractError ?? "extract failed");
+              return {
+                kind: "fail",
+                error: `browse_action: ${message}`,
+                ...(Object.keys(diag).length > 0 ? { result: diag } : {})
+              };
+            }
+            const raw = mergeBrowseActionExtractedFields(
+              skipFields,
+              extracted,
+              heldPageText,
+              scope.vars,
+              { defaultCountry: scope.phoneCountry }
+            );
+            const out = await scrubExtractedSelfPhones(supabase, run, scope, raw, "browse_action");
+            canonicalizeExtractedWebSource(out, scope);
+            const readsClaim = skipFields.some((field) => field.name === "claim_state");
+            if (readsClaim) {
+              const decided = confirmClaimState({
+                claimState: out.claim_state ?? "",
+                pageText: `${heldPageText}\n${heldHtml}`,
+                ownerName: await businessOwnerName(supabase, run.business_id),
+                inboundClaimCall: await homeLightClaimCallDuringRun(
+                  supabase,
+                  run,
+                  homeLightClaimClickedAt(scope)
+                )
+              });
+              if (decided.reason) {
+                out.claim_state = decided.state;
+                appendActionTaken(
+                  scope,
+                  decided.reason === "inbound_call"
+                    ? "HomeLight's claim call reached us, but only the portal can confirm the claim"
+                    : "the page shows this referral already claimed by the owner, so the claim is confirmed"
+                );
+              }
+              stampPortalConfirmed(out, scope.vars, decided.portalConfirmed);
+            }
+            Object.assign(scope.vars, out);
+            const seenId = rememberReferralId(scope.vars, [heldFinalUrl, heldPageText, heldHtml]);
+            if (seenId) out.referral_id = seenId;
+            if (opts?.homeLightFirstName) {
+              const rowStreet = homeLightListRowStreet(heldPageText, opts.homeLightFirstName);
+              if (rowStreet) {
+                scope.vars.lead_address = applyHomeLightListRowStreet(
+                  scope.vars.lead_address,
+                  rowStreet
+                );
+              }
+            }
+            extractedVars = out;
+            const blankAfterSatisfied = blankDetailsFailure(
+              action.failWhenBlank,
+              scope.vars,
+              "browse_action"
+            );
+            if (blankAfterSatisfied) {
+              return {
+                kind: "fail",
+                error: blankAfterSatisfied,
+                ...(Object.keys(diag).length > 0 ? { result: diag } : {})
+              };
+            }
+          }
           await systemLog(supabase, {
             businessId: run.business_id,
             source: "aiflow",
@@ -9267,11 +9384,13 @@ async function browseActionStepAttempt(
               skipped: ending ? "already_done" : missing ? "missing_control" : "already_satisfied",
               ...(marker ? { marker } : {}),
               ...(missing ? { detail: actionError } : {}),
-              ...(missing && action.missingControlSaveAs
-                ? {
-                    vars: { [action.missingControlSaveAs]: MISSING_CONTROL_VAR_VALUE }
-                  }
-                : {}),
+              ...(extractedVars
+                ? { vars: extractedVars }
+                : missing && action.missingControlSaveAs
+                  ? {
+                      vars: { [action.missingControlSaveAs]: MISSING_CONTROL_VAR_VALUE }
+                    }
+                  : {}),
               ...diag
             }
           };
@@ -9598,13 +9717,13 @@ async function browseActionStepAttempt(
       }
       throw e;
     }
-    const raw: Record<string, string> = {};
-    for (const f of action.fields) {
-      const incoming = postProcessExtractedField(f.name, extracted[f.name] ?? "", pageText, {
-        defaultCountry: scope.phoneCountry
-      });
-      raw[f.name] = mergeExtractedValue(f.name, scope.vars[f.name], incoming, false);
-    }
+    const raw = mergeBrowseActionExtractedFields(
+      action.fields,
+      extracted,
+      pageText,
+      scope.vars,
+      { defaultCountry: scope.phoneCountry }
+    );
     const out = await scrubExtractedSelfPhones(supabase, run, scope, raw, "browse_action");
     canonicalizeExtractedWebSource(out, scope);
     const readsClaim = action.fields.some((field) => field.name === "claim_state");
