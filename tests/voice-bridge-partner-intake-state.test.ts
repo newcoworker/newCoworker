@@ -227,6 +227,76 @@ describe("partner intake state machine", () => {
     }
   });
 
+  it("a split menu tail after 'Press 1' does not enter SELLER_LIVE", () => {
+    for (const tail of ["to agree", "to accept", "to decline"]) {
+      const machine = createPartnerIntakeMachine();
+      machine.noteAcceptPressed();
+      expect(machine.noteCallerText("Press 1", 1000)).toBe("none");
+      expect(machine.state()).toBe("CONNECTING");
+      // The menu prompt's tail arrives as its own fragment: still the
+      // recording, not the seller answering.
+      expect(machine.noteCallerText(tail, 1500)).toBe("none");
+      expect(machine.state()).toBe("CONNECTING");
+      expect(machine.transferAllowed()).toBe(false);
+      expect(machine.noteCallerText("Hello, this is Test Lead A", 2000)).toBe(
+        "greet"
+      );
+      expect(machine.state()).toBe("SELLER_LIVE");
+    }
+  });
+
+  it("a menu tail split further still does not enter SELLER_LIVE", () => {
+    const machine = createPartnerIntakeMachine();
+    machine.noteAcceptPressed();
+    machine.noteCallerText("Press 1", 1000);
+    expect(machine.noteCallerText("to", 1300)).toBe("none");
+    expect(machine.state()).toBe("CONNECTING");
+    expect(machine.noteCallerText("agree", 1600)).toBe("none");
+    expect(machine.state()).toBe("CONNECTING");
+    expect(machine.noteCallerText("Hello?", 2000)).toBe("greet");
+    expect(machine.state()).toBe("SELLER_LIVE");
+  });
+
+  it("seller words after a consumed menu tail in one fragment still greet", () => {
+    const machine = createPartnerIntakeMachine();
+    machine.noteAcceptPressed();
+    machine.noteCallerText("Press 1", 1000);
+    expect(
+      machine.noteCallerText("to agree. Hello, this is Test Lead A", 1500)
+    ).toBe("greet");
+    expect(machine.state()).toBe("SELLER_LIVE");
+  });
+
+  it("seller first words after the menu are not eaten by the tail guard", () => {
+    const machine = createPartnerIntakeMachine();
+    machine.noteAcceptPressed();
+    machine.noteCallerText("Press 1", 1000);
+    expect(
+      machine.noteCallerText("Hi, I'm calling to agree to the terms.", 1500)
+    ).toBe("greet");
+    expect(machine.state()).toBe("SELLER_LIVE");
+  });
+
+  it("the menu tail guard expires; a late 'to agree' is seller speech", () => {
+    const machine = createPartnerIntakeMachine();
+    machine.noteAcceptPressed();
+    machine.noteCallerText("Press 1", 1000);
+    expect(machine.noteCallerText("to agree", 8000)).toBe("greet");
+    expect(machine.state()).toBe("SELLER_LIVE");
+  });
+
+  it("a partial phrase behind double spacing is held, not judged live", () => {
+    const machine = createPartnerIntakeMachine();
+    machine.noteAcceptPressed();
+    // "leave  your" is the start of "leave your message" with the
+    // fragment's own double spacing; containsPhrase collapses it, so
+    // the partial-phrase check must too.
+    expect(machine.noteCallerText("Please leave  your", 1000)).toBe("none");
+    expect(machine.state()).toBe("CONNECTING");
+    expect(machine.noteCallerText("message after the beep.", 1500)).toBe("none");
+    expect(machine.state()).toBe("SELLER_VOICEMAIL");
+  });
+
   it("bridge enforces silence, transfer refusal, and the ceiling timer", () => {
     const bridge = readFileSync(
       join(process.cwd(), "vps/voice-bridge/src/gemini-telnyx-bridge.ts"),

@@ -95,9 +95,11 @@ const VOICEMAIL_WEAK_PHRASES = [
  * accept press is not the seller answering: it must not enter
  * SELLER_LIVE or enable a transfer. Only keypad mechanics and partner
  * terms belong here: "to agree" / "to accept" / "to decline" are
- * ordinary seller speech ("I'm calling to agree to the terms") and a
- * menu prompt carrying them also carries a press phrase, so they must
- * not discard a live seller's first words.
+ * ordinary seller speech ("I'm calling to agree to the terms"), so
+ * they never discard a live seller's first words on their own. The
+ * split-tail case ("Press 1" consumed, then "to agree" as its own
+ * fragment) is handled by the bounded post-menu tail guard below,
+ * which only eats a leading tail right after a consumed menu phrase.
  */
 const MENU_PHRASES = [
   "press 1",
@@ -111,6 +113,22 @@ const MENU_PHRASES = [
   "referral fee",
   "do not hang up"
 ] as const;
+
+/**
+ * Menu prompt tails. When "Press 1" lands in one fragment and is
+ * consumed, the tail ("to agree") can arrive as the next fragment and
+ * read as ordinary speech, flipping CONNECTING to SELLER_LIVE before
+ * the seller is on the line. For a short window after a menu phrase
+ * is consumed, a leading tail is eaten as menu text; anything after
+ * the tail in the same buffer is judged normally, so seller words
+ * riding the same fragment still greet.
+ */
+const MENU_TAIL_PHRASES = ["to agree", "to accept", "to decline"] as const;
+
+/** How long after a consumed menu phrase its split tail is still menu. */
+export const MENU_TAIL_GUARD_MS = 5_000;
+
+const MENU_TAIL_LEADING_RE = /^\s*to (?:agree|accept|decline)\b[.,!]?\s*/i;
 
 function containsPhrase(text: string, phrases: readonly string[]): boolean {
   // Collapse whitespace runs: fragments that already carry their own
@@ -126,7 +144,10 @@ function containsPhrase(text: string, phrases: readonly string[]): boolean {
  * must not be judged live on the fragment alone.
  */
 function endsWithPartialPhrase(text: string, phrases: readonly string[]): boolean {
-  const buf = text.toLowerCase().trim();
+  // Collapse whitespace runs like containsPhrase: a partial phrase
+  // behind a fragment's own double spacing ("leave  your") is still a
+  // phrase arriving, not live speech.
+  const buf = text.toLowerCase().replace(/\s+/g, " ").trim();
   for (const phrase of phrases) {
     const maxLen = Math.min(phrase.length - 1, buf.length);
     for (let len = maxLen; len >= 4; len--) {
@@ -207,12 +228,16 @@ export function createPartnerIntakeMachine(): PartnerIntakeMachine {
   };
   let voicemailEnteredAtMs: number | null = null;
   let voicemailActionTaken = false;
+  // Post-menu tail guard deadline (see MENU_TAIL_PHRASES): set whenever
+  // a menu phrase is consumed, so its split tail is eaten as menu.
+  let menuTailUntilMs: number | null = null;
 
   const enterVoicemail = (nowMs: number): PartnerIntakeAction => {
     if (state !== "SELLER_VOICEMAIL") {
       state = "SELLER_VOICEMAIL";
       voicemailEnteredAtMs = nowMs;
       awaitingBeepGreeting = false;
+      menuTailUntilMs = null;
     }
     return "none";
   };
@@ -245,6 +270,11 @@ export function createPartnerIntakeMachine(): PartnerIntakeMachine {
         // The menu itself: "press 1 to agree", terms, fee disclosure.
         // Nothing here is a mailbox and nothing earns speech. Only the
         // connecting announcement (which can race the press) moves on.
+        // Arm the tail guard: the prompt tail can land after the press
+        // flips the leg to CONNECTING.
+        if (bufContains(MENU_PHRASES)) {
+          menuTailUntilMs = nowMs + MENU_TAIL_GUARD_MS;
+        }
         if (bufContains(SAY_HI_AT_BEEP_PHRASES)) {
           awaitingBeepGreeting = true;
           state = "CONNECTING";
@@ -273,6 +303,7 @@ export function createPartnerIntakeMachine(): PartnerIntakeMachine {
       }
       if (bufContains(SAY_HI_AT_BEEP_PHRASES)) {
         awaitingBeepGreeting = true;
+        menuTailUntilMs = null;
         clearCallerBuf();
         return "none";
       }
@@ -283,10 +314,44 @@ export function createPartnerIntakeMachine(): PartnerIntakeMachine {
         }
         // Lingering partner menu transcription after the press is not
         // the seller answering; stay connecting and drop the consumed
-        // menu text so the seller's first words judge clean.
+        // menu text so the seller's first words judge clean. Arm the
+        // tail guard for the prompt tail split into the next fragment.
         if (bufContains(MENU_PHRASES)) {
+          menuTailUntilMs = nowMs + MENU_TAIL_GUARD_MS;
           clearCallerBuf();
           return "none";
+        }
+        if (menuTailUntilMs !== null) {
+          if (nowMs > menuTailUntilMs) {
+            menuTailUntilMs = null;
+          } else {
+            const normalized = callerBuf.replace(/\s+/g, " ").trim();
+            const tail = MENU_TAIL_LEADING_RE.exec(normalized);
+            if (tail) {
+              const remainder = normalized.slice(tail[0].length).trim();
+              if (!remainder) {
+                // Pure menu tail; keep the guard armed for any
+                // further menu fragments inside the window.
+                clearCallerBuf();
+                return "none";
+              }
+              // Seller words riding after the tail judge on their own.
+              callerBuf = remainder;
+              callerBufRaw = remainder;
+              menuTailUntilMs = null;
+            } else if (
+              MENU_TAIL_PHRASES.some((phrase) =>
+                phrase.startsWith(normalized.toLowerCase())
+              ) ||
+              endsWithPartialPhrase(callerBuf, MENU_TAIL_PHRASES) ||
+              endsWithPartialPhrase(callerBufRaw, MENU_TAIL_PHRASES)
+            ) {
+              // The tail itself is still arriving ("to", "to ag").
+              return "none";
+            } else {
+              menuTailUntilMs = null;
+            }
+          }
         }
         // A known phrase split across fragments ("press" then "1 to
         // agree", "at th" then "e tone") must not read as live speech
@@ -301,12 +366,13 @@ export function createPartnerIntakeMachine(): PartnerIntakeMachine {
         // utterance here is the seller (or a gatekeeper) answering.
         state = "SELLER_LIVE";
         awaitingBeepGreeting = false;
+        menuTailUntilMs = null;
         clearCallerBuf();
         return returnGreet();
       }
       return "none";
     },
-    noteCallerTurnComplete(_nowMs: number): PartnerIntakeAction {
+    noteCallerTurnComplete(nowMs: number): PartnerIntakeAction {
       // The turn is over: a CONNECTING buffer held only because it ends
       // with the start of a known phrase ("Hello, who's calling
       // please") is a finished live utterance, not a phrase still
@@ -318,8 +384,23 @@ export function createPartnerIntakeMachine(): PartnerIntakeMachine {
       if (state !== "CONNECTING" || awaitingBeepGreeting) return "none";
       const held = callerBuf.trim() || callerBufRaw.trim();
       const known = bufContains(ALL_KNOWN_PHRASES);
+      // A held menu tail (or its partial) inside the tail-guard window
+      // is menu text, not a finished live utterance; the guard stays
+      // armed for further menu fragments. An empty buffer likewise
+      // leaves the guard alone: the silence flush alone must not disarm
+      // it before the tail lands.
+      const normalized = held.replace(/\s+/g, " ").trim();
+      const tail = MENU_TAIL_LEADING_RE.exec(normalized);
+      const tailOnly =
+        menuTailUntilMs !== null &&
+        nowMs <= menuTailUntilMs &&
+        ((tail !== null && !normalized.slice(tail[0].length).trim()) ||
+          MENU_TAIL_PHRASES.some((phrase) =>
+            phrase.startsWith(normalized.toLowerCase())
+          ));
       clearCallerBuf();
-      if (!held || known) return "none";
+      if (!held || known || tailOnly) return "none";
+      menuTailUntilMs = null;
       state = "SELLER_LIVE";
       return returnGreet();
     },

@@ -88,7 +88,10 @@ function containsPhrase(text: string, phrases: readonly string[]): boolean {
  * Same guard as partner-intake-state.ts.
  */
 function endsWithPartialPhrase(text: string, phrases: readonly string[]): boolean {
-  const buf = text.toLowerCase().trim();
+  // Collapse whitespace runs like containsPhrase: a partial phrase
+  // behind a fragment's own double spacing ("stay  on the") is still a
+  // phrase arriving, not a live human exiting the hold.
+  const buf = text.toLowerCase().replace(/\s+/g, " ").trim();
   for (const phrase of phrases) {
     const maxLen = Math.min(phrase.length - 1, buf.length);
     for (let len = maxLen; len >= 4; len--) {

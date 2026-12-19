@@ -116,6 +116,21 @@ describe("SCREENER_HOLD", () => {
     expect(hold2.state()).toBe("SCREENER_HOLD");
   });
 
+  it("a partial hold phrase behind double spacing does not exit the hold", () => {
+    const hold = createScreenerHold();
+    hold.noteCallerText("please stay on the line");
+    expect(hold.state()).toBe("SCREENER_HOLD");
+    // "stay  on the" is the start of "stay on the line" with double
+    // spacing; containsPhrase collapses it, so the partial-phrase
+    // check must too, or the fragment reads as a live human.
+    hold.noteCallerText("please stay  on the");
+    expect(hold.state()).toBe("SCREENER_HOLD");
+    hold.noteCallerText("line");
+    expect(hold.state()).toBe("SCREENER_HOLD");
+    hold.noteCallerText("Hello?");
+    expect(hold.state()).toBe("none");
+  });
+
   it("a hold phrase split inside a word still enters the hold", () => {
     const hold = createScreenerHold();
     hold.noteCallerText("please stay on the li");
