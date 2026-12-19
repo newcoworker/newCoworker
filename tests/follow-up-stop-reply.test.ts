@@ -292,7 +292,9 @@ describe("fetchFollowUpStopContacts", () => {
       "supabase/functions/telnyx-sms-inbound/index.ts",
       "utf8"
     );
-    expect(webhook).toContain("fetchFollowUpStopContacts(");
+    // The explicit row type keeps the Deno edge-function typecheck
+    // green: untyped, the page rows infer as {} and row.id errors.
+    expect(webhook).toContain("fetchFollowUpStopContacts<Record<string, unknown>>(");
     expect(webhook).toContain(".range(rangeFrom, rangeTo)");
     expect(webhook).not.toContain("followUpStopLookupPatternSets");
   });
@@ -320,6 +322,13 @@ describe("handleFollowUpStopReply name variants", () => {
     ["Sean OBrien", "Sean O'Brien"],
     ["OBrien", "Sean O'Brien"],
     ["O'Brien", "Sean OBrien"],
+    // The apostrophe is a token break, so the surname part stays
+    // findable on its own and aligns with the unapostrophized spelling.
+    ["Brien", "Sean O'Brien"],
+    ["Sean Brien", "Sean O'Brien"],
+    ["Sean O'Brien", "Sean Brien"],
+    // A glued surname matches the stored multi-token surname.
+    ["JaneWatson", "Mary Jane Watson"],
     ["J.Smith", "JSmith"],
     ["JSmith", "J. Smith"],
     ["Mary-Jane Watson", "MaryJane Watson"],
@@ -336,5 +345,28 @@ describe("handleFollowUpStopReply name variants", () => {
       effects: fx
     });
     expect(outcome).toMatchObject({ kind: "stopped" });
+  });
+
+  it.each([
+    // A trailing surname initial glued onto the first name is a
+    // different person, not punctuation: "John S." is not "Johns" and
+    // "Eric A." is not "Erica", in either direction.
+    ["John S.", "Johns"],
+    ["Johns", "John S."],
+    ["Erica", "Eric A."],
+    ["Eric A.", "Erica"],
+    // Same guard on the glued-surname path: an initial at the end of
+    // either side never glues into a surname.
+    ["John S", "Mary Johns"],
+    ["Johns", "Mary John S."]
+  ])("typed %s does not stop stored %s", async (typed, stored) => {
+    const fx = effects();
+    const outcome = await handleFollowUpStopReply({
+      isStaff: true,
+      name: typed,
+      candidates: [candidate(stored)],
+      effects: fx
+    });
+    expect(outcome).toMatchObject({ kind: "none" });
   });
 });

@@ -303,10 +303,11 @@ function candidateEmail(c: FollowUpCandidate): string {
 }
 
 function nameTokens(value: string): string[] {
-  // An apostrophe inside a name is spelling, not a word break: "O'Brien"
-  // and "OBrien" are the same token, so drop it before normalizing turns
-  // it into a space and splits the name into "o brien".
-  const n = normalizeLeadName(value.replace(/['\u2019]/g, ""));
+  // An apostrophe is a token break like any other punctuation:
+  // "O'Brien" is "o" + "brien", so a surname-only "Brien" still finds
+  // it and "Sean Brien" aligns with it. The glued spelling "OBrien"
+  // matches through the joined-letters checks in leadNamesMatch.
+  const n = normalizeLeadName(value);
   return n ? n.split(" ") : [];
 }
 
@@ -329,10 +330,20 @@ function leadNamesMatch(typed: string, stored: string): boolean {
   if (needle.join(" ") === full.join(" ")) return true;
   // Punctuation glued to a name part splits or joins tokens without
   // changing the person: "J.Smith" vs "JSmith", "Mary-Jane" vs
-  // "MaryJane". Same letters with the token breaks removed is the same
-  // full name.
-  if (needle.join("") === full.join("")) return true;
+  // "MaryJane", "Sean OBrien" vs "Sean O'Brien". Same letters with the
+  // token breaks removed is the same full name, unless either side
+  // ends in a surname initial: "John S." glued is "Johns" and
+  // "Eric A." glued is "Erica", both different people.
+  const joined = needle.join("");
+  const surnameIsWord =
+    !isInitial(needle[needle.length - 1]!) && !isInitial(full[full.length - 1]!);
+  if (surnameIsWord && joined === full.join("")) return true;
   if (needle.length === 1 && full.some((part) => part === needle[0])) return true;
+  // A glued surname typed on its own matches the stored surname tokens
+  // joined: "OBrien" or "O'Brien" for "Sean O'Brien", "JaneWatson" for
+  // "Mary Jane Watson". The surname-initial guard above applies here
+  // too, so "Johns" never matches the surname of "Mary John S.".
+  if (surnameIsWord && joined === full.slice(1).join("")) return true;
   return initialsAlign(needle, full);
 }
 

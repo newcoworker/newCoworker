@@ -2968,16 +2968,18 @@ async function tryFollowUpStop(args: FollowUpTagArgs): Promise<Response | null> 
   // with an unmanageable contact table, never a common first name.
   const select =
     "id, display_name, customer_e164, email, tags, type, never_auto_follow_up";
-  const lookup = await fetchFollowUpStopContacts(async (rangeFrom, rangeTo) => {
-    const { data, error } = await supabase
-      .from("contacts")
-      .select(select)
-      .eq("business_id", businessId)
-      .not("display_name", "is", null)
-      .order("id", { ascending: true })
-      .range(rangeFrom, rangeTo);
-    return { data, error };
-  });
+  const lookup = await fetchFollowUpStopContacts<Record<string, unknown>>(
+    async (rangeFrom, rangeTo) => {
+      const { data, error } = await supabase
+        .from("contacts")
+        .select(select)
+        .eq("business_id", businessId)
+        .not("display_name", "is", null)
+        .order("id", { ascending: true })
+        .range(rangeFrom, rangeTo);
+      return { data: data as Record<string, unknown>[] | null, error };
+    }
+  );
   if (lookup.error) {
     console.error("follow-up stop candidate lookup", lookup.error);
     return await ack(
