@@ -1,9 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
 import { readFileSync } from "node:fs";
 import {
-  FOLLOW_UP_STOP_LOOKUP_LIMIT,
-  followUpStopLookupPatternSets,
-  followUpStopLookupTruncated,
+  FOLLOW_UP_STOP_CONTACT_PAGE_SIZE,
+  FOLLOW_UP_STOP_CONTACT_SCAN_LIMIT,
+  fetchFollowUpStopContacts,
   followUpStopTruncatedText,
   handleFollowUpStopReply,
   parseFollowUpStopReply,
@@ -177,11 +177,108 @@ describe("handleFollowUpStopReply", () => {
   });
 });
 
-describe("followUpStopLookupTruncated", () => {
-  it("is complete under the limit and truncated at it", () => {
-    expect(followUpStopLookupTruncated(0)).toBe(false);
-    expect(followUpStopLookupTruncated(FOLLOW_UP_STOP_LOOKUP_LIMIT - 1)).toBe(false);
-    expect(followUpStopLookupTruncated(FOLLOW_UP_STOP_LOOKUP_LIMIT)).toBe(true);
+describe("fetchFollowUpStopContacts", () => {
+  function pager<T>(all: readonly T[]) {
+    const calls: Array<[number, number]> = [];
+    const fetchPage = async (from: number, to: number) => {
+      calls.push([from, to]);
+      return { data: all.slice(from, to + 1), error: null };
+    };
+    return { calls, fetchPage };
+  }
+
+  it("paginates until the business contacts are exhausted", async () => {
+    const all = Array.from({ length: 2500 }, (_, i) => ({ id: `c-${i}` }));
+    const { calls, fetchPage } = pager(all);
+    const result = await fetchFollowUpStopContacts(fetchPage);
+    expect(result.error).toBeNull();
+    expect(result.truncated).toBe(false);
+    expect(result.rows).toHaveLength(2500);
+    expect(result.rows[2499]).toEqual({ id: "c-2499" });
+    expect(calls).toEqual([
+      [0, FOLLOW_UP_STOP_CONTACT_PAGE_SIZE - 1],
+      [FOLLOW_UP_STOP_CONTACT_PAGE_SIZE, 2 * FOLLOW_UP_STOP_CONTACT_PAGE_SIZE - 1],
+      [2 * FOLLOW_UP_STOP_CONTACT_PAGE_SIZE, 3 * FOLLOW_UP_STOP_CONTACT_PAGE_SIZE - 1]
+    ]);
+  });
+
+  it("does not refuse a unique stop just because over 101 contacts share a prefix", async () => {
+    // The old 2-letter ilike fallback returned 101 rows for a common prefix
+    // and refused, even though only one contact actually matched the name.
+    const rows = Array.from({ length: 150 }, (_, i) => ({
+      contactId: `other-${i}`,
+      name: `John Smithson${i}`,
+      phone: `+1555555${String(1000 + i)}`,
+      tags: ["needs follow up"],
+      neverAutoFollowUp: false
+    }));
+    rows.push({
+      contactId: "target",
+      name: "John Smith",
+      phone: "+15555550199",
+      tags: ["needs follow up"],
+      neverAutoFollowUp: false
+    });
+    const { fetchPage } = pager(rows);
+    const fetched = await fetchFollowUpStopContacts(fetchPage);
+    expect(fetched.truncated).toBe(false);
+    const fx = effects();
+    const outcome = await handleFollowUpStopReply({
+      isStaff: true,
+      name: "John Smith",
+      candidates: fetched.rows,
+      effects: fx
+    });
+    expect(outcome).toMatchObject({ kind: "stopped" });
+    expect(fx.updateContact).toHaveBeenCalledWith(
+      expect.objectContaining({ contactId: "target" }),
+      []
+    );
+  });
+
+  it("stops on a short first page and tolerates null data", async () => {
+    const { calls, fetchPage } = pager([{ id: "only" }]);
+    const result = await fetchFollowUpStopContacts(fetchPage);
+    expect(result.rows).toEqual([{ id: "only" }]);
+    expect(calls).toHaveLength(1);
+
+    const empty = await fetchFollowUpStopContacts(async () => ({
+      data: null,
+      error: null
+    }));
+    expect(empty).toEqual({ rows: [], truncated: false, error: null });
+  });
+
+  it("reports a page error instead of deciding on a partial set", async () => {
+    const boom = new Error("lookup failed");
+    let page = 0;
+    const result = await fetchFollowUpStopContacts(async () => {
+      page += 1;
+      if (page === 1) {
+        return {
+          data: Array.from({ length: FOLLOW_UP_STOP_CONTACT_PAGE_SIZE }, (_, i) => ({
+            id: `c-${i}`
+          })),
+          error: null
+        };
+      }
+      return { data: null, error: boom };
+    });
+    expect(result).toEqual({ rows: [], truncated: false, error: boom });
+  });
+
+  it("accepts exactly the scan limit and refuses only past it", async () => {
+    const atLimit = Array.from(
+      { length: FOLLOW_UP_STOP_CONTACT_SCAN_LIMIT },
+      (_, i) => ({ id: `c-${i}` })
+    );
+    const ok = await fetchFollowUpStopContacts(pager(atLimit).fetchPage);
+    expect(ok.truncated).toBe(false);
+    expect(ok.rows).toHaveLength(FOLLOW_UP_STOP_CONTACT_SCAN_LIMIT);
+
+    const overLimit = [...atLimit, { id: "one-too-many" }];
+    const over = await fetchFollowUpStopContacts(pager(overLimit).fetchPage);
+    expect(over).toEqual({ rows: [], truncated: true, error: null });
   });
 
   it("refusal text says nothing was stopped and asks for the full name", () => {
@@ -189,71 +286,55 @@ describe("followUpStopLookupTruncated", () => {
     expect(text).toContain("nothing was stopped");
     expect(text).toContain("full name");
   });
-});
 
-describe("followUpStopLookupPatternSets", () => {
-  // Simulate PostgREST ilike: % is any run, _ is one char, backslash escapes.
-  function ilike(value: string, pattern: string): boolean {
-    let source = "^";
-    for (let i = 0; i < pattern.length; i += 1) {
-      const ch = pattern[i]!;
-      if (ch === "\\") {
-        i += 1;
-        source += pattern[i]!.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      } else if (ch === "%") source += ".*";
-      else if (ch === "_") source += ".";
-      else source += ch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    }
-    return new RegExp(`${source}$`, "i").test(value);
-  }
-  function fetched(typed: string, stored: string): boolean {
-    return followUpStopLookupPatternSets(typed).some((set) =>
-      set.every((pattern) => ilike(stored, pattern))
-    );
-  }
-
-  it.each([
-    // Typed initial, stored full name (the reported miss) and vice versa.
-    ["John S.", "John Smith"],
-    ["John S.", "John S."],
-    ["John Smith", "John S."],
-    ["John Smith", "John S"],
-    ["J Smith", "John Smith"],
-    ["John Smith", "J. Smith"],
-    ["John Q Smith", "John Smith"],
-    ["John Smith", "John Q. Smith"],
-    // Accent-folded typing against accented storage, and the reverse.
-    ["Jose Garcia", "José García"],
-    ["José García", "Jose Garcia"],
-    ["Test Lead A", "Test Lead A"],
-    ["Villanueva", "Maria Villanueva"]
-  ])("lookup for %s fetches stored %s", (typed, stored) => {
-    expect(fetched(typed, stored)).toBe(true);
-  });
-
-  it("initials-only typing falls back to an unfiltered set", () => {
-    expect(followUpStopLookupPatternSets("J S")).toEqual([[]]);
-    expect(followUpStopLookupPatternSets("  ")).toEqual([[]]);
-  });
-
-  it("two-letter tokens need no separate truncated set", () => {
-    const sets = followUpStopLookupPatternSets("Jo Sm");
-    expect(sets).not.toContainEqual(["%Jo%", "%Sm%", "%Jo%", "%Sm%"]);
-    expect(
-      sets.filter((set) => set[0] === "%Jo%" && set[1] === "%Sm%")
-    ).toHaveLength(1);
-  });
-
-  it("escapes ilike wildcards in typed tokens", () => {
-    const sets = followUpStopLookupPatternSets("Jo%hn Sm_th");
-    expect(sets[0]).toEqual(["%Jo\\%hn%", "%Sm\\_th%"]);
-  });
-
-  it("the webhook lookup runs every pattern set", () => {
+  it("the webhook paginates contacts instead of ilike pattern sets", () => {
     const webhook = readFileSync(
       "supabase/functions/telnyx-sms-inbound/index.ts",
       "utf8"
     );
-    expect(webhook).toContain("followUpStopLookupPatternSets(name)");
+    expect(webhook).toContain("fetchFollowUpStopContacts(");
+    expect(webhook).toContain(".range(rangeFrom, rangeTo)");
+    expect(webhook).not.toContain("followUpStopLookupPatternSets");
+  });
+});
+
+describe("handleFollowUpStopReply name variants", () => {
+  function candidate(name: string): FollowUpStopCandidate {
+    return {
+      contactId: "variant",
+      name,
+      phone: "+15555550101",
+      tags: ["needs follow up"],
+      neverAutoFollowUp: false
+    };
+  }
+
+  it.each([
+    // Accents typed in the first two letters, and the reverse.
+    ["Éric Óscar", "Eric Oscar"],
+    ["Eric Oscar", "Éric Óscar"],
+    ["Éric", "Eric Oscar"],
+    ["Eric", "Éric Óscar"],
+    // Punctuation glued inside a name, both directions.
+    ["Sean O'Brien", "Sean OBrien"],
+    ["Sean OBrien", "Sean O'Brien"],
+    ["OBrien", "Sean O'Brien"],
+    ["O'Brien", "Sean OBrien"],
+    ["J.Smith", "JSmith"],
+    ["JSmith", "J. Smith"],
+    ["Mary-Jane Watson", "MaryJane Watson"],
+    ["MaryJane Watson", "Mary-Jane Watson"],
+    // Initials still align with full stored names.
+    ["John S.", "John Smith"],
+    ["John Smith", "John S."]
+  ])("typed %s stops stored %s", async (typed, stored) => {
+    const fx = effects();
+    const outcome = await handleFollowUpStopReply({
+      isStaff: true,
+      name: typed,
+      candidates: [candidate(stored)],
+      effects: fx
+    });
+    expect(outcome).toMatchObject({ kind: "stopped" });
   });
 });

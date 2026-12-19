@@ -303,7 +303,10 @@ function candidateEmail(c: FollowUpCandidate): string {
 }
 
 function nameTokens(value: string): string[] {
-  const n = normalizeLeadName(value);
+  // An apostrophe inside a name is spelling, not a word break: "O'Brien"
+  // and "OBrien" are the same token, so drop it before normalizing turns
+  // it into a space and splits the name into "o brien".
+  const n = normalizeLeadName(value.replace(/['\u2019]/g, ""));
   return n ? n.split(" ") : [];
 }
 
@@ -324,6 +327,11 @@ function leadNamesMatch(typed: string, stored: string): boolean {
   const full = nameTokens(stored);
   if (needle.length === 0 || full.length === 0) return false;
   if (needle.join(" ") === full.join(" ")) return true;
+  // Punctuation glued to a name part splits or joins tokens without
+  // changing the person: "J.Smith" vs "JSmith", "Mary-Jane" vs
+  // "MaryJane". Same letters with the token breaks removed is the same
+  // full name.
+  if (needle.join("") === full.join("")) return true;
   if (needle.length === 1 && full.some((part) => part === needle[0])) return true;
   return initialsAlign(needle, full);
 }
