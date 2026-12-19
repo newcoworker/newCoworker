@@ -98,6 +98,13 @@ export const EMAIL_POLL_MAX_MESSAGES = 100;
 export const EMAIL_POLL_MAX_LIST_PAGES =
   (EMAIL_POLL_LOOKBACK_MINUTES * EMAIL_POLL_MAX_MESSAGES) / EMAIL_POLL_PAGE_SIZE;
 
+/**
+ * Page cap on one message's Microsoft attachment listing ($top=100 per
+ * page). Bounds a looping @odata.nextLink chain; a message with more
+ * attachments than this still reports the first thousand.
+ */
+const MICROSOFT_ATTACHMENT_MAX_PAGES = 10;
+
 /** How long evaluation markers are kept (≫ lookback, so never re-read). */
 export const EMAIL_SEEN_RETENTION_MINUTES = 24 * 60;
 
@@ -138,7 +145,9 @@ export function parseFromAddress(raw: string): string {
 
 type GmailPart = {
   mimeType?: string;
-  body?: { data?: string };
+  filename?: string;
+  headers?: Array<{ name?: string; value?: string }>;
+  body?: { data?: string; size?: number; attachmentId?: string };
   parts?: GmailPart[];
 };
 
@@ -147,28 +156,91 @@ function b64UrlDecode(data: string): string {
   return Buffer.from(data.replace(/-/g, "+").replace(/_/g, "/"), "base64").toString("utf8");
 }
 
-/**
- * Pull readable text out of a Gmail `payload` part tree: prefer the first
- * text/plain part, UNLESS it is itself tag-stripped template source (some
- * senders flatten their HTML naively, leaving stylesheets and `*|MC:...|*`
- * merge tags in the "text"; same detection as the tenant-mailbox worker),
- * falling back to the text/html part collapsed properly. Pure + exported for
- * tests.
- */
-export function gmailBodyText(payload: GmailPart | undefined): string {
-  if (!payload) return "";
+/** Flatten a Gmail payload part tree, parents before children. */
+function gmailParts(payload: GmailPart | undefined): GmailPart[] {
+  if (!payload) return [];
   const flat: GmailPart[] = [];
-  const walk = (p: GmailPart) => {
-    flat.push(p);
-    for (const child of p.parts ?? []) walk(child);
+  const walk = (part: GmailPart) => {
+    flat.push(part);
+    for (const child of part.parts ?? []) walk(child);
   };
   walk(payload);
-  const plain = flat.find((p) => p.mimeType === "text/plain" && p.body?.data);
-  const html = flat.find((p) => p.mimeType === "text/html" && p.body?.data);
+  return flat;
+}
+
+/**
+ * Pull readable text out of a Gmail `payload` part tree: prefer a real
+ * text/plain part, falling back to the text/html part collapsed properly
+ * when the plain part carries no evidence of its own. Pure + exported for
+ * tests.
+ *
+ * The fallback cases, all seen live on automated mail:
+ * - the plain part is tag-stripped template source (some senders flatten
+ *   their HTML naively, leaving stylesheets and `*|MC:...|*` merge tags in
+ *   the "text"; same detection as the tenant-mailbox worker);
+ * - the plain part is only the subject line repeated (a payment receipt
+ *   whose amount, paid date and invoice number lived solely in the HTML
+ *   part classified as automated mail because the classifier saw the
+ *   subject twice and nothing else);
+ * - the plain part is thin next to a much richer HTML part (under ~200
+ *   chars and the HTML text at least 3x longer).
+ * When the HTML part collapses to nothing, the plain part stands.
+ */
+export function gmailBodyText(payload: GmailPart | undefined, subject?: string): string {
+  const flat = gmailParts(payload);
+  const plain = flat.find((part) => part.mimeType === "text/plain" && part.body?.data);
+  const html = flat.find((part) => part.mimeType === "text/html" && part.body?.data);
   const plainText = plain ? b64UrlDecode(plain.body!.data!) : "";
-  if (plainText.trim() && !(html && looksLikeStrippedTemplate(plainText))) return plainText;
-  if (html) return htmlToText(b64UrlDecode(html.body!.data!)) || plainText;
+  const htmlText = html ? htmlToText(b64UrlDecode(html.body!.data!)) : "";
+  if (!htmlText.trim()) return plainText;
+  if (!plainText.trim()) return htmlText;
+  if (looksLikeStrippedTemplate(plainText)) return htmlText;
+  const collapse = (text: string) => text.replace(/\s+/g, " ").trim().toLowerCase();
+  const subjectText = collapse(subject ?? "");
+  if (subjectText && collapse(plainText) === subjectText) return htmlText;
+  const plainLength = plainText.trim().length;
+  if (plainLength < 200 && htmlText.trim().length >= plainLength * 3) return htmlText;
   return plainText;
+}
+
+/** The raw text/html part of a Gmail message, when one is present. */
+export function gmailBodyHtml(payload: GmailPart | undefined): string | undefined {
+  const html = gmailParts(payload).find(
+    (part) => part.mimeType === "text/html" && part.body?.data
+  );
+  return html ? b64UrlDecode(html.body!.data!) : undefined;
+}
+
+/**
+ * Attachment metadata from a Gmail payload: every part with a non-empty
+ * filename, nested parts included, minus inline parts. An image embedded
+ * in the HTML body carries a filename too, but it is body decoration, not
+ * something the sender attached: a Content-Disposition starting with
+ * "inline" marks it, and so does a Content-ID on an image part whose
+ * disposition is not "attachment". Large parts carry body.attachmentId
+ * instead of inline data; the metadata is read either way and nothing
+ * here throws on a part with no body at all.
+ */
+export function gmailAttachments(
+  payload: GmailPart | undefined
+): NonNullable<InboundEmailMessage["attachments"]> {
+  const isInlinePart = (part: GmailPart): boolean => {
+    const disposition = gmailHeader(part.headers, "Content-Disposition").trim().toLowerCase();
+    if (disposition.startsWith("inline")) return true;
+    return (
+      (part.mimeType ?? "").toLowerCase().startsWith("image/") &&
+      gmailHeader(part.headers, "Content-ID").trim().length > 0 &&
+      !disposition.startsWith("attachment")
+    );
+  };
+  return gmailParts(payload)
+    .filter((part) => (part.filename ?? "").trim().length > 0 && !isInlinePart(part))
+    .map((part) => ({
+      filename: part.filename!.trim(),
+      mimeType: part.mimeType ?? "application/octet-stream",
+      sizeBytes: part.body?.size ?? 0,
+      ...(part.body?.attachmentId ? { attachmentId: part.body.attachmentId } : {})
+    }));
 }
 
 /**
@@ -178,14 +250,9 @@ export function gmailBodyText(payload: GmailPart | undefined): string {
  * invite helper falls back to the body text.
  */
 export function gmailIcsText(payload: GmailPart | undefined): string {
-  if (!payload) return "";
-  const flat: GmailPart[] = [];
-  const walk = (p: GmailPart) => {
-    flat.push(p);
-    for (const child of p.parts ?? []) walk(child);
-  };
-  walk(payload);
-  const ics = flat.find((p) => p.mimeType === "text/calendar" && p.body?.data);
+  const ics = gmailParts(payload).find(
+    (part) => part.mimeType === "text/calendar" && part.body?.data
+  );
   return ics ? b64UrlDecode(ics.body!.data!) : "";
 }
 
@@ -270,11 +337,16 @@ async function fetchGmailMessages(
     // "no timestamp", not throw and abort the whole mailbox poll.
     const internalMs = Number(msg.internalDate);
     const icsText = gmailIcsText(msg.payload);
+    const subject = gmailHeader(headers, "Subject");
+    const bodyHtml = gmailBodyHtml(msg.payload);
+    const attachments = gmailAttachments(msg.payload);
     out.push({
       id,
       fromEmail: parseFromAddress(gmailHeader(headers, "From")),
-      subject: gmailHeader(headers, "Subject"),
-      bodyText: gmailBodyText(msg.payload),
+      subject,
+      bodyText: gmailBodyText(msg.payload, subject),
+      ...(bodyHtml ? { bodyHtml } : {}),
+      ...(attachments.length > 0 ? { attachments } : {}),
       // The ICS part, when the message carries one: its DTSTART is the
       // machine-readable invite start. Omitted when absent, like threadId.
       ...(icsText ? { icsText } : {}),
@@ -355,6 +427,7 @@ type GraphMessage = {
   body?: { contentType?: string; content?: string };
   receivedDateTime?: string;
   isDraft?: boolean;
+  hasAttachments?: boolean;
 };
 
 async function fetchMicrosoftMessages(
@@ -368,7 +441,7 @@ async function fetchMicrosoftMessages(
     `$filter=${encodeURIComponent(`receivedDateTime ge ${sinceIso}`)}` +
     `&$orderby=${encodeURIComponent("receivedDateTime desc")}` +
     `&$top=${EMAIL_POLL_PAGE_SIZE}` +
-    `&$select=id,conversationId,internetMessageId,internetMessageHeaders,subject,from,body,receivedDateTime`;
+    `&$select=id,conversationId,internetMessageId,internetMessageHeaders,subject,from,body,receivedDateTime,hasAttachments`;
   // mailFolders/inbox only, /me/messages spans Sent/Drafts too, and a flow
   // must never trigger on mail the owner sent.
   let endpoint = `/v1.0/me/mailFolders/inbox/messages?${params}`;
@@ -407,26 +480,77 @@ async function fetchMicrosoftMessages(
     rows.length = EMAIL_POLL_MAX_MESSAGES;
     overflowed = true;
   }
-  const messages = rows.map((r) => {
-      const inReplyTo = internetHeader(r.internetMessageHeaders, "In-Reply-To");
-      const references = internetHeader(r.internetMessageHeaders, "References");
-      const threadId = r.conversationId?.trim() ?? "";
-      const messageRef = r.internetMessageId?.trim() ?? "";
-      return {
-        id: r.id,
-        fromEmail: r.from?.emailAddress?.address ?? "",
-        subject: r.subject ?? "",
-        bodyText:
-          r.body?.contentType?.toLowerCase() === "html"
-            ? htmlToText(r.body?.content ?? "")
-            : (r.body?.content ?? ""),
-        ...(threadId ? { threadId } : {}),
-        ...(messageRef ? { messageRef } : {}),
-        ...(inReplyTo ? { inReplyTo } : {}),
-        ...(references ? { references } : {}),
-        receivedAt: r.receivedDateTime
-      };
+  const messages: InboundEmailMessage[] = [];
+  for (const r of rows) {
+    const inReplyTo = internetHeader(r.internetMessageHeaders, "In-Reply-To");
+    const references = internetHeader(r.internetMessageHeaders, "References");
+    const threadId = r.conversationId?.trim() ?? "";
+    const messageRef = r.internetMessageId?.trim() ?? "";
+    const isHtml = r.body?.contentType?.toLowerCase() === "html";
+    // Attachment names only when Graph says there are any: one extra call
+    // per such message, best-effort, so a failed listing degrades to the
+    // metadata-free message this path always produced.
+    let attachments: InboundEmailMessage["attachments"];
+    if (r.hasAttachments) {
+      try {
+        // Page the listing: Graph's default page can cut a many-attachment
+        // message short, losing filenames and attachment_count. Inline
+        // parts (images embedded in the body) are not attachments.
+        const listed: Array<{
+          name?: string;
+          contentType?: string;
+          size?: number;
+          isInline?: boolean;
+        }> = [];
+        let attEndpoint =
+          `/v1.0/me/messages/${encodeURIComponent(r.id)}/attachments` +
+          `?$select=name,contentType,size,isInline&$top=100`;
+        for (let page = 0; page < MICROSOFT_ATTACHMENT_MAX_PAGES; page++) {
+          const attRes = await workspaceProxyForBusiness(businessId, link, {
+            endpoint: attEndpoint,
+            method: "GET"
+          });
+          if (!attRes) throw new Error("email_not_connected");
+          const attData = attRes.data as {
+            value?: typeof listed;
+            "@odata.nextLink"?: string;
+          };
+          listed.push(...(attData?.value ?? []));
+          const next = attData?.["@odata.nextLink"];
+          if (!next) break;
+          // nextLink is an absolute Graph URL; the proxy wants path + query.
+          const u = new URL(next);
+          attEndpoint = u.pathname + u.search;
+        }
+        attachments = listed
+          .filter((a) => (a.name ?? "").trim().length > 0 && a.isInline !== true)
+          .map((a) => ({
+            filename: a.name!.trim(),
+            mimeType: a.contentType ?? "application/octet-stream",
+            sizeBytes: a.size ?? 0
+          }));
+      } catch (e) {
+        console.error(
+          "microsoft attachment listing",
+          e instanceof Error ? e.message : String(e)
+        );
+        attachments = undefined;
+      }
+    }
+    messages.push({
+      id: r.id,
+      fromEmail: r.from?.emailAddress?.address ?? "",
+      subject: r.subject ?? "",
+      bodyText: isHtml ? htmlToText(r.body?.content ?? "") : (r.body?.content ?? ""),
+      ...(isHtml && r.body?.content ? { bodyHtml: r.body.content } : {}),
+      ...(attachments && attachments.length > 0 ? { attachments } : {}),
+      ...(threadId ? { threadId } : {}),
+      ...(messageRef ? { messageRef } : {}),
+      ...(inReplyTo ? { inReplyTo } : {}),
+      ...(references ? { references } : {}),
+      receivedAt: r.receivedDateTime
     });
+  }
   return { messages, overflowed };
 }
 
@@ -641,7 +765,10 @@ export async function fetchEmailThreadHistory(
           isOwnOutboundSender(from, accountEmail, tenantDomain);
         if (ours) hasOurSentReply = true;
         if (!id || currentMessageIds.has(id)) continue;
-        const snippet = gmailBodyText(m.payload)
+        const snippet = gmailBodyText(
+          m.payload,
+          gmailHeader(m.payload?.headers, "Subject")
+        )
           .replace(/\s+/g, " ")
           .trim()
           .slice(0, 200);
@@ -1044,10 +1171,36 @@ export async function pollEmailTriggers(
         // because Brian's Gmail replies left no platform row.
         const mailboxSentReply = Boolean(history?.hasOurSentReply);
         const senderKey = msg.fromEmail.trim().toLowerCase();
-        const senderLogRows = priorLogRows.filter(
+        // Inbound history from this sender, and our outbound mail TO this
+        // sender, counted separately: prior inbound alone is a one-way
+        // automated sender, and calling it an exchanged conversation
+        // misled the classifier on a payment receipt. Recipient fields
+        // are raw header / CSV strings, so each entry is unwrapped before
+        // comparing, never substring-matched.
+        const recipientHasSender = (field: string | null | undefined) =>
+          (field ?? "")
+            .split(",")
+            .map((entry) => parseFromAddress(entry).trim().toLowerCase())
+            .includes(senderKey);
+        const senderInboundRows = priorLogRows.filter(
           (r) =>
+            r.direction !== "outbound" &&
             (r.from_email ?? "").trim().toLowerCase() === senderKey &&
             r.provider_message_id !== msg.id
+        );
+        const senderOutboundRows = priorLogRows.filter(
+          (r) =>
+            r.direction === "outbound" &&
+            r.provider_message_id !== msg.id &&
+            (recipientHasSender(r.to_email) ||
+              recipientHasSender(r.cc_email) ||
+              recipientHasSender(r.bcc_email))
+        );
+        const weReplied = Boolean(
+          senderOutboundRows.length > 0 ||
+            (msg.threadId && repliedThreads.has(msg.threadId)) ||
+            mailboxSentReply ||
+            outreachReply
         );
         const providerPrior = history?.prior ?? [];
         const prior =
@@ -1055,12 +1208,21 @@ export async function pollEmailTriggers(
             ? providerPrior
             : priorLogRowsAsThreadContext(priorLogRows, msg.threadId, msg.id);
         const contact = contactLinks.get(senderKey);
+        // priorLogRows is newest first, so the first matching row of the
+        // relevant kind carries the most recent date.
+        const lastRelationshipRow = weReplied
+          ? priorLogRows.find(
+              (r) => senderInboundRows.includes(r) || senderOutboundRows.includes(r)
+            )
+          : senderInboundRows[0];
         const relationship = formatRelationshipHint({
           senderEmail: msg.fromEmail,
           contactName: contact?.displayName ?? null,
           hasContact: Boolean(contact),
-          priorCount: senderLogRows.length,
-          lastDate: senderLogRows[0]?.created_at ?? null
+          priorInboundCount: senderInboundRows.length,
+          priorOutboundCount: senderOutboundRows.length,
+          weReplied,
+          lastDate: lastRelationshipRow?.created_at ?? null
         });
         const threadContext = buildEmailThreadContext(prior, relationship);
         const scope = emailTriggerScope(
@@ -1118,6 +1280,20 @@ export async function pollEmailTriggers(
               fromEmail: msg.fromEmail,
               subject: msg.subject,
               bodyText: msg.bodyText,
+              ...(msg.bodyHtml ? { bodyHtml: msg.bodyHtml } : {}),
+              ...(msg.attachments && msg.attachments.length > 0
+                ? {
+                    attachments: msg.attachments.map((a) => ({
+                      filename: a.filename,
+                      mime_type: a.mimeType,
+                      size_bytes: a.sizeBytes,
+                      // Bytes stay in the connected mailbox; the row names
+                      // the file so the reading pane lists it, with no
+                      // download until a copy is stored.
+                      storage_path: null
+                    }))
+                  }
+                : {}),
               flowId: flow.id,
               runId: null,
               providerMessageId: msg.id,

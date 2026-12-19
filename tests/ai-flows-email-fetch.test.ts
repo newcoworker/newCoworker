@@ -407,6 +407,56 @@ describe("findMatchingInboundEmail: Gmail", () => {
     expect((r as { receivedAt?: string }).receivedAt).toBeUndefined();
   });
 
+  it("reads the html part when the plain part is only the subject", async () => {
+    const subject = "Your receipt from Example Co";
+    vi.mocked(workspaceProxyForBusiness).mockImplementation((async (_biz: string, _link: unknown, req: { endpoint: string }) => {
+      if (req.endpoint.includes("/messages?")) {
+        return { data: { messages: [{ id: "m1" }] } } as never;
+      }
+      return {
+        data: {
+          payload: {
+            headers: [
+              { name: "From", value: "billing@example.com" },
+              { name: "Subject", value: subject }
+            ],
+            mimeType: "multipart/mixed",
+            parts: [
+              {
+                mimeType: "multipart/alternative",
+                parts: [
+                  { mimeType: "text/plain", body: { data: b64url(subject) } },
+                  {
+                    mimeType: "text/html",
+                    body: { data: b64url("<p>Amount paid: $42.00</p>") }
+                  }
+                ]
+              },
+              {
+                mimeType: "application/octet-stream",
+                filename: "Invoice-1001.pdf",
+                body: { size: 1234, attachmentId: "att-1" }
+              }
+            ]
+          },
+          internalDate: "1719400000000"
+        }
+      } as never;
+    }) as never);
+    const r = await findMatchingInboundEmail(
+      {
+        businessId: BIZ,
+        connectionId: CONN,
+        fromContains: "example.com",
+        bodyContains: ["$42.00"],
+        lookbackMinutes: 30
+      },
+      DB
+    );
+    expect(r).toMatchObject({ found: true, subject });
+    expect((r as { bodyText?: string }).bodyText).toContain("Amount paid: $42.00");
+  });
+
   it("handles an empty inbox listing (no messages field)", async () => {
     vi.mocked(workspaceProxyForBusiness).mockResolvedValue({ data: {} } as never);
     const r = await findMatchingInboundEmail(

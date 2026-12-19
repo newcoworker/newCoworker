@@ -209,6 +209,22 @@ export type InboundEmailMessage = {
   fromEmail: string;
   subject: string;
   bodyText: string;
+  /** Raw HTML alternative, when the provider message carried one. Stored on
+   * email_log.body_html for the reading pane; bodyText stays the classify
+   * and condition text. */
+  bodyHtml?: string;
+  /**
+   * Attachment metadata from the provider message (filename, type, size,
+   * provider attachment id when present). Bytes are not copied for
+   * connected-mailbox mail, so the stored row names the files with a null
+   * storage_path; the names still reach the classifier.
+   */
+  attachments?: Array<{
+    filename: string;
+    mimeType: string;
+    sizeBytes: number;
+    attachmentId?: string;
+  }>;
   /**
    * Raw text/calendar part, when the poller extracted one. The invite-time
    * helper parses its DTSTART; the body prose is the fallback.
@@ -352,7 +368,17 @@ export function formatRelationshipHint(args: {
   contactName?: string | null;
   /** True when a contacts row exists even if it has no display name. */
   hasContact?: boolean;
-  priorCount: number;
+  /** Prior inbound emails from this sender. */
+  priorInboundCount: number;
+  /** Prior outbound emails we sent to this sender. */
+  priorOutboundCount?: number;
+  /**
+   * True when there is any evidence we replied: an outbound row to the
+   * sender, or a reply on the current thread. Without it, prior inbound
+   * mail alone is a one-way sender (an automated receipt or newsletter),
+   * never an "exchanged" conversation.
+   */
+  weReplied?: boolean;
   lastDate?: string | null;
 }): string {
   const email = args.senderEmail.trim();
@@ -360,17 +386,30 @@ export function formatRelationshipHint(args: {
   const name = (args.contactName ?? "").trim();
   const last = (args.lastDate ?? "").slice(0, 10);
   const lastPart = last ? `, most recent ${last}` : "";
+  const outbound = args.priorOutboundCount ?? 0;
+  const replied = Boolean(args.weReplied) || outbound > 0;
+  const total = args.priorInboundCount + outbound;
   if (name || args.hasContact) {
     const countPart =
-      args.priorCount > 0
-        ? ` with ${args.priorCount} prior email${args.priorCount === 1 ? "" : "s"}${lastPart}`
+      total > 0
+        ? ` with ${total} prior email${total === 1 ? "" : "s"}${lastPart}`
         : "";
     const who = name ? `${name} (${email})` : email;
-    return `${who} is an existing contact${countPart}. Treat this as a message from someone we already work with, not a first contact.`;
+    const noReplyPart =
+      args.priorInboundCount > 0 && !replied ? "; we have not replied to this sender" : "";
+    return `${who} is an existing contact${countPart}${noReplyPart}. Treat this as a message from someone we already work with, not a first contact.`;
   }
-  if (args.priorCount <= 0) return "";
+  if (total <= 0) return "";
+  if (!replied) {
+    return (
+      `${email} has sent us ${args.priorInboundCount} prior ` +
+      `email${args.priorInboundCount === 1 ? "" : "s"}${lastPart}; ` +
+      `we have not replied to this sender. One-way sender, not an active ` +
+      `two-way conversation.`
+    );
+  }
   return (
-    `We have exchanged ${args.priorCount} prior email${args.priorCount === 1 ? "" : "s"} ` +
+    `We have exchanged ${total} prior email${total === 1 ? "" : "s"} ` +
     `with ${email}${lastPart}. This is a follow-up, not a first contact.`
   );
 }
@@ -406,6 +445,18 @@ export function emailTriggerScope(
   const markerSuffix =
     (msg.weRepliedOnThread ? `\n\n${EMAIL_THREAD_REPLY_MARKER}` : "") +
     (msg.outreachReply ? `\n\n${OUTREACH_REPLY_MARKER}` : "");
+  // Attachment names ride after the body slice (and after the reply
+  // markers, so the line is the trailing line like the tenant path): a
+  // receipt whose evidence is a PDF filename must show that filename to
+  // the classifier even when the body is long. newestText stays without
+  // it, so trigger conditions keep testing the newest message only.
+  const attachmentNames = (msg.attachments ?? [])
+    .map((a) => a.filename.trim())
+    .filter((n) => n.length > 0);
+  const attachmentsSuffix =
+    attachmentNames.length > 0
+      ? `\n\n${EMAIL_ATTACHMENTS_MARKER} ${attachmentNames.join(", ").slice(0, EMAIL_ATTACHMENT_NAMES_MAX)}`
+      : "";
   // The newest message on its own, at the full window max: conditions
   // and url read this, not the classify slice below.
   const newestWindow = `${msg.subject}\n${msg.bodyText}`.slice(0, EMAIL_WINDOW_TEXT_MAX);
@@ -413,12 +464,13 @@ export function emailTriggerScope(
     0,
     EMAIL_CLASSIFY_WINDOW_MAX -
       (contextBlock ? contextBlock.length + 2 : 0) -
-      markerSuffix.length
+      markerSuffix.length -
+      attachmentsSuffix.length
   );
   const bodyWindow = newestWindow.slice(0, bodyBudget);
   const windowText = contextBlock
-    ? `${contextBlock}\n\n${bodyWindow}${markerSuffix}`
-    : `${bodyWindow}${markerSuffix}`;
+    ? `${contextBlock}\n\n${bodyWindow}${markerSuffix}${attachmentsSuffix}`
+    : `${bodyWindow}${markerSuffix}${attachmentsSuffix}`;
   const threadHasOurReply = Boolean(msg.weRepliedOnThread || msg.outreachReply);
   const connectionId = opts?.connectionId?.trim();
   const others = otherRecipients(
@@ -451,6 +503,10 @@ export function emailTriggerScope(
     // and `cc` takes the rest (normalizeRecipients splits the comma string).
     others_to: others[0] ?? "",
     others_cc: others.slice(1).join(", "),
+    // Always present like the tenant path, so a step can branch on the
+    // count without telling "none" apart from "not looked".
+    attachments: attachmentNames.join(", ").slice(0, EMAIL_ATTACHMENT_NAMES_MAX),
+    attachment_count: attachmentNames.length,
     // The URL in the NEWEST message only: a link in the prior-thread context
     // must not satisfy a has_url condition the new mail does not. Read from
     // the full 6000-char newest window, not the classify slice, so a link

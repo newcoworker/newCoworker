@@ -176,7 +176,10 @@ type ReplayableEmailRow = {
  */
 function firstImageRef(attachments: StoredAttachment[] | null): string | undefined {
   const hit = (attachments ?? []).find(
-    (a) => !a.bucket && IMAGE_MIME_TYPES.has((a.mime_type ?? "").trim().toLowerCase())
+    (a) =>
+      !a.bucket &&
+      a.storage_path &&
+      IMAGE_MIME_TYPES.has((a.mime_type ?? "").trim().toLowerCase())
   );
   return hit ? `email-attachments:${hit.storage_path}` : undefined;
 }
@@ -196,7 +199,7 @@ function firstDocumentRef(
   attachments: StoredAttachment[] | null
 ): { ref: string; name: string } | undefined {
   for (const a of attachments ?? []) {
-    if (a.bucket) continue;
+    if (a.bucket || !a.storage_path) continue;
     if (/\.(pdf|txt|md|csv)$/i.test(a.storage_path)) {
       return { ref: `email-attachments:${a.storage_path}`, name: a.filename ?? "" };
     }

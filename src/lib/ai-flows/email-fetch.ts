@@ -29,7 +29,13 @@ import { workspaceProxyForBusiness } from "@/lib/workspace/proxy";
 import { getWorkspaceOAuthConnection } from "@/lib/db/workspace-oauth-connections";
 import { isEmailProviderConfigKey, providerFromKey } from "@/lib/voice-tools/connections";
 import { htmlToText, type InboundEmailMessage } from "@/lib/ai-flows/trigger-eval";
-import { parseFromAddress, gmailBodyText, gmailHeader } from "@/lib/ai-flows/email-poll";
+import {
+  parseFromAddress,
+  gmailAttachments,
+  gmailBodyHtml,
+  gmailBodyText,
+  gmailHeader
+} from "@/lib/ai-flows/email-poll";
 
 type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
 
@@ -252,11 +258,16 @@ async function readGmailInbox(
     };
     const headers = msg.payload?.headers;
     const internalMs = Number(msg.internalDate);
+    const subject = gmailHeader(headers, "Subject");
+    const bodyHtml = gmailBodyHtml(msg.payload);
+    const attachments = gmailAttachments(msg.payload);
     out.push({
       id,
       fromEmail: parseFromAddress(gmailHeader(headers, "From")),
-      subject: gmailHeader(headers, "Subject"),
-      bodyText: gmailBodyText(msg.payload),
+      subject,
+      bodyText: gmailBodyText(msg.payload, subject),
+      ...(bodyHtml ? { bodyHtml } : {}),
+      ...(attachments.length > 0 ? { attachments } : {}),
       receivedAt:
         msg.internalDate && Number.isFinite(internalMs)
           ? new Date(internalMs).toISOString()
@@ -331,6 +342,9 @@ async function readMicrosoftInbox(
         r.body?.contentType?.toLowerCase() === "html"
           ? htmlToText(r.body?.content ?? "")
           : (r.body?.content ?? ""),
+      ...(r.body?.contentType?.toLowerCase() === "html" && r.body?.content
+        ? { bodyHtml: r.body.content }
+        : {}),
       receivedAt: r.receivedDateTime
     }));
   const capped = messages.length >= EMAIL_FETCH_MAX_MESSAGES;

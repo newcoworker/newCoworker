@@ -582,7 +582,9 @@ describe("emailTriggerScope", () => {
       thread_has_our_reply: "no",
       // No To/Cc on this fixture, so there is nobody else on the mail.
       others_to: "",
-      others_cc: ""
+      others_cc: "",
+      attachments: "",
+      attachment_count: 0
     });
   });
 
@@ -714,6 +716,31 @@ describe("emailTriggerScope", () => {
     // so the clip is the window itself, not a 6000-char run context.
     expect(scope.windowText.length).toBe(4000);
     expect("received_at" in scope).toBe(false);
+  });
+
+  it("appends attachment names after the body slice, never into newestText", () => {
+    const scope = emailTriggerScope({
+      id: "m-att",
+      fromEmail: "billing@example.com",
+      subject: "Your receipt",
+      bodyText: "x".repeat(EMAIL_WINDOW_TEXT_MAX),
+      attachments: [
+        { filename: "Invoice-1001.pdf", mimeType: "application/pdf", sizeBytes: 10 },
+        { filename: " Receipt-1001.pdf ", mimeType: "application/pdf", sizeBytes: 20 },
+        { filename: "  ", mimeType: "application/pdf", sizeBytes: 0 }
+      ]
+    });
+    // Trailing line, surviving the classify budget clip on a long body.
+    expect(
+      scope.windowText.endsWith(
+        "\n\n[inbound attachments] Invoice-1001.pdf, Receipt-1001.pdf"
+      )
+    ).toBe(true);
+    expect(scope.windowText.length).toBeLessThanOrEqual(4000);
+    // Conditions test newestText only: the filenames must not fire them.
+    expect(scope.newestText).not.toContain("[inbound attachments]");
+    expect(scope.attachments).toBe("Invoice-1001.pdf, Receipt-1001.pdf");
+    expect(scope.attachment_count).toBe(2);
   });
 
   it("carries the watched mailbox connection_id for organize steps", () => {
@@ -1252,21 +1279,84 @@ describe("buildEmailThreadContext", () => {
 describe("formatRelationshipHint", () => {
   it("says nothing for a stranger with no history", () => {
     expect(
-      formatRelationshipHint({ senderEmail: "new@x.com", priorCount: 0 })
+      formatRelationshipHint({ senderEmail: "new@example.com", priorInboundCount: 0 })
     ).toBe("");
-    expect(formatRelationshipHint({ senderEmail: "  ", priorCount: 3 })).toBe("");
+    expect(
+      formatRelationshipHint({ senderEmail: "  ", priorInboundCount: 3 })
+    ).toBe("");
   });
 
-  it("names an existing contact, with the prior count when there is one", () => {
+  it("calls inbound-only history a one-way sender, never exchanged", () => {
+    const hint = formatRelationshipHint({
+      senderEmail: "billing@example.com",
+      priorInboundCount: 4,
+      priorOutboundCount: 0,
+      weReplied: false,
+      lastDate: "2026-11-18T10:00:00Z"
+    });
+    expect(hint).toBe(
+      "billing@example.com has sent us 4 prior emails, most recent 2026-11-18; we have not replied to this sender. One-way sender, not an active two-way conversation."
+    );
+    expect(hint).not.toContain("exchanged");
+    expect(hint).not.toContain("follow-up");
+  });
+
+  it("uses the singular for one prior inbound email from a one-way sender", () => {
+    expect(
+      formatRelationshipHint({ senderEmail: "billing@example.com", priorInboundCount: 1 })
+    ).toBe(
+      "billing@example.com has sent us 1 prior email; we have not replied to this sender. One-way sender, not an active two-way conversation."
+    );
+  });
+
+  it("keeps the exchanged wording when we have sent to the sender", () => {
+    expect(
+      formatRelationshipHint({
+        senderEmail: "luis@agency.example.com",
+        priorInboundCount: 2,
+        priorOutboundCount: 1,
+        lastDate: "2026-11-19T15:02:00Z"
+      })
+    ).toBe(
+      "We have exchanged 3 prior emails with luis@agency.example.com, most recent 2026-11-19. This is a follow-up, not a first contact."
+    );
+  });
+
+  it("keeps the exchanged wording on a thread reply alone", () => {
+    expect(
+      formatRelationshipHint({
+        senderEmail: "luis@agency.example.com",
+        priorInboundCount: 1,
+        weReplied: true
+      })
+    ).toBe(
+      "We have exchanged 1 prior email with luis@agency.example.com. This is a follow-up, not a first contact."
+    );
+  });
+
+  it("names an existing contact we have replied to, with the total count", () => {
     expect(
       formatRelationshipHint({
         senderEmail: "luis@agency.example.com",
         contactName: "Luis Casas",
-        priorCount: 12,
+        priorInboundCount: 10,
+        priorOutboundCount: 2,
         lastDate: "2026-11-19T15:02:00Z"
       })
     ).toBe(
       "Luis Casas (luis@agency.example.com) is an existing contact with 12 prior emails, most recent 2026-11-19. Treat this as a message from someone we already work with, not a first contact."
+    );
+  });
+
+  it("names an existing contact and says we have not replied when one-way", () => {
+    expect(
+      formatRelationshipHint({
+        senderEmail: "luis@agency.example.com",
+        contactName: "Luis Casas",
+        priorInboundCount: 1
+      })
+    ).toBe(
+      "Luis Casas (luis@agency.example.com) is an existing contact with 1 prior email; we have not replied to this sender. Treat this as a message from someone we already work with, not a first contact."
     );
   });
 
@@ -1275,7 +1365,7 @@ describe("formatRelationshipHint", () => {
       formatRelationshipHint({
         senderEmail: "luis@agency.example.com",
         contactName: "Luis Casas",
-        priorCount: 0
+        priorInboundCount: 0
       })
     ).toContain("is an existing contact.");
   });
@@ -1286,7 +1376,7 @@ describe("formatRelationshipHint", () => {
         senderEmail: "luis@agency.example.com",
         contactName: null,
         hasContact: true,
-        priorCount: 0
+        priorInboundCount: 0
       })
     ).toBe(
       "luis@agency.example.com is an existing contact. Treat this as a message from someone we already work with, not a first contact."
@@ -1296,40 +1386,12 @@ describe("formatRelationshipHint", () => {
         senderEmail: "luis@agency.example.com",
         contactName: null,
         hasContact: true,
-        priorCount: 3,
+        priorInboundCount: 3,
+        weReplied: true,
         lastDate: "2026-11-19T15:02:00Z"
       })
     ).toBe(
       "luis@agency.example.com is an existing contact with 3 prior emails, most recent 2026-11-19. Treat this as a message from someone we already work with, not a first contact."
-    );
-  });
-
-  it("counts prior correspondence when there is no contacts row", () => {
-    expect(
-      formatRelationshipHint({
-        senderEmail: "luis@agency.example.com",
-        priorCount: 1,
-        lastDate: "2026-11-19T15:02:00Z"
-      })
-    ).toBe(
-      "We have exchanged 1 prior email with luis@agency.example.com, most recent 2026-11-19. This is a follow-up, not a first contact."
-    );
-  });
-
-  it("uses the singular when there is exactly one prior email", () => {
-    expect(
-      formatRelationshipHint({
-        senderEmail: "luis@agency.example.com",
-        contactName: "Luis Casas",
-        priorCount: 1
-      })
-    ).toBe(
-      "Luis Casas (luis@agency.example.com) is an existing contact with 1 prior email. Treat this as a message from someone we already work with, not a first contact."
-    );
-    expect(
-      formatRelationshipHint({ senderEmail: "luis@agency.example.com", priorCount: 3 })
-    ).toBe(
-      "We have exchanged 3 prior emails with luis@agency.example.com. This is a follow-up, not a first contact."
     );
   });
 });

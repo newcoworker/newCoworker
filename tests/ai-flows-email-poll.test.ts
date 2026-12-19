@@ -21,6 +21,8 @@ vi.mock("@/lib/db/contact-emails", () => ({ findContactsByEmails: vi.fn() }));
 import {
   EMAIL_POLL_MAX_LIST_PAGES,
   fetchEmailThreadHistory,
+  gmailAttachments,
+  gmailBodyHtml,
   gmailBodyText,
   gmailHeader,
   gmailIcsText,
@@ -238,6 +240,214 @@ describe("gmailBodyText", () => {
       ]
     };
     expect(gmailBodyText(payload)).toBe(junkPlain);
+  });
+  it("uses the html part when the plain part is only the subject line", () => {
+    // The receipt shape: multipart/mixed wrapping multipart/alternative
+    // whose text/plain repeats the subject, plus PDF attachments. The
+    // amount lives only in the HTML.
+    const subject = "Your receipt from Example Co";
+    const payload = {
+      mimeType: "multipart/mixed",
+      parts: [
+        {
+          mimeType: "multipart/alternative",
+          parts: [
+            { mimeType: "text/plain", body: { data: b64url(subject) } },
+            {
+              mimeType: "text/html",
+              body: {
+                data: b64url(
+                  "<p>Amount paid: $42.00</p><p>Paid on 2026-12-01</p><p>Invoice 1001</p>"
+                )
+              }
+            }
+          ]
+        },
+        {
+          mimeType: "application/octet-stream",
+          filename: "Invoice-1001.pdf",
+          body: { size: 1234, attachmentId: "att-1" }
+        }
+      ]
+    };
+    const text = gmailBodyText(payload, subject);
+    expect(text).toContain("Amount paid: $42.00");
+    expect(text).toContain("Invoice 1001");
+  });
+
+  it("uses the html part when a thin plain part faces a much richer html part", () => {
+    const payload = {
+      mimeType: "multipart/alternative",
+      parts: [
+        { mimeType: "text/plain", body: { data: b64url("See attached.") } },
+        {
+          mimeType: "text/html",
+          body: {
+            data: b64url(
+              "<p>Amount paid: $42.00 for the December plan, paid on 2026-12-01.</p>"
+            )
+          }
+        }
+      ]
+    };
+    expect(gmailBodyText(payload, "Receipt")).toContain("Amount paid: $42.00");
+  });
+
+  it("keeps a real plain part over a richer html part", () => {
+    const plain = "Hello, this is the full plain text body of the message. ".repeat(6);
+    const payload = {
+      mimeType: "multipart/alternative",
+      parts: [
+        { mimeType: "text/plain", body: { data: b64url(plain) } },
+        {
+          mimeType: "text/html",
+          body: { data: b64url(`<p>${"html words ".repeat(200)}</p>`) }
+        }
+      ]
+    };
+    expect(gmailBodyText(payload, "Subject")).toBe(plain);
+  });
+
+  it("keeps the subject-only plain part when the html part is empty", () => {
+    const payload = {
+      mimeType: "multipart/alternative",
+      parts: [
+        { mimeType: "text/plain", body: { data: b64url("Your receipt") } },
+        { mimeType: "text/html", body: { data: b64url("<style>p{a:b}</style>") } }
+      ]
+    };
+    expect(gmailBodyText(payload, "Your receipt")).toBe("Your receipt");
+  });
+
+  it("tolerates parts whose body carries only an attachmentId", () => {
+    const payload = {
+      mimeType: "multipart/mixed",
+      parts: [
+        { mimeType: "text/plain", body: { size: 5000, attachmentId: "big-1" } },
+        {
+          mimeType: "text/html",
+          body: { data: b64url("<p>Html body wins by default.</p>") }
+        }
+      ]
+    };
+    expect(gmailBodyText(payload)).toBe("Html body wins by default.");
+  });
+});
+
+describe("gmailBodyHtml and gmailAttachments", () => {
+  it("extracts the raw html part and nested attachment metadata", () => {
+    const payload = {
+      mimeType: "multipart/mixed",
+      parts: [
+        {
+          mimeType: "multipart/alternative",
+          parts: [
+            { mimeType: "text/plain", body: { data: b64url("Your receipt") } },
+            {
+              mimeType: "text/html",
+              body: { data: b64url("<p>Amount paid: $42.00</p>") }
+            }
+          ]
+        },
+        {
+          mimeType: "application/octet-stream",
+          filename: "Invoice-1001.pdf",
+          body: { size: 1234, attachmentId: "att-1" }
+        },
+        {
+          mimeType: "multipart/mixed",
+          parts: [
+            {
+              filename: " Receipt-1001.pdf ",
+              body: { size: 2345, attachmentId: "att-2" }
+            },
+            { mimeType: "text/plain", filename: "  ", body: { data: b64url("x") } },
+            { mimeType: "application/pdf", filename: "NoBody.pdf" }
+          ]
+        }
+      ]
+    };
+    expect(gmailBodyHtml(payload)).toBe("<p>Amount paid: $42.00</p>");
+    expect(gmailAttachments(payload)).toEqual([
+      {
+        filename: "Invoice-1001.pdf",
+        mimeType: "application/octet-stream",
+        sizeBytes: 1234,
+        attachmentId: "att-1"
+      },
+      {
+        filename: "Receipt-1001.pdf",
+        mimeType: "application/octet-stream",
+        sizeBytes: 2345,
+        attachmentId: "att-2"
+      },
+      { filename: "NoBody.pdf", mimeType: "application/pdf", sizeBytes: 0 }
+    ]);
+  });
+
+  it("does not count inline parts as attachments", () => {
+    // Inline images embedded in the HTML body carry filenames too; they
+    // are body decoration, not attachments the sender attached.
+    const payload = {
+      mimeType: "multipart/related",
+      parts: [
+        { mimeType: "text/html", body: { data: b64url("<p>Hi</p>") } },
+        {
+          mimeType: "image/png",
+          filename: "logo.png",
+          headers: [
+            { name: "Content-Disposition", value: "inline; filename=\"logo.png\"" },
+            { name: "Content-ID", value: "<logo@example.com>" }
+          ],
+          body: { size: 100, attachmentId: "att-inline" }
+        },
+        {
+          // No disposition, but a Content-ID on an image part: inline.
+          mimeType: "image/jpeg",
+          filename: "banner.jpg",
+          headers: [{ name: "content-id", value: "<banner@example.com>" }],
+          body: { size: 200, attachmentId: "att-banner" }
+        },
+        {
+          // A Content-ID alone does not make a real attachment inline.
+          mimeType: "application/pdf",
+          filename: "Invoice-1001.pdf",
+          headers: [
+            { name: "Content-Disposition", value: "attachment; filename=\"Invoice-1001.pdf\"" },
+            { name: "Content-ID", value: "<invoice@example.com>" }
+          ],
+          body: { size: 300, attachmentId: "att-pdf" }
+        },
+        {
+          mimeType: "image/png",
+          filename: "photo.png",
+          headers: [{ name: "Content-Disposition", value: "Attachment" }],
+          body: { size: 400, attachmentId: "att-photo" }
+        }
+      ]
+    };
+    expect(gmailAttachments(payload)).toEqual([
+      {
+        filename: "Invoice-1001.pdf",
+        mimeType: "application/pdf",
+        sizeBytes: 300,
+        attachmentId: "att-pdf"
+      },
+      {
+        filename: "photo.png",
+        mimeType: "image/png",
+        sizeBytes: 400,
+        attachmentId: "att-photo"
+      }
+    ]);
+  });
+
+  it("returns undefined / empty when there is no html part or attachment", () => {
+    expect(gmailBodyHtml(undefined)).toBeUndefined();
+    expect(
+      gmailBodyHtml({ mimeType: "text/plain", body: { data: b64url("hi") } })
+    ).toBeUndefined();
+    expect(gmailAttachments(undefined)).toEqual([]);
   });
 });
 
@@ -2535,6 +2745,9 @@ describe("priorLogRowsAsThreadContext", () => {
     thread_id: "t1",
     direction: "inbound",
     from_email: "luis@agency.example.com",
+    to_email: null,
+    cc_email: null,
+    bcc_email: null,
     subject: "Re: idea",
     body_preview: "Sending the playbook.",
     provider_message_id: "m0",
@@ -2861,5 +3074,422 @@ describe("pollEmailTriggers: thread context and mailbox-sent replies", () => {
     expect(String(trigger.windowText)).toContain("[relationship]");
     expect(String(trigger.windowText)).toContain("1 prior email");
     expect(String(trigger.windowText)).toContain("luis@agency.example.com");
+  });
+
+  it("logs html body + attachment metadata and hints one-way for a receipt sender", async () => {
+    // NCPO-116 end to end: subject-only plain part, evidence in the HTML,
+    // two PDF attachments, and 4 prior inbound rows with no outbound mail.
+    const prior = [1, 2, 3, 4].map((n) => ({
+      id: `e${n}`,
+      thread_id: `t-old-${n}`,
+      direction: "inbound",
+      from_email: "billing@example.com",
+      to_email: null,
+      cc_email: null,
+      bcc_email: null,
+      subject: "Your receipt from Example Co",
+      body_preview: "Your receipt from Example Co",
+      provider_message_id: `m-old-${n}`,
+      created_at: `2026-11-${10 + n}T10:00:00Z`
+    }));
+    vi.mocked(listPriorEmailLogForThreadAndSender).mockResolvedValue(prior as never);
+    const subject = "Your receipt from Example Co";
+    vi.mocked(workspaceProxyForBusiness)
+      .mockResolvedValueOnce({ data: { messages: [{ id: "m-receipt" }] } } as never)
+      .mockResolvedValueOnce({
+        data: {
+          internalDate: "1760000000000",
+          threadId: "t-receipt",
+          payload: {
+            headers: [
+              { name: "From", value: "Example Co <billing@example.com>" },
+              { name: "Subject", value: subject }
+            ],
+            mimeType: "multipart/mixed",
+            parts: [
+              {
+                mimeType: "multipart/alternative",
+                parts: [
+                  { mimeType: "text/plain", body: { data: b64url(subject) } },
+                  {
+                    mimeType: "text/html",
+                    body: {
+                      data: b64url(
+                        "<p>Amount paid: $42.00</p><p>Paid on 2026-12-01</p><p>Invoice 1001</p>"
+                      )
+                    }
+                  }
+                ]
+              },
+              {
+                mimeType: "application/octet-stream",
+                filename: "Invoice-1001.pdf",
+                body: { size: 1234, attachmentId: "att-1" }
+              },
+              {
+                mimeType: "application/octet-stream",
+                filename: "Receipt-1001.pdf",
+                body: { size: 2345, attachmentId: "att-2" }
+              }
+            ]
+          }
+        }
+      } as never)
+      .mockResolvedValueOnce(
+        gmailThread([threadMsg("m-receipt", "billing@example.com", subject)]) as never
+      );
+    const res = await pollEmailTriggers(dbWith([flowRow("f1", emailTrigger())]));
+    expect(res.enqueued).toBe(1);
+    const trigger = vi.mocked(enqueueAiFlowRun).mock.calls[0][0].trigger;
+    expect(String(trigger.windowText)).toContain("Amount paid: $42.00");
+    expect(String(trigger.windowText)).toContain(
+      "[inbound attachments] Invoice-1001.pdf, Receipt-1001.pdf"
+    );
+    expect(String(trigger.windowText)).toContain(
+      "[relationship] billing@example.com has sent us 4 prior emails"
+    );
+    expect(String(trigger.windowText)).toContain("we have not replied to this sender");
+    expect(String(trigger.windowText)).not.toContain("exchanged");
+    expect(trigger.thread_has_our_reply).toBe("no");
+    expect(trigger.attachments).toBe("Invoice-1001.pdf, Receipt-1001.pdf");
+    expect(trigger.attachment_count).toBe(2);
+    // Conditions test newestText: HTML evidence is in, attachment names out.
+    expect(String(trigger.newestText)).toContain("Amount paid: $42.00");
+    expect(String(trigger.newestText)).not.toContain("[inbound attachments]");
+    const logged = vi.mocked(recordInboundTriggerEmail).mock.calls[0][0];
+    expect(logged.bodyText).toContain("Amount paid: $42.00");
+    expect(logged.bodyHtml).toContain("Amount paid: $42.00");
+    expect(logged.attachments).toEqual([
+      {
+        filename: "Invoice-1001.pdf",
+        mime_type: "application/octet-stream",
+        size_bytes: 1234,
+        storage_path: null
+      },
+      {
+        filename: "Receipt-1001.pdf",
+        mime_type: "application/octet-stream",
+        size_bytes: 2345,
+        storage_path: null
+      }
+    ]);
+  });
+
+  it("keeps the exchanged wording when outbound mail to the sender exists", async () => {
+    const base = {
+      thread_id: "t-other",
+      subject: "Re: hello",
+      body_preview: "Hello.",
+      created_at: "2026-11-18T10:00:00Z"
+    };
+    vi.mocked(listPriorEmailLogForThreadAndSender).mockResolvedValue([
+      {
+        ...base,
+        id: "e-in",
+        direction: "inbound",
+        from_email: "billing@example.com",
+        to_email: null,
+        cc_email: null,
+        bcc_email: null,
+        provider_message_id: "m-in"
+      },
+      {
+        ...base,
+        id: "e-out-to",
+        direction: "outbound",
+        from_email: "team@example.com",
+        to_email: "Billing <billing@example.com>, other@example.com",
+        cc_email: null,
+        bcc_email: null,
+        provider_message_id: "m-out-to"
+      },
+      {
+        ...base,
+        id: "e-out-cc",
+        direction: "outbound",
+        from_email: "team@example.com",
+        to_email: "other@example.com",
+        cc_email: "billing@example.com",
+        bcc_email: null,
+        provider_message_id: "m-out-cc"
+      },
+      {
+        ...base,
+        id: "e-out-bcc",
+        direction: "outbound",
+        from_email: "team@example.com",
+        to_email: "other@example.com",
+        cc_email: null,
+        bcc_email: "billing@example.com",
+        provider_message_id: "m-out-bcc"
+      },
+      {
+        ...base,
+        id: "e-out-other",
+        direction: "outbound",
+        from_email: "team@example.com",
+        to_email: "someone-else@example.com",
+        cc_email: null,
+        bcc_email: null,
+        provider_message_id: "m-out-other"
+      }
+    ] as never);
+    vi.mocked(workspaceProxyForBusiness)
+      .mockResolvedValueOnce({ data: { messages: [{ id: "m1" }] } } as never)
+      .mockResolvedValueOnce(
+        gmailMessage("t-new", "billing@example.com", "Re: hello", "Following up.") as never
+      )
+      .mockResolvedValueOnce(
+        gmailThread([threadMsg("m1", "billing@example.com", "Following up.")]) as never
+      );
+    const res = await pollEmailTriggers(dbWith([flowRow("f1", emailTrigger())]));
+    expect(res.enqueued).toBe(1);
+    const trigger = vi.mocked(enqueueAiFlowRun).mock.calls[0][0].trigger;
+    expect(String(trigger.windowText)).toContain(
+      "We have exchanged 4 prior emails with billing@example.com"
+    );
+    expect(String(trigger.windowText)).toContain("This is a follow-up");
+    expect(String(trigger.windowText)).not.toContain("One-way sender");
+  });
+
+  it("lists Microsoft attachment names and stores the html body", async () => {
+    vi.mocked(getWorkspaceOAuthConnection).mockResolvedValue({
+      ...googleConn,
+      provider_config_key: "outlook"
+    } as never);
+    vi.mocked(workspaceProxyForBusiness)
+      .mockResolvedValueOnce({
+        data: {
+          value: [
+            {
+              id: "ms-att",
+              subject: "Your receipt",
+              from: { emailAddress: { address: "billing@example.com" } },
+              body: {
+                contentType: "html",
+                content: "<p>Amount paid: $42.00</p>"
+              },
+              hasAttachments: true,
+              receivedDateTime: "2026-12-01T10:00:00Z"
+            }
+          ]
+        }
+      } as never)
+      .mockResolvedValueOnce({
+        data: {
+          value: [
+            { name: "Invoice-1001.pdf", contentType: "application/pdf", size: 1234 },
+            { name: "notes.txt" },
+            { name: "  ", contentType: "text/plain", size: 1 },
+            { contentType: "text/plain", size: 2 }
+          ]
+        }
+      } as never);
+    const res = await pollEmailTriggers(dbWith([flowRow("f1", emailTrigger())]));
+    expect(res.enqueued).toBe(1);
+    const listEndpoint = vi.mocked(workspaceProxyForBusiness).mock.calls[0][2].endpoint;
+    expect(listEndpoint).toContain("hasAttachments");
+    const attEndpoint = vi.mocked(workspaceProxyForBusiness).mock.calls[1][2].endpoint;
+    expect(attEndpoint).toContain("/me/messages/ms-att/attachments");
+    const trigger = vi.mocked(enqueueAiFlowRun).mock.calls[0][0].trigger;
+    expect(String(trigger.windowText)).toContain("Amount paid: $42.00");
+    expect(String(trigger.windowText)).toContain(
+      "[inbound attachments] Invoice-1001.pdf, notes.txt"
+    );
+    const logged = vi.mocked(recordInboundTriggerEmail).mock.calls[0][0];
+    expect(logged.bodyHtml).toBe("<p>Amount paid: $42.00</p>");
+    expect(logged.attachments).toEqual([
+      {
+        filename: "Invoice-1001.pdf",
+        mime_type: "application/pdf",
+        size_bytes: 1234,
+        storage_path: null
+      },
+      {
+        filename: "notes.txt",
+        mime_type: "application/octet-stream",
+        size_bytes: 0,
+        storage_path: null
+      }
+    ]);
+  });
+
+  it("pages Microsoft attachments, skipping inline parts", async () => {
+    vi.mocked(getWorkspaceOAuthConnection).mockResolvedValue({
+      ...googleConn,
+      provider_config_key: "outlook"
+    } as never);
+    vi.mocked(workspaceProxyForBusiness)
+      .mockResolvedValueOnce({
+        data: {
+          value: [
+            {
+              id: "ms-att",
+              subject: "Your receipt",
+              from: { emailAddress: { address: "billing@example.com" } },
+              body: { contentType: "text", content: "Paid." },
+              hasAttachments: true,
+              receivedDateTime: "2026-12-01T10:00:00Z"
+            }
+          ]
+        }
+      } as never)
+      .mockResolvedValueOnce({
+        data: {
+          value: [
+            { name: "Invoice-1001.pdf", contentType: "application/pdf", size: 1234 },
+            {
+              name: "logo.png",
+              contentType: "image/png",
+              size: 100,
+              isInline: true
+            }
+          ],
+          "@odata.nextLink":
+            "https://graph.microsoft.com/v1.0/me/messages/ms-att/attachments?$skiptoken=page2"
+        }
+      } as never)
+      .mockResolvedValueOnce({
+        data: {
+          value: [{ name: "notes.txt", contentType: "text/plain", size: 10 }]
+        }
+      } as never);
+    const res = await pollEmailTriggers(dbWith([flowRow("f1", emailTrigger())]));
+    expect(res.enqueued).toBe(1);
+    const attEndpoint = vi.mocked(workspaceProxyForBusiness).mock.calls[1][2].endpoint;
+    expect(attEndpoint).toContain("$top=100");
+    expect(attEndpoint).toContain("isInline");
+    const page2Endpoint = vi.mocked(workspaceProxyForBusiness).mock.calls[2][2].endpoint;
+    expect(page2Endpoint).toContain("$skiptoken=page2");
+    const trigger = vi.mocked(enqueueAiFlowRun).mock.calls[0][0].trigger;
+    expect(String(trigger.windowText)).toContain(
+      "[inbound attachments] Invoice-1001.pdf, notes.txt"
+    );
+    expect(String(trigger.windowText)).not.toContain("logo.png");
+  });
+
+  it("caps Microsoft attachment paging so a looping nextLink cannot spin", async () => {
+    vi.mocked(getWorkspaceOAuthConnection).mockResolvedValue({
+      ...googleConn,
+      provider_config_key: "outlook"
+    } as never);
+    let calls = 0;
+    vi.mocked(workspaceProxyForBusiness).mockReset();
+    vi.mocked(workspaceProxyForBusiness).mockImplementation((async () => {
+      calls += 1;
+      if (calls === 1) {
+        return {
+          data: {
+            value: [
+              {
+                id: "ms-att",
+                subject: "Many files",
+                from: { emailAddress: { address: "billing@example.com" } },
+                body: { contentType: "text", content: "Files." },
+                hasAttachments: true,
+                receivedDateTime: "2026-12-01T10:00:00Z"
+              }
+            ]
+          }
+        };
+      }
+      return {
+        data: {
+          value: [{ name: `file-${calls}.txt`, contentType: "text/plain", size: 1 }],
+          "@odata.nextLink":
+            "https://graph.microsoft.com/v1.0/me/messages/ms-att/attachments?$skiptoken=more"
+        }
+      };
+    }) as never);
+    try {
+      const res = await pollEmailTriggers(dbWith([flowRow("f1", emailTrigger())]));
+      expect(res.enqueued).toBe(1);
+      // One message-list call plus the attachment page cap.
+      expect(calls).toBe(11);
+      const logged = vi.mocked(recordInboundTriggerEmail).mock.calls[0][0];
+      expect(logged.attachments).toHaveLength(10);
+    } finally {
+      vi.mocked(workspaceProxyForBusiness).mockReset();
+    }
+  });
+
+  it("still enqueues when the Microsoft attachment listing fails", async () => {
+    vi.mocked(getWorkspaceOAuthConnection).mockResolvedValue({
+      ...googleConn,
+      provider_config_key: "outlook"
+    } as never);
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.mocked(workspaceProxyForBusiness)
+      .mockResolvedValueOnce({
+        data: {
+          value: [
+            {
+              id: "ms-1",
+              subject: "One",
+              from: { emailAddress: { address: "a@example.com" } },
+              body: { contentType: "text", content: "first" },
+              hasAttachments: true
+            },
+            {
+              id: "ms-2",
+              subject: "Two",
+              from: { emailAddress: { address: "b@example.com" } },
+              body: { contentType: "text", content: "second" },
+              hasAttachments: true
+            },
+            {
+              id: "ms-3",
+              subject: "Three",
+              from: { emailAddress: { address: "c@example.com" } },
+              body: { contentType: "text", content: "third" },
+              hasAttachments: true
+            }
+          ]
+        }
+      } as never)
+      .mockRejectedValueOnce("graph down")
+      .mockResolvedValueOnce(null as never)
+      .mockResolvedValueOnce({ data: {} } as never);
+    const res = await pollEmailTriggers(dbWith([flowRow("f1", emailTrigger())]));
+    expect(res.enqueued).toBe(3);
+    for (const call of vi.mocked(enqueueAiFlowRun).mock.calls) {
+      expect(call[0].trigger.attachment_count).toBe(0);
+      expect(String(call[0].trigger.windowText)).not.toContain("[inbound attachments]");
+    }
+    err.mockRestore();
+  });
+
+  it("hints nothing when we replied on the thread but the sender has no history", async () => {
+    vi.mocked(listPriorEmailLogForThreadAndSender).mockResolvedValue([
+      {
+        id: "e-other",
+        thread_id: "t-other",
+        direction: "inbound",
+        from_email: "someone-else@example.com",
+        to_email: null,
+        cc_email: null,
+        bcc_email: null,
+        subject: "Unrelated",
+        body_preview: "Unrelated.",
+        provider_message_id: "m-other",
+        created_at: "2026-11-18T10:00:00Z"
+      }
+    ] as never);
+    vi.mocked(workspaceProxyForBusiness)
+      .mockResolvedValueOnce({ data: { messages: [{ id: "m1" }] } } as never)
+      .mockResolvedValueOnce(
+        gmailMessage("t-new", "new@example.com", "Re: hello", "Following up.") as never
+      )
+      .mockResolvedValueOnce(
+        gmailThread([
+          threadMsg("m-sent", "team@example.com", "Thanks, reviewing.", ["SENT"]),
+          threadMsg("m1", "new@example.com", "Following up.")
+        ]) as never
+      );
+    const res = await pollEmailTriggers(dbWith([flowRow("f1", emailTrigger())]));
+    expect(res.enqueued).toBe(1);
+    const trigger = vi.mocked(enqueueAiFlowRun).mock.calls[0][0].trigger;
+    expect(trigger.thread_has_our_reply).toBe("yes");
+    expect(String(trigger.windowText)).not.toContain("[relationship]");
   });
 });

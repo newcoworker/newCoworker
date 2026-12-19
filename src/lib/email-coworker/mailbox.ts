@@ -138,7 +138,7 @@ async function fetchGmail(
       threadId: typeof msg.threadId === "string" ? msg.threadId : "",
       fromEmail: parseFromAddress(gmailHeader(headers, "From")).toLowerCase(),
       subject: gmailHeader(headers, "Subject"),
-      bodyText: gmailBodyText(msg.payload),
+      bodyText: gmailBodyText(msg.payload, gmailHeader(headers, "Subject")),
       messageRef: gmailHeader(headers, "Message-Id") || null,
       ...(gmailHeader(headers, "In-Reply-To").trim()
         ? { inReplyTo: gmailHeader(headers, "In-Reply-To").trim() }

@@ -490,6 +490,39 @@ describe("recordInboundTriggerEmail", () => {
     );
   });
 
+  it("stores the html body and attachment metadata when captured", async () => {
+    const insert = insertReturning({ data: { id: "elog-10" }, error: null });
+    const db = { from: vi.fn(() => ({ insert })) };
+    await recordInboundTriggerEmail(
+      {
+        ...input,
+        bodyHtml: "<p>Amount paid: $42.00</p>",
+        attachments: [
+          {
+            filename: "Invoice-1001.pdf",
+            mime_type: "application/octet-stream",
+            size_bytes: 1234,
+            storage_path: null
+          }
+        ]
+      },
+      db as never
+    );
+    expect(insert).toHaveBeenCalledWith(
+      expect.objectContaining({
+        body_html: "<p>Amount paid: $42.00</p>",
+        attachments: [
+          {
+            filename: "Invoice-1001.pdf",
+            mime_type: "application/octet-stream",
+            size_bytes: 1234,
+            storage_path: null
+          }
+        ]
+      })
+    );
+  });
+
   it("only logs on insert error (best-effort)", async () => {
     const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
     const insert = insertReturning({ data: null, error: { message: "down" } });
@@ -944,11 +977,12 @@ describe("softDeleteEmailLogEntry", () => {
 
 describe("listPriorEmailLogForThreadAndSender", () => {
   /**
-   * select → eq(biz) → in/or → order → limit, one chain serving both queries.
-   * The two queries run in Promise.all, so limit() is invoked thread-first,
-   * sender-second, and each call consumes the next queued result. The thread
-   * axis uses `.in()`; the sender axis uses `.or()` with an escaped exact
-   * ilike per sender (see listPriorEmailLogForThreadAndSender).
+   * select → eq(biz) → in/or → order → limit, one chain serving every query
+   * leg. Legs are built thread-first, then sender inbound chunks, then
+   * sender outbound chunks, and each limit() call consumes the next queued
+   * result (the last result repeats). The thread axis uses `.in()`; the
+   * sender axes use `.or()` with escaped exact ilikes per sender (see
+   * listPriorEmailLogForThreadAndSender).
    */
   function historyChain(results: Array<{ data: unknown; error: { message: string } | null }>) {
     let i = 0;
@@ -993,14 +1027,25 @@ describe("listPriorEmailLogForThreadAndSender", () => {
     expect(rows.map((r) => r.id)).toEqual(["r3", "r1", "r2"]);
     expect(c.eq).toHaveBeenCalledWith("business_id", "biz");
     expect(c.inFn).toHaveBeenCalledWith("thread_id", ["t1"]);
-    expect(c.orFn).toHaveBeenCalledWith('from_email.ilike."luis@agency.example.com"');
+    const orArgs = (c.orFn.mock.calls as unknown as string[][]).map((call) => call[0]);
+    // Inbound leg: from_email only. Outbound leg: recipient arms on all
+    // three columns, direction-scoped so inbound cc's cannot consume it.
+    expect(orArgs[0]).toContain('from_email.ilike."luis@agency.example.com"');
+    expect(orArgs[1]).toContain("and(direction.eq.outbound,or(");
+    expect(orArgs[1]).toContain('to_email.ilike."luis@agency.example.com"');
+    expect(orArgs[1]).toContain('cc_email.ilike."%, luis@agency.example.com"');
+    expect(orArgs[1]).toContain('bcc_email.ilike."%<luis@agency.example.com>"');
+    expect(c.select).toHaveBeenCalledWith(
+      expect.stringContaining("to_email, cc_email, bcc_email")
+    );
   });
 
   it("queries only the axis that has values", async () => {
     const c = historyChain([{ data: [], error: null }]);
     await listPriorEmailLogForThreadAndSender("biz", [], ["a@x.com"], makeDb(c) as never);
-    expect(c.select).toHaveBeenCalledTimes(1);
-    expect(c.orFn).toHaveBeenCalledWith('from_email.ilike."a@x.com"');
+    // Sender axis only: one inbound leg plus one outbound leg.
+    expect(c.select).toHaveBeenCalledTimes(2);
+    expect((c.orFn.mock.calls as unknown as string[][])[0][0]).toContain('from_email.ilike."a@x.com"');
     expect(c.inFn).not.toHaveBeenCalled();
 
     const c2 = historyChain([{ data: [], error: null }]);
@@ -1060,6 +1105,49 @@ describe("listPriorEmailLogForThreadAndSender", () => {
     expect(rows2.map((r) => r.id)).toEqual(["r1", "r2", "r0"]);
   });
 
+  it("degrades to no rows when building its own client fails", async () => {
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    defaultClientSpy.mockRejectedValueOnce(new Error("no service key"));
+    expect(await listPriorEmailLogForThreadAndSender("biz", ["t1"], [])).toEqual([]);
+    defaultClientSpy.mockRejectedValueOnce("connection reset");
+    expect(await listPriorEmailLogForThreadAndSender("biz", ["t1"], [])).toEqual([]);
+    err.mockRestore();
+  });
+
+  it("caps merged rows but keeps outbound evidence past the cap, bounded", async () => {
+    // 60 newer inbound rows fill the merged cap; outbound rows past it
+    // (to/cc/bcc) are kept up to one more cap's worth, then the scan stops.
+    const inbound = Array.from({ length: 60 }, (_, i) => ({
+      ...threadRow(`in-${i}`, `2026-11-19T10:${String(i).padStart(2, "0")}:00Z`),
+      to_email: "team@example.com",
+      cc_email: null,
+      bcc_email: null
+    }));
+    const outbound = Array.from({ length: 60 }, (_, i) => ({
+      ...threadRow(`out-${i}`, `2026-11-01T10:${String(i).padStart(2, "0")}:00Z`),
+      direction: "outbound",
+      from_email: "team@example.com",
+      to_email: i % 3 === 0 ? "luis@agency.example.com" : "other@example.com",
+      cc_email: i % 3 === 1 ? "luis@agency.example.com" : null,
+      bcc_email: i % 3 === 2 ? "luis@agency.example.com" : null
+    }));
+    const c = historyChain([
+      { data: inbound, error: null },
+      { data: outbound, error: null }
+    ]);
+    const rows = await listPriorEmailLogForThreadAndSender(
+      "biz",
+      [],
+      ["luis@agency.example.com"],
+      makeDb(c) as never
+    );
+    expect(rows).toHaveLength(100);
+    expect(rows.filter((r) => r.direction === "outbound")).toHaveLength(50);
+    // Newest first throughout, appended outbound evidence included.
+    const dates = rows.map((r) => String(r.created_at));
+    expect(dates).toEqual([...dates].sort().reverse());
+  });
+
   it("does not query at all when both inputs are empty", async () => {
     const c = historyChain([{ data: [], error: null }]);
     expect(await listPriorEmailLogForThreadAndSender("biz", [" ", ""], [], makeDb(c) as never)).toEqual(
@@ -1086,6 +1174,77 @@ describe("listPriorEmailLogForThreadAndSender", () => {
     expect(
       await listPriorEmailLogForThreadAndSender("biz", ["t1"], ["a@x.com"], makeDb(c) as never)
     ).toEqual([]);
+  });
+
+  it("keeps thread-axis rows when the sender axis errors, and vice versa", async () => {
+    // Error isolation per axis: a sender-axis failure (e.g. an oversized
+    // filter PostgREST rejects) must never discard thread-axis results.
+    const c = historyChain([
+      { data: [threadRow("r1", "2026-11-19T10:00:00Z")], error: null },
+      { data: null, error: { message: "sender boom" } }
+    ]);
+    const rows = await listPriorEmailLogForThreadAndSender(
+      "biz",
+      ["t1"],
+      ["luis@agency.example.com"],
+      makeDb(c) as never
+    );
+    expect(rows.map((r) => r.id)).toEqual(["r1"]);
+
+    const c2 = historyChain([
+      { data: null, error: { message: "thread boom" } },
+      {
+        data: [{ ...threadRow("r3", "2026-11-19T12:00:00Z"), thread_id: "t-other" }],
+        error: null
+      }
+    ]);
+    const rows2 = await listPriorEmailLogForThreadAndSender(
+      "biz",
+      ["t1"],
+      ["luis@agency.example.com"],
+      makeDb(c2) as never
+    );
+    expect(rows2.map((r) => r.id)).toEqual(["r3"]);
+  });
+
+  it("chunks the sender axis so no single filter grows unbounded", async () => {
+    // A poll can carry up to 100 distinct senders; one .or() with every
+    // sender's predicates can exceed PostgREST/URL limits. Each query's
+    // filter must stay small, and every sender must still be covered.
+    const senders = Array.from({ length: 25 }, (_, i) => `user${i}@example.com`);
+    const c = historyChain([{ data: [], error: null }]);
+    await listPriorEmailLogForThreadAndSender("biz", [], senders, makeDb(c) as never);
+    const filters = (c.orFn.mock.calls as unknown as string[][]).map((call) => call[0]);
+    expect(filters.length).toBeGreaterThan(1);
+    for (const filter of filters) {
+      expect(filter.match(/\.ilike\./g)?.length ?? 0).toBeLessThanOrEqual(48);
+    }
+    for (const sender of senders) {
+      expect(filters.some((f) => f.includes(`from_email.ilike."${sender}"`))).toBe(true);
+    }
+  });
+
+  it("keeps other chunks' rows when one sender chunk errors", async () => {
+    const outboundRow = {
+      ...threadRow("r-out", "2026-11-19T09:00:00Z"),
+      direction: "outbound",
+      from_email: "team@example.com",
+      to_email: "c@example.com",
+      cc_email: null,
+      bcc_email: null
+    };
+    const c = historyChain([
+      { data: [], error: null },
+      { data: null, error: { message: "chunk boom" } },
+      { data: [outboundRow], error: null }
+    ]);
+    const rows = await listPriorEmailLogForThreadAndSender(
+      "biz",
+      [],
+      ["a@example.com", "b@example.com", "c@example.com"],
+      makeDb(c) as never
+    );
+    expect(rows.map((r) => r.id)).toEqual(["r-out"]);
   });
 
   it("degrades to no rows when the client throws", async () => {
@@ -1180,14 +1339,21 @@ describe("listPriorEmailLogForThreadAndSender", () => {
             return chain;
           },
           order: () => chain,
-          limit: () => {
-            const out = rows.filter(
-              (r) =>
-                eqs.every(([c, v]) => r[c] === v) &&
-                ins.every(([c, vs]) => (vs as unknown[]).includes(r[c])) &&
-                (ors.length === 0 ||
-                  ors.some(([c, pattern]) => likeMatches(pattern, String(r[c] ?? ""))))
-            );
+          limit: (n: number) => {
+            // Honor the newest-first ordering and the row cap, like
+            // PostgREST, so cap-eviction bugs are visible in tests.
+            const out = rows
+              .filter(
+                (r) =>
+                  eqs.every(([c, v]) => r[c] === v) &&
+                  ins.every(([c, vs]) => (vs as unknown[]).includes(r[c])) &&
+                  (ors.length === 0 ||
+                    ors.some(([c, pattern]) => likeMatches(pattern, String(r[c] ?? ""))))
+              )
+              .sort((a, b) =>
+                String(b.created_at ?? "").localeCompare(String(a.created_at ?? ""))
+              )
+              .slice(0, n);
             return Promise.resolve({ data: out, error: null });
           }
         };
@@ -1293,6 +1459,125 @@ describe("listPriorEmailLogForThreadAndSender", () => {
     expect(db.rows[1]?.from_email).toBe("Luis <Luis@Agency.example.com>");
   });
 
+  it("finds outbound rows addressed to the sender, and only those", async () => {
+    // The relationship hint counts our outbound mail to the sender
+    // separately from their inbound mail; a one-way automated sender has
+    // none. Recipient fields are CSV / display-name strings.
+    const db = caseSensitiveEmailLogDb();
+    const row = (over: Record<string, unknown>) => ({
+      business_id: "biz",
+      thread_id: "t-other",
+      subject: "Re: hello",
+      body_preview: "Hello.",
+      created_at: "2026-11-18T10:00:00Z",
+      ...over
+    });
+    db.rows.push(
+      row({
+        id: "elog-in",
+        direction: "inbound",
+        from_email: "billing@example.com",
+        to_email: "team@example.com",
+        provider_message_id: "m-in"
+      }),
+      row({
+        id: "elog-out-to",
+        direction: "outbound",
+        from_email: "team@example.com",
+        to_email: "Billing <billing@example.com>, other@example.com",
+        provider_message_id: "m-out-to"
+      }),
+      row({
+        id: "elog-out-cc",
+        direction: "outbound",
+        from_email: "team@example.com",
+        to_email: "other@example.com",
+        cc_email: "billing@example.com",
+        provider_message_id: "m-out-cc"
+      }),
+      row({
+        id: "elog-out-bcc",
+        direction: "outbound",
+        from_email: "team@example.com",
+        to_email: "other@example.com",
+        bcc_email: "billing@example.com",
+        provider_message_id: "m-out-bcc"
+      }),
+      // A different mailbox that merely ends with the sender address.
+      row({
+        id: "elog-out-suffix",
+        direction: "outbound",
+        from_email: "team@example.com",
+        to_email: "xbilling@example.com",
+        provider_message_id: "m-out-suffix"
+      }),
+      // Inbound mail cc'ing the sender is not our outbound evidence.
+      row({
+        id: "elog-in-cc",
+        direction: "inbound",
+        from_email: "someone@example.com",
+        to_email: "team@example.com",
+        cc_email: "billing@example.com",
+        provider_message_id: "m-in-cc"
+      })
+    );
+    const rows = await listPriorEmailLogForThreadAndSender(
+      "biz",
+      [],
+      ["billing@example.com"],
+      db as never
+    );
+    expect(rows.map((r) => r.id).sort()).toEqual([
+      "elog-in",
+      "elog-out-bcc",
+      "elog-out-cc",
+      "elog-out-to"
+    ]);
+    const outbound = rows.find((r) => r.id === "elog-out-to");
+    expect(outbound?.to_email).toContain("billing@example.com");
+  });
+
+  it("does not let newer inbound volume evict the outbound reply evidence", async () => {
+    // The relationship hint's outbound evidence must survive a sender who
+    // has since sent more inbound mail than the shared row cap: querying
+    // both directions under one newest-50 cap drops the older outbound
+    // reply and falsely reads a real correspondent as one-way.
+    const db = caseSensitiveEmailLogDb();
+    for (let i = 0; i < 60; i++) {
+      db.rows.push({
+        id: `elog-in-${i}`,
+        business_id: "biz",
+        thread_id: "t-other",
+        direction: "inbound",
+        from_email: "billing@example.com",
+        to_email: "team@example.com",
+        subject: "Receipt",
+        body_preview: "Paid.",
+        provider_message_id: `m-in-${i}`,
+        created_at: `2026-11-19T${String(Math.floor(i / 60)).padStart(2, "0")}:${String(i % 60).padStart(2, "0")}:00Z`
+      });
+    }
+    db.rows.push({
+      id: "elog-out-old",
+      business_id: "biz",
+      thread_id: "t-other",
+      direction: "outbound",
+      from_email: "team@example.com",
+      to_email: "billing@example.com",
+      subject: "Re: hello",
+      body_preview: "Thanks.",
+      provider_message_id: "m-out-old",
+      created_at: "2026-11-01T10:00:00Z"
+    });
+    const rows = await listPriorEmailLogForThreadAndSender(
+      "biz",
+      [],
+      ["billing@example.com"],
+      db as never
+    );
+    expect(rows.map((r) => r.id)).toContain("elog-out-old");
+  });
+
   it("queries the sender axis with an escaped exact ilike", async () => {
     // NCPO, PR #2298 round 5: the comparison happens in the database.
     // The pattern keeps the query casing (ilike is case-insensitive) and
@@ -1305,11 +1590,15 @@ describe("listPriorEmailLogForThreadAndSender", () => {
       ["Luis@Agency.example.com"],
       makeDb(c) as never
     );
-    expect(c.orFn).toHaveBeenCalledWith('from_email.ilike."Luis@Agency.example.com"');
+    expect((c.orFn.mock.calls as unknown as string[][])[0][0]).toContain(
+      'from_email.ilike."Luis@Agency.example.com"'
+    );
     expect(c.inFn).not.toHaveBeenCalled();
 
     const c2 = historyChain([{ data: [], error: null }]);
     await listPriorEmailLogForThreadAndSender("biz", [], ["joe_smith@x.com"], makeDb(c2) as never);
-    expect(c2.orFn).toHaveBeenCalledWith('from_email.ilike."joe\\\\_smith@x.com"');
+    const orArgs2 = (c2.orFn.mock.calls as unknown as string[][]).map((call) => call[0]);
+    expect(orArgs2[0]).toContain('from_email.ilike."joe\\\\_smith@x.com"');
+    expect(orArgs2[1]).toContain('to_email.ilike."joe\\\\_smith@x.com"');
   });
 });

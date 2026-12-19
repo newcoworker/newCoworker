@@ -695,7 +695,8 @@ describe("HQ inbox classify: a known vendor's mail is still judged on content", 
       senderEmail: "acme-widgets@example.com",
       contactName: "Acme Widgets",
       hasContact: true,
-      priorCount: 11,
+      priorInboundCount: 11,
+      weReplied: true,
       lastDate: "2026-11-18"
     })
   );
