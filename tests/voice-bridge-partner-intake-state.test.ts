@@ -154,5 +154,11 @@ describe("partner intake state machine", () => {
     expect(bridge).toContain("voice_bridge_partner_transfer_refused");
     expect(bridge).toContain("armPartnerVoicemailCeiling()");
     expect(bridge).toContain("runPartnerVoicemailAction");
+    // Entering a silence state clears audio already queued to Telnyx.
+    expect(bridge).toContain("voice_bridge_partner_silence_clear");
+    // The beep-ended say-hi wait cues the opener instead of silence.
+    expect(bridge).toContain("voice_bridge_partner_beep_greet_cue");
+    // Edge already leaving the message: model muted, never talks over it.
+    expect(bridge).toContain("alreadyBeingLeft");
   });
 });

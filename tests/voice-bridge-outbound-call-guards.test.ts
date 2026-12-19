@@ -225,7 +225,11 @@ describe("seller-pitch send-time guard", () => {
       "utf8"
     );
     expect(bridge).toContain("screenerHold.suppressAssistantAudio()");
-    expect(bridge).toContain("sellerPitchSuppressed({");
+    expect(bridge).toContain("sellerPitchGuard.noteAssistantText({");
+    expect(bridge).toContain("sellerPitchGuard.endTurn()");
+    expect(bridge).toContain("sellerPitchSuppressedCue(resolvedLeadType)");
+    // A host-resolved conflict (null) is not re-resolved in the bridge.
+    expect(bridge).toContain("leadTypeResolved");
     expect(bridge).toContain("voice_bridge_screener_hold_entered");
   });
 });

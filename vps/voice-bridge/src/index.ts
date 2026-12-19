@@ -2625,6 +2625,10 @@ async function bootGeminiCall(args: {
                 pinned,
                 summary
               ]);
+              // Null here means unknown OR conflicting sources; mark
+              // the resolution done so the bridge does not re-resolve
+              // from context note + persona and collapse a conflict.
+              intake.leadTypeResolved = true;
             }
           }
         } catch (memErr) {
