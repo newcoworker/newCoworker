@@ -1187,21 +1187,19 @@ export async function listPriorEmailLogForThreadAndSender(
   // inbound volume cannot slice the older outbound reply back out.
   const capped = rows.slice(0, PRIOR_EMAIL_LOG_LIMIT);
   if (rows.length > PRIOR_EMAIL_LOG_LIMIT) {
-    const kept = new Set(capped.map((r) => r.id));
+    // Appended rows come from the already-sorted tail, so the result
+    // stays newest first without a re-sort.
     for (const row of rows.slice(PRIOR_EMAIL_LOG_LIMIT)) {
       if (capped.length >= PRIOR_EMAIL_LOG_LIMIT * 2) break;
       if (
         row.direction === "outbound" &&
-        !kept.has(row.id) &&
         (recipientMatches(row.to_email) ||
           recipientMatches(row.cc_email) ||
           recipientMatches(row.bcc_email))
       ) {
         capped.push(row);
-        kept.add(row.id);
       }
     }
-    capped.sort((a, b) => String(b.created_at ?? "").localeCompare(String(a.created_at ?? "")));
   }
   return capped;
 }

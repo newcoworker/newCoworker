@@ -1105,6 +1105,49 @@ describe("listPriorEmailLogForThreadAndSender", () => {
     expect(rows2.map((r) => r.id)).toEqual(["r1", "r2", "r0"]);
   });
 
+  it("degrades to no rows when building its own client fails", async () => {
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    defaultClientSpy.mockRejectedValueOnce(new Error("no service key"));
+    expect(await listPriorEmailLogForThreadAndSender("biz", ["t1"], [])).toEqual([]);
+    defaultClientSpy.mockRejectedValueOnce("connection reset");
+    expect(await listPriorEmailLogForThreadAndSender("biz", ["t1"], [])).toEqual([]);
+    err.mockRestore();
+  });
+
+  it("caps merged rows but keeps outbound evidence past the cap, bounded", async () => {
+    // 60 newer inbound rows fill the merged cap; outbound rows past it
+    // (to/cc/bcc) are kept up to one more cap's worth, then the scan stops.
+    const inbound = Array.from({ length: 60 }, (_, i) => ({
+      ...threadRow(`in-${i}`, `2026-11-19T10:${String(i).padStart(2, "0")}:00Z`),
+      to_email: "team@example.com",
+      cc_email: null,
+      bcc_email: null
+    }));
+    const outbound = Array.from({ length: 60 }, (_, i) => ({
+      ...threadRow(`out-${i}`, `2026-11-01T10:${String(i).padStart(2, "0")}:00Z`),
+      direction: "outbound",
+      from_email: "team@example.com",
+      to_email: i % 3 === 0 ? "luis@agency.example.com" : "other@example.com",
+      cc_email: i % 3 === 1 ? "luis@agency.example.com" : null,
+      bcc_email: i % 3 === 2 ? "luis@agency.example.com" : null
+    }));
+    const c = historyChain([
+      { data: inbound, error: null },
+      { data: outbound, error: null }
+    ]);
+    const rows = await listPriorEmailLogForThreadAndSender(
+      "biz",
+      [],
+      ["luis@agency.example.com"],
+      makeDb(c) as never
+    );
+    expect(rows).toHaveLength(100);
+    expect(rows.filter((r) => r.direction === "outbound")).toHaveLength(50);
+    // Newest first throughout, appended outbound evidence included.
+    const dates = rows.map((r) => String(r.created_at));
+    expect(dates).toEqual([...dates].sort().reverse());
+  });
+
   it("does not query at all when both inputs are empty", async () => {
     const c = historyChain([{ data: [], error: null }]);
     expect(await listPriorEmailLogForThreadAndSender("biz", [" ", ""], [], makeDb(c) as never)).toEqual(
