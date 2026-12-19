@@ -60,7 +60,7 @@ const BUSINESS_HEADING_RE = /\bbusiness\s*:\s*(\S.*)$/i;
  * any brand marker or "business:" heading marks the document for an
  * unknown brand, reported as the single key "*".
  */
-export function documentMarkedBrandKeys(
+function documentMarkedBrandKeys(
   doc: BrandMarkableDocument,
   config: BrandConfig | null
 ): string[] {
@@ -106,7 +106,7 @@ export function documentMarkedBrandKeys(
  * another brand (or for any brand when the call resolved to none)
  * does not.
  */
-export function isDocumentShareableForBrand(
+function isDocumentShareableForBrand(
   doc: BrandMarkableDocument,
   scope: BrandDocumentScope
 ): boolean {

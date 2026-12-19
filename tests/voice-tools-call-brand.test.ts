@@ -15,7 +15,6 @@ import {
   brandBookingPage,
   brandBookingUrl,
   resolveCallBrandScope,
-  swapBookingLinkInText,
   swapVoiceToolBookingLink,
   type BrandBookingPage
 } from "@/lib/voice-tools/call-brand";
@@ -280,6 +279,34 @@ const PAGES: BrandBookingPage[] = [
 ];
 const BRANDY = { key: "brandy", displayName: "Brand Y" };
 
+/** Swap through the production entry point with scripted booking pages. */
+async function swap(
+  text: string,
+  pages: BrandBookingPage[],
+  identity = BRANDY
+): Promise<string> {
+  const { db } = makeDb({
+    booking_pages: [
+      {
+        data: pages.map((page) => ({
+          enabled: page.enabled,
+          slug: page.slug,
+          token: page.token,
+          brand_name: page.brandName,
+          is_primary: page.isPrimary
+        })),
+        error: null
+      }
+    ]
+  });
+  return swapVoiceToolBookingLink(
+    BIZ,
+    text,
+    { active: true, config: null, brandKey: identity.key, identity },
+    db as never
+  );
+}
+
 describe("booking link swap", () => {
   it("brandBookingPage matches display name or key, never the primary page", () => {
     expect(brandBookingPage(PAGES, BRANDY)?.slug).toBe("brand-y");
@@ -295,26 +322,22 @@ describe("booking link swap", () => {
     expect(brandBookingPage([], BRANDY)).toBeNull();
   });
 
-  it("swaps slug and token primary links, preserving the meeting suffix", () => {
+  it("swaps slug and token primary links, preserving the meeting suffix", async () => {
     expect(
-      swapBookingLinkInText("Book: https://www.example.com/book/example/intro-call", PAGES, BRANDY)
+      await swap("Book: https://www.example.com/book/example/intro-call", PAGES)
     ).toBe("Book: https://www.example.com/book/brand-y/intro-call");
-    expect(swapBookingLinkInText("Book: /book/tok-primary.", PAGES, BRANDY)).toBe(
-      "Book: /book/brand-y."
-    );
-    expect(swapBookingLinkInText("No link here", PAGES, BRANDY)).toBe("No link here");
-    expect(swapBookingLinkInText("Book: /book/other", PAGES, BRANDY)).toBe("Book: /book/other");
+    expect(await swap("Book: /book/tok-primary.", PAGES)).toBe("Book: /book/brand-y.");
+    expect(await swap("No link here", PAGES)).toBe("No link here");
+    expect(await swap("Book: /book/other", PAGES)).toBe("Book: /book/other");
   });
 
-  it("leaves text unchanged without a brand page, a primary page, or an enabled page", () => {
-    expect(swapBookingLinkInText("/book/example", [PAGES[0]], BRANDY)).toBe("/book/example");
-    expect(swapBookingLinkInText("/book/example", [PAGES[1]], BRANDY)).toBe("/book/example");
+  it("leaves text unchanged without a brand page, a primary page, or an enabled page", async () => {
+    expect(await swap("/book/example", [PAGES[0]])).toBe("/book/example");
+    expect(await swap("/book/example", [PAGES[1]])).toBe("/book/example");
     const disabled = PAGES.map((p) => (p.isPrimary ? p : { ...p, enabled: false }));
-    expect(swapBookingLinkInText("/book/example", disabled, BRANDY)).toBe("/book/example");
-    const noRef = PAGES.map((p) =>
-      p.isPrimary ? p : { ...p, slug: null, token: null }
-    );
-    expect(swapBookingLinkInText("/book/example", noRef, BRANDY)).toBe("/book/example");
+    expect(await swap("/book/example", disabled)).toBe("/book/example");
+    const noRef = PAGES.map((p) => (p.isPrimary ? p : { ...p, slug: null, token: null }));
+    expect(await swap("/book/example", noRef)).toBe("/book/example");
   });
 
   it("swapVoiceToolBookingLink gates on active, identity, and a link", async () => {
@@ -455,12 +478,12 @@ describe("call-brand without an injected client", () => {
     expect(await brandBookingUrl(BIZ, resolved, db as never)).toContain("/book/tok-y");
   });
 
-  it("a primary ref equal to the brand ref is not rewritten", () => {
+  it("a primary ref equal to the brand ref is not rewritten", async () => {
     const pages: BrandBookingPage[] = [
       { enabled: true, slug: "brand-y", token: null, brandName: null, isPrimary: true },
       { enabled: true, slug: "brand-y", token: null, brandName: "Brand Y", isPrimary: false }
     ];
-    expect(swapBookingLinkInText("/book/brand-y", pages, BRANDY)).toBe("/book/brand-y");
+    expect(await swap("/book/brand-y", pages)).toBe("/book/brand-y");
   });
 
   it("a meetings read throw still returns the page URL", async () => {

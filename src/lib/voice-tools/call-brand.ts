@@ -316,7 +316,7 @@ function escapeRegExp(value: string): string {
  * supplies the pages. Text with no primary link, or a brand with no
  * page of its own, comes back unchanged.
  */
-export function swapBookingLinkInText(
+function swapBookingLinkInText(
   text: string,
   pages: BrandBookingPage[],
   identity: BrandIdentity
