@@ -1026,7 +1026,7 @@ describe("listPriorEmailLogForThreadAndSender", () => {
     expect(rows.map((r) => r.id)).toEqual(["r3", "r1", "r2"]);
     expect(c.eq).toHaveBeenCalledWith("business_id", "biz");
     expect(c.inFn).toHaveBeenCalledWith("thread_id", ["t1"]);
-    const orArg = c.orFn.mock.calls[0][0] as string;
+    const orArg = (c.orFn.mock.calls as unknown as string[][])[0][0];
     expect(orArg).toContain('from_email.ilike."luis@agency.example.com"');
     // Outbound-to-sender arms on all three recipient columns.
     expect(orArg).toContain('to_email.ilike."luis@agency.example.com"');
@@ -1041,7 +1041,7 @@ describe("listPriorEmailLogForThreadAndSender", () => {
     const c = historyChain([{ data: [], error: null }]);
     await listPriorEmailLogForThreadAndSender("biz", [], ["a@x.com"], makeDb(c) as never);
     expect(c.select).toHaveBeenCalledTimes(1);
-    expect(c.orFn.mock.calls[0][0]).toContain('from_email.ilike."a@x.com"');
+    expect((c.orFn.mock.calls as unknown as string[][])[0][0]).toContain('from_email.ilike."a@x.com"');
     expect(c.inFn).not.toHaveBeenCalled();
 
     const c2 = historyChain([{ data: [], error: null }]);
@@ -1424,14 +1424,14 @@ describe("listPriorEmailLogForThreadAndSender", () => {
       ["Luis@Agency.example.com"],
       makeDb(c) as never
     );
-    expect(c.orFn.mock.calls[0][0]).toContain(
+    expect((c.orFn.mock.calls as unknown as string[][])[0][0]).toContain(
       'from_email.ilike."Luis@Agency.example.com"'
     );
     expect(c.inFn).not.toHaveBeenCalled();
 
     const c2 = historyChain([{ data: [], error: null }]);
     await listPriorEmailLogForThreadAndSender("biz", [], ["joe_smith@x.com"], makeDb(c2) as never);
-    expect(c2.orFn.mock.calls[0][0]).toContain('from_email.ilike."joe\\\\_smith@x.com"');
-    expect(c2.orFn.mock.calls[0][0]).toContain('to_email.ilike."joe\\\\_smith@x.com"');
+    expect((c2.orFn.mock.calls as unknown as string[][])[0][0]).toContain('from_email.ilike."joe\\\\_smith@x.com"');
+    expect((c2.orFn.mock.calls as unknown as string[][])[0][0]).toContain('to_email.ilike."joe\\\\_smith@x.com"');
   });
 });
