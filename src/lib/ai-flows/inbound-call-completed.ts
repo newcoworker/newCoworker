@@ -40,6 +40,11 @@ import {
   type ContactRefSupabase
 } from "../../../supabase/functions/_shared/ai_flows/contact_ref";
 import type { TriggerCondition } from "@/lib/ai-flows/schema";
+import {
+  brandBookingUrl,
+  resolveCallBrandScope
+} from "@/lib/voice-tools/call-brand";
+import { parseBrandConfig } from "@/lib/brand-config";
 
 // Structural client, same idea as the contact-event enqueue.
 type AnyClient = any;
@@ -59,6 +64,7 @@ export type InboundCallCompletedResult = {
 
 type TranscriptRow = {
   id?: string;
+  call_control_id?: string | null;
   direction?: string | null;
   status?: string | null;
   call_kind?: string | null;
@@ -132,7 +138,7 @@ async function loadTranscript(
   // the purge keep floor.
   const { data, error } = await db
     .from("voice_call_transcripts")
-    .select("id, direction, status, call_kind, caller_e164, started_at, ended_at")
+    .select("id, call_control_id, direction, status, call_kind, caller_e164, started_at, ended_at")
     .eq("id", transcriptId)
     .eq("business_id", businessId)
     .maybeSingle();
@@ -216,7 +222,11 @@ async function loadExclusions(
   db: AnyClient,
   businessId: string,
   phone: string
-): Promise<{ exclusions: InboundCallExclusions; contact: ContactSnap | null }> {
+): Promise<{
+  exclusions: InboundCallExclusions;
+  contact: ContactSnap | null;
+  brandConfigRaw: unknown;
+}> {
   const none: InboundCallExclusions = {
     staff: false,
     businessNumber: false,
@@ -231,7 +241,7 @@ async function loadExclusions(
 
   const biz = await db
     .from("businesses")
-    .select("phone")
+    .select("phone, brand_config")
     .eq("id", businessId)
     .maybeSingle();
   if (biz.error) throw new Error(biz.error.message);
@@ -255,7 +265,7 @@ async function loadExclusions(
     (q) => q.eq("business_id", businessId)
   ]);
 
-  const bizRow = (biz.data ?? {}) as { phone?: string | null };
+  const bizRow = (biz.data ?? {}) as { phone?: string | null; brand_config?: unknown };
   const settingsRow = (settings.data ?? {}) as {
     forward_to_e164?: string | null;
     telnyx_sms_from_e164?: string | null;
@@ -334,7 +344,7 @@ async function loadExclusions(
           email: typeof contactRow.email === "string" ? contactRow.email : null
         }
       : null;
-  return { exclusions: none, contact };
+  return { exclusions: none, contact, brandConfigRaw: bizRow.brand_config ?? null };
 }
 
 async function loadFlows(db: AnyClient, businessId: string): Promise<FlowRow[] | null> {
@@ -516,10 +526,12 @@ export async function handleInboundCallCompleted(
 
   let exclusions: InboundCallExclusions;
   let contact: ContactSnap | null;
+  let brandConfigRaw: unknown = null;
   try {
     const loaded = await loadExclusions(db, input.businessId, phone);
     exclusions = loaded.exclusions;
     contact = loaded.contact;
+    brandConfigRaw = loaded.brandConfigRaw;
   } catch (err) {
     console.error("inbound-call-completed: exclusions", errText(err));
     return skipped("exclusion_check_failed");
@@ -621,6 +633,28 @@ export async function handleInboundCallCompleted(
   if (!fresh) return skipped("no_contact");
 
   const name = realName(fresh.displayName);
+  // Per-conversation brand separation: the follow-up flow's customer
+  // text names the call's brand and links its booking page. The scope
+  // read is best-effort (the helper never throws); inactive tenants
+  // and unresolved calls keep the trigger scope byte-identical.
+  // The exclusions read already carried brand_config, so an inactive
+  // tenant pays no extra query here at all.
+  const brandScope = parseBrandConfig(brandConfigRaw)
+    ? await resolveCallBrandScope(
+        {
+          businessId: input.businessId,
+          callControlId: transcript.call_control_id ?? null,
+          callerE164: phone,
+          direction: "inbound"
+        },
+        db
+      )
+    : null;
+  const brandIdentity = brandScope?.identity ?? null;
+  const brandLink =
+    brandIdentity && brandScope
+      ? await brandBookingUrl(input.businessId, brandScope, db)
+      : null;
   const scope = inboundCallTriggerScope({
     e164: phone,
     name,
@@ -632,6 +666,13 @@ export async function handleInboundCallCompleted(
     ),
     durationSeconds: facts.durationSeconds as number
   });
+  if (brandIdentity) {
+    scope.brand = brandIdentity.key;
+    scope.brand_name = brandIdentity.displayName;
+    scope.business_name = brandIdentity.displayName;
+    if (brandLink) scope.booking_url = brandLink;
+    scope.windowText = `${String(scope.windowText)}\nbrand: ${brandIdentity.displayName}\nbusiness_name: ${brandIdentity.displayName}${brandLink ? `\nbooking_url: ${brandLink}` : ""}`;
+  }
 
   const flows = await loadFlows(db, input.businessId);
   if (!flows) return skipped("flows_unreadable");

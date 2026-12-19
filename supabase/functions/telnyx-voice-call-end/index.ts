@@ -2972,7 +2972,9 @@ async function logForwardedCallOutcome(
       reason: "forwarded_no_answer",
       telnyxApiKey: deps.apiKey,
       defaultMessagingProfileId: Deno.env.get("TELNYX_MESSAGING_PROFILE_ID") ?? "",
-      defaultFromE164: Deno.env.get("TELNYX_SMS_FROM_E164") ?? ""
+      defaultFromE164: Deno.env.get("TELNYX_SMS_FROM_E164") ?? "",
+      callControlId: args.callControlId,
+      appOrigin: Deno.env.get("NEXT_PUBLIC_APP_URL") ?? null
     });
     await telemetryRecord(supabase, "voice_missed_call_autotext", {
       business_id: args.businessId,

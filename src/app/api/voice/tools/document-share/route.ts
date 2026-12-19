@@ -7,6 +7,7 @@ import {
   voiceToolValidationError
 } from "@/lib/voice-tools/common";
 import { shareDocumentTool } from "@/lib/documents/tool-handlers";
+import { resolveCallBrandScope } from "@/lib/voice-tools/call-brand";
 import { logger } from "@/lib/logger";
 
 /**
@@ -51,6 +52,11 @@ export async function POST(request: Request) {
   }
 
   try {
+    const brandScope = await resolveCallBrandScope({
+      businessId: envelope.businessId,
+      callControlId: envelope.callControlId ?? null,
+      callerE164: envelope.callerE164 ?? null
+    });
     const result = await shareDocumentTool(
       envelope.businessId,
       {
@@ -58,7 +64,8 @@ export async function POST(request: Request) {
         phone,
         ...(parsed.data.message ? { message: parsed.data.message } : {})
       },
-      "voice"
+      "voice",
+      brandScope.active ? { brandScope } : {}
     );
     return voiceToolResponse(result);
   } catch (err) {

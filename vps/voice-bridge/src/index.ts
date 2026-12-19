@@ -81,6 +81,11 @@ import { loadVoiceBookingLine } from "./booking-context.js";
 import { loadVoiceMailSenders } from "./mail-senders.js";
 import { loadVoiceSalesModePrompt, prewarmVoiceSalesMode } from "./sales-mode-context.js";
 import {
+  resolveVoiceBrandForCall,
+  spokenBusinessNameForCall
+} from "./voice-brand.js";
+import { filterBrandSections } from "./brand-sections.js";
+import {
   createEarlySessionRegistry,
   INBOUND_ANSWER_WAIT_MS,
   MIN_USEFUL_CALL_MS,
@@ -979,6 +984,8 @@ async function sendIntakeLeadSms(params: {
   callbackBooking?: { startLocal: string; withName?: string };
   /** Inbound warm forward: the callback number lives in "phone". */
   phoneIsCallback?: boolean;
+  /** Resolved brand display name for the summary Brand line. */
+  brandDisplayName?: string | null;
 }): Promise<void> {
   const { supabase, businessId, settings, notifyE164, callControlId, transferFromE164, businessName, lead } =
     params;
@@ -1110,7 +1117,8 @@ async function sendIntakeLeadSms(params: {
       runVars: params.runVars,
       claimCall: params.claimCall,
       callbackBooking: params.callbackBooking,
-      phoneIsCallback: params.phoneIsCallback
+      phoneIsCallback: params.phoneIsCallback,
+      brandDisplayName: params.brandDisplayName ?? undefined
     });
 
     // Amy-only NEW LEAD / FOLLOW-UP header. Outbound calls are AI follow-up
@@ -1418,6 +1426,8 @@ type BootedGemini = {
   callDirection: "inbound" | "outbound";
   tenantSettings: TenantTelnyxSettings;
   businessName: string;
+  /** Resolved brand display name for the owner summary, or null. */
+  brandDisplayName: string | null;
   /**
    * Whether the deterministic voicemail mode is armed for this call (the
    * edge/sweep speaks the script after the stream stops). The close
@@ -1547,7 +1557,7 @@ async function bootGeminiCall(args: {
   const rollout = await loadVoiceRolloutEnrollment(supabase, businessId);
   const { data: biz } = await supabase
     .from("businesses")
-    .select("name, timezone, owner_name, phone, default_customer_language")
+    .select("name, timezone, owner_name, phone, default_customer_language, brand_config")
     .eq("id", businessId)
     .maybeSingle();
   const businessName = typeof biz?.name === "string" && biz.name.length > 0 ? biz.name : "your business";
@@ -1621,6 +1631,12 @@ async function bootGeminiCall(args: {
   // dashboard can tag the call.
   let callDirection: "inbound" | "outbound" = "inbound";
   let listenOnly = false;
+  // The session context as read at boot, kept for brand resolution:
+  // context.outbound decides the brand direction and context.brand is
+  // an explicit stamp from whoever placed an outbound call. The
+  // intake parsing below only runs for ai_intake rows, but brand
+  // resolution needs the context on every call shape.
+  let sessionContext: Record<string, unknown> | null = null;
   {
     // The edge already flipped the session to ai_intake and pressed 1 for a
     // live seller, so getting this read wrong means Gemini would run the
@@ -1651,6 +1667,9 @@ async function bootGeminiCall(args: {
           await new Promise((r) => setTimeout(r, 150 * (attempt + 1)));
         }
       }
+    }
+    if (row?.context && typeof row.context === "object" && !Array.isArray(row.context)) {
+      sessionContext = row.context as Record<string, unknown>;
     }
     if (row?.status === "ai_intake") {
       const ctx = (row.context ?? {}) as {
@@ -1778,6 +1797,38 @@ async function bootGeminiCall(args: {
     }
   }
 
+  // Per-conversation brand separation: resolve this call's brand
+  // before anything frames the business to the caller (vault,
+  // greeting, intake scripts, sales prompt) and persist it for the
+  // voice tools and post-call surfaces. Inactive tenants (no
+  // brand_config) resolve without a query or write and every surface
+  // below stays byte-identical. Staff keep the business name and the
+  // unfiltered vault; the resolution still persists so tools scope
+  // the same way. Resolution never throws into call setup.
+  const voiceBrand = await resolveVoiceBrandForCall(supabase, {
+    businessId,
+    callControlId,
+    direction: sessionContext?.outbound === true ? "outbound" : callDirection,
+    businessNumberE164: toE164,
+    otherPartyE164: trustedFromE164,
+    explicitBrand:
+      typeof sessionContext?.brand === "string" ? sessionContext.brand : null,
+    brandConfigRaw: (biz as { brand_config?: unknown } | null)?.brand_config ?? null
+  });
+  const spokenBusinessName = spokenBusinessNameForCall({
+    businessName,
+    state: voiceBrand,
+    isStaff: callerIsStaff
+  });
+  const brandDisplayName = voiceBrand.identity?.displayName ?? null;
+  // Shared contact memory scoping: on an active tenant, another
+  // brand's marked section never rides along in memory, pinned notes,
+  // the timeline, or the booking line. Unbranded text passes through.
+  const scopeBrandText = (text: string): string =>
+    voiceBrand.active && !callerIsStaff
+      ? filterBrandSections(text, voiceBrand.identity)
+      : text;
+
   // DETERMINISTIC VOICEMAIL DELIVERY: outbound leg, authored script, and
   // the AMD resolution sweep armed for this tenant (the sweep or the
   // greeting handler is what will speak and end a leg the bridge mutes).
@@ -1903,7 +1954,7 @@ async function bootGeminiCall(args: {
   // switched off, which is the one combination that can end a referral
   // mid-menu. `dtmf` is built from the same key, further down.
   const transferGated = Boolean(hangupApiKey) && Boolean(intake?.ivrGate);
-  const transferVoicemailScript = transferGated ? inboundVoicemailScript(businessName) : "";
+  const transferVoicemailScript = transferGated ? inboundVoicemailScript(spokenBusinessName) : "";
   const voicemail: VoicemailCapability | undefined =
     callDirection === "outbound" || transferGated
       ? {
@@ -2462,6 +2513,7 @@ async function bootGeminiCall(args: {
     callDirection,
     tenantSettings,
     businessName,
+    brandDisplayName,
     deterministicVoicemail
   });
 
@@ -2522,7 +2574,11 @@ async function bootGeminiCall(args: {
       // context when the greeting fires. A missing vault directory is
       // logged but never fatal, the bridge still works with a generic
       // receptionist persona.
-      const vault = await loadVaultForPrompt().catch((err) => {
+      const vault = await loadVaultForPrompt({
+        // Staff manage every brand and keep the unfiltered vault.
+        brandActive: voiceBrand.active && !callerIsStaff,
+        brandIdentity: voiceBrand.identity
+      }).catch((err) => {
         console.warn("voice-bridge: vault load failed; proceeding without priming", err);
         return undefined;
       });
@@ -2611,9 +2667,11 @@ async function bootGeminiCall(args: {
             if (total > 0) {
               segments.push(`Prior interactions with this business: ${total}.`);
             }
-            const pinned = (memRow as { pinned_md?: string | null }).pinned_md?.trim();
+            const pinnedRaw = (memRow as { pinned_md?: string | null }).pinned_md?.trim();
+            const pinned = pinnedRaw ? scopeBrandText(pinnedRaw).trim() : undefined;
             if (pinned) segments.push(`Owner-pinned notes: ${pinned}`);
-            const summary = (memRow as { summary_md?: string | null }).summary_md?.trim();
+            const summaryRaw = (memRow as { summary_md?: string | null }).summary_md?.trim();
+            const summary = summaryRaw ? scopeBrandText(summaryRaw).trim() : undefined;
             if (summary) segments.push(summary);
             customerMemorySummary = segments.length > 0 ? segments.join("\n") : undefined;
             // Strict lead_type scoping on outbound calls: resolve from
@@ -2708,6 +2766,17 @@ async function bootGeminiCall(args: {
         if (bookingLine) bookingStatusNote = `Booking status: ${bookingLine}`;
       }
 
+      // Brand-scope the shared timeline and booking line the same way
+      // as the memory segments above.
+      if (recentInteractionsNote) {
+        const scopedTimeline = scopeBrandText(recentInteractionsNote).trim();
+        recentInteractionsNote = scopedTimeline ? scopedTimeline : undefined;
+      }
+      if (bookingStatusNote) {
+        const scopedBooking = scopeBrandText(bookingStatusNote).trim();
+        bookingStatusNote = scopedBooking ? scopedBooking : undefined;
+      }
+
       // Sales mode is off for every tenant except the ones who turned it
       // on. The platform returns null in that case. Staff callers skip
       // it: this is a customer conversation, not the owner assistant.
@@ -2721,7 +2790,18 @@ async function bootGeminiCall(args: {
           appBaseUrl: process.env.APP_BASE_URL,
           gatewayToken: process.env.ROWBOAT_GATEWAY_TOKEN,
           businessId,
-          surface: salesSurface
+          surface: salesSurface,
+          // Active tenants identify the call so the server resolves
+          // the brand and links that brand's booking page; the cache
+          // key keeps one brand's prompt off another brand's call.
+          ...(voiceBrand.active
+            ? {
+                brandCacheKey: voiceBrand.identity?.key ?? null,
+                callControlId,
+                callerE164: trustedFromE164,
+                businessNumberE164: toE164
+              }
+            : {})
         });
         if (salesPrompt) salesModeNote = salesPrompt;
       }
@@ -2845,7 +2925,7 @@ async function bootGeminiCall(args: {
         budgetCapped,
         warnBeforeMs,
         finalNudgeBeforeMs,
-        businessName,
+        businessName: spokenBusinessName,
         businessTimezone,
         callTimezone,
         listenOnly,
@@ -2959,7 +3039,7 @@ async function bootGeminiCall(args: {
           businessId,
           settings: tenantSettings,
           callerE164: fromE164Info || "unknown",
-          businessName,
+          businessName: spokenBusinessName,
           reason: `Gemini Live init failed: ${reason}`
         });
       }
@@ -2972,7 +3052,7 @@ async function bootGeminiCall(args: {
         businessId,
         settings: tenantSettings,
         callerE164: fromE164Info || "unknown",
-        businessName,
+        businessName: spokenBusinessName,
         reason: "AI audio disabled (flag off)"
       });
     }
@@ -2984,7 +3064,7 @@ async function bootGeminiCall(args: {
         businessId,
         settings: tenantSettings,
         callerE164: fromE164Info || "unknown",
-        businessName,
+        businessName: spokenBusinessName,
         reason: "AI audio disabled (no API key)"
       });
     }
@@ -3362,6 +3442,7 @@ function main(): void {
       })();
       const tenantSettings = booted.tenantSettings;
       const businessName = booted.businessName;
+      const brandDisplayName = booted.brandDisplayName;
       const intake = booted.intake;
       const intakeNotifyE164 = booted.intakeNotifyE164;
       const intakeAlsoNotifyE164 = booted.intakeAlsoNotifyE164;
@@ -3637,7 +3718,8 @@ function main(): void {
                   runVars: await loadIntakeRunVars(supabase, liveLink),
                   claimCall: claimCall ?? undefined,
                   callbackBooking: geminiGetCallbackBooking?.() ?? undefined,
-                  phoneIsCallback: intake.inboundForward === true
+                  phoneIsCallback: intake.inboundForward === true,
+                  brandDisplayName
                 });
               } catch (err) {
                 console.error("voice-bridge: intake SMS error", err, { notifyE164 });

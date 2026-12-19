@@ -9,6 +9,10 @@ import { sendCoworkerEmail } from "@/lib/email/coworker-send";
 import { normalizeRecipients } from "@/lib/email/recipients";
 import { isAgentToolEnabled } from "@/lib/db/agent-tool-settings";
 import { recordOutboundAssistantEmail } from "@/lib/db/email-log";
+import {
+  resolveCallBrandScope,
+  swapVoiceToolBookingLink
+} from "@/lib/voice-tools/call-brand";
 import { logger } from "@/lib/logger";
 
 /**
@@ -65,10 +69,20 @@ export async function POST(request: Request) {
       return voiceToolResponse({ ok: false, detail: "tool_disabled" });
     }
 
+    const brandScope = await resolveCallBrandScope({
+      businessId: envelope.businessId,
+      callControlId: envelope.callControlId ?? null,
+      callerE164: envelope.callerE164 ?? null
+    });
+    const bodyText = await swapVoiceToolBookingLink(
+      envelope.businessId,
+      args.bodyText,
+      brandScope
+    );
     const result = await sendCoworkerEmail(envelope.businessId, {
       toEmail: args.toEmail,
       subject: args.subject,
-      bodyText: args.bodyText,
+      bodyText,
       ccEmails,
       bccEmails,
       ...(args.fromAccount ? { fromAccount: args.fromAccount } : {})
@@ -80,7 +94,7 @@ export async function POST(request: Request) {
       businessId: envelope.businessId,
       toEmail: args.toEmail,
       subject: args.subject,
-      bodyText: args.bodyText,
+      bodyText,
       source: "voice_assistant",
       fromEmail: result.fromEmail,
       providerMessageId: result.messageId,
