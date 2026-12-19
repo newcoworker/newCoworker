@@ -1073,7 +1073,13 @@ describe("browse heal handoff pages only a terminal miss", () => {
     expect(attempt).not.toContain(
       'notifyHandoff:\n            actionVerdict === "none"'
     );
-    const capAt = attempt.indexOf("if (e instanceof SpendCapError)");
+    // The already_satisfied extract sits earlier in this function and also
+    // fails on a spend cap. Heals on that path were already persisted before
+    // the marker verdict, so the pin below is the success-path cap, which
+    // still has to store heals that have not been written yet.
+    const samePassAt = attempt.indexOf("Same-pass extraction:");
+    expect(samePassAt).toBeGreaterThan(-1);
+    const capAt = attempt.indexOf("if (e instanceof SpendCapError)", samePassAt);
     const cap = attempt.slice(capAt, attempt.indexOf("throw e;", capAt));
     expect(capAt).toBeGreaterThan(-1);
     expect(cap).toContain("healsFromRenderBody(body)");

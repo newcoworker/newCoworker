@@ -1,3 +1,9 @@
+import {
+  postProcessExtractedField,
+  type PhoneExtractionOpts
+} from "./engine.ts";
+import { mergeExtractedValue } from "./referral_identity.ts";
+
 /**
  * The two "the page tells us we are done here" guards a browse step can carry,
  * and the rule for choosing between them.
@@ -189,4 +195,48 @@ export function classifyBrowseActionFailure(
     return "missing_control_continue";
   }
   return "none";
+}
+
+/**
+ * already_satisfied (`continue_run`) means the failure page is already the
+ * desired post-action state, so a browse_action that asked for fields should
+ * still read them off the page it is holding. `end_run` (already_done) and
+ * `missing_control_continue` are not that state: the contact card is not
+ * supposed to be there, and extracting would invent a lead from the wrong
+ * screen.
+ *
+ * Dec 19 2026, Amy Laidlaw Clever Lead - Accept run a1424dd2: the accept
+ * click failed on a page that already showed "You just accepted a Clever
+ * referral" and the seller contact card. Skipping without extracting left
+ * the following fillOnlyEmpty browse_extract to reload a blank invitation
+ * page and fail the run.
+ */
+export function browseActionSkipShouldExtractFields(
+  verdict: BrowseActionFailureVerdict,
+  fields: readonly { name: string }[] | undefined,
+  pageText: string | null | undefined
+): boolean {
+  if (verdict !== "continue_run") return false;
+  if (!fields || fields.length === 0) return false;
+  return typeof pageText === "string" && pageText.trim().length > 0;
+}
+
+/**
+ * Same per-field merge the browse_action success path uses: phone-name
+ * fallback and validation, then the contact-field merge with fillOnlyEmpty
+ * off (this is the first read of the post-action page, not a backfill).
+ */
+export function mergeBrowseActionExtractedFields(
+  fields: readonly { name: string }[],
+  extracted: Record<string, string>,
+  pageText: string,
+  existingVars: Record<string, unknown>,
+  opts?: PhoneExtractionOpts
+): Record<string, string> {
+  const raw: Record<string, string> = {};
+  for (const f of fields) {
+    const incoming = postProcessExtractedField(f.name, extracted[f.name] ?? "", pageText, opts);
+    raw[f.name] = mergeExtractedValue(f.name, existingVars[f.name], incoming, false);
+  }
+  return raw;
 }
