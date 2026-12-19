@@ -72,6 +72,17 @@ export async function GET(request: Request, ctx: { params: Promise<{ id: string 
 
     const attachments = await Promise.all(
       body.attachments.map(async (a) => {
+        // Metadata-only attachments (connected-mailbox mail whose bytes
+        // were never copied) list by filename with no download URL,
+        // rather than signing a null path.
+        if (!a.storage_path) {
+          return {
+            filename: a.filename,
+            mime_type: a.mime_type,
+            size_bytes: a.size_bytes,
+            url: null
+          };
+        }
         const { data } = await db.storage
           .from(a.bucket ?? DEFAULT_ATTACHMENTS_BUCKET)
           .createSignedUrl(a.storage_path, SIGNED_URL_TTL_S, { download: a.filename });

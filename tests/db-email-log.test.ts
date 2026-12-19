@@ -490,6 +490,39 @@ describe("recordInboundTriggerEmail", () => {
     );
   });
 
+  it("stores the html body and attachment metadata when captured", async () => {
+    const insert = insertReturning({ data: { id: "elog-10" }, error: null });
+    const db = { from: vi.fn(() => ({ insert })) };
+    await recordInboundTriggerEmail(
+      {
+        ...input,
+        bodyHtml: "<p>Amount paid: $42.00</p>",
+        attachments: [
+          {
+            filename: "Invoice-1001.pdf",
+            mime_type: "application/octet-stream",
+            size_bytes: 1234,
+            storage_path: null
+          }
+        ]
+      },
+      db as never
+    );
+    expect(insert).toHaveBeenCalledWith(
+      expect.objectContaining({
+        body_html: "<p>Amount paid: $42.00</p>",
+        attachments: [
+          {
+            filename: "Invoice-1001.pdf",
+            mime_type: "application/octet-stream",
+            size_bytes: 1234,
+            storage_path: null
+          }
+        ]
+      })
+    );
+  });
+
   it("only logs on insert error (best-effort)", async () => {
     const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
     const insert = insertReturning({ data: null, error: { message: "down" } });
@@ -993,14 +1026,22 @@ describe("listPriorEmailLogForThreadAndSender", () => {
     expect(rows.map((r) => r.id)).toEqual(["r3", "r1", "r2"]);
     expect(c.eq).toHaveBeenCalledWith("business_id", "biz");
     expect(c.inFn).toHaveBeenCalledWith("thread_id", ["t1"]);
-    expect(c.orFn).toHaveBeenCalledWith('from_email.ilike."luis@agency.example.com"');
+    const orArg = c.orFn.mock.calls[0][0] as string;
+    expect(orArg).toContain('from_email.ilike."luis@agency.example.com"');
+    // Outbound-to-sender arms on all three recipient columns.
+    expect(orArg).toContain('to_email.ilike."luis@agency.example.com"');
+    expect(orArg).toContain('cc_email.ilike."%, luis@agency.example.com"');
+    expect(orArg).toContain('bcc_email.ilike."%<luis@agency.example.com>"');
+    expect(c.select).toHaveBeenCalledWith(
+      expect.stringContaining("to_email, cc_email, bcc_email")
+    );
   });
 
   it("queries only the axis that has values", async () => {
     const c = historyChain([{ data: [], error: null }]);
     await listPriorEmailLogForThreadAndSender("biz", [], ["a@x.com"], makeDb(c) as never);
     expect(c.select).toHaveBeenCalledTimes(1);
-    expect(c.orFn).toHaveBeenCalledWith('from_email.ilike."a@x.com"');
+    expect(c.orFn.mock.calls[0][0]).toContain('from_email.ilike."a@x.com"');
     expect(c.inFn).not.toHaveBeenCalled();
 
     const c2 = historyChain([{ data: [], error: null }]);
@@ -1293,6 +1334,84 @@ describe("listPriorEmailLogForThreadAndSender", () => {
     expect(db.rows[1]?.from_email).toBe("Luis <Luis@Agency.example.com>");
   });
 
+  it("finds outbound rows addressed to the sender, and only those", async () => {
+    // The relationship hint counts our outbound mail to the sender
+    // separately from their inbound mail; a one-way automated sender has
+    // none. Recipient fields are CSV / display-name strings.
+    const db = caseSensitiveEmailLogDb();
+    const row = (over: Record<string, unknown>) => ({
+      business_id: "biz",
+      thread_id: "t-other",
+      subject: "Re: hello",
+      body_preview: "Hello.",
+      created_at: "2026-11-18T10:00:00Z",
+      ...over
+    });
+    db.rows.push(
+      row({
+        id: "elog-in",
+        direction: "inbound",
+        from_email: "billing@example.com",
+        to_email: "team@example.com",
+        provider_message_id: "m-in"
+      }),
+      row({
+        id: "elog-out-to",
+        direction: "outbound",
+        from_email: "team@example.com",
+        to_email: "Billing <billing@example.com>, other@example.com",
+        provider_message_id: "m-out-to"
+      }),
+      row({
+        id: "elog-out-cc",
+        direction: "outbound",
+        from_email: "team@example.com",
+        to_email: "other@example.com",
+        cc_email: "billing@example.com",
+        provider_message_id: "m-out-cc"
+      }),
+      row({
+        id: "elog-out-bcc",
+        direction: "outbound",
+        from_email: "team@example.com",
+        to_email: "other@example.com",
+        bcc_email: "billing@example.com",
+        provider_message_id: "m-out-bcc"
+      }),
+      // A different mailbox that merely ends with the sender address.
+      row({
+        id: "elog-out-suffix",
+        direction: "outbound",
+        from_email: "team@example.com",
+        to_email: "xbilling@example.com",
+        provider_message_id: "m-out-suffix"
+      }),
+      // Inbound mail cc'ing the sender is not our outbound evidence.
+      row({
+        id: "elog-in-cc",
+        direction: "inbound",
+        from_email: "someone@example.com",
+        to_email: "team@example.com",
+        cc_email: "billing@example.com",
+        provider_message_id: "m-in-cc"
+      })
+    );
+    const rows = await listPriorEmailLogForThreadAndSender(
+      "biz",
+      [],
+      ["billing@example.com"],
+      db as never
+    );
+    expect(rows.map((r) => r.id).sort()).toEqual([
+      "elog-in",
+      "elog-out-bcc",
+      "elog-out-cc",
+      "elog-out-to"
+    ]);
+    const outbound = rows.find((r) => r.id === "elog-out-to");
+    expect(outbound?.to_email).toContain("billing@example.com");
+  });
+
   it("queries the sender axis with an escaped exact ilike", async () => {
     // NCPO, PR #2298 round 5: the comparison happens in the database.
     // The pattern keeps the query casing (ilike is case-insensitive) and
@@ -1305,11 +1424,14 @@ describe("listPriorEmailLogForThreadAndSender", () => {
       ["Luis@Agency.example.com"],
       makeDb(c) as never
     );
-    expect(c.orFn).toHaveBeenCalledWith('from_email.ilike."Luis@Agency.example.com"');
+    expect(c.orFn.mock.calls[0][0]).toContain(
+      'from_email.ilike."Luis@Agency.example.com"'
+    );
     expect(c.inFn).not.toHaveBeenCalled();
 
     const c2 = historyChain([{ data: [], error: null }]);
     await listPriorEmailLogForThreadAndSender("biz", [], ["joe_smith@x.com"], makeDb(c2) as never);
-    expect(c2.orFn).toHaveBeenCalledWith('from_email.ilike."joe\\\\_smith@x.com"');
+    expect(c2.orFn.mock.calls[0][0]).toContain('from_email.ilike."joe\\\\_smith@x.com"');
+    expect(c2.orFn.mock.calls[0][0]).toContain('to_email.ilike."joe\\\\_smith@x.com"');
   });
 });

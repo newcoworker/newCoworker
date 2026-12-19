@@ -119,7 +119,12 @@ export type StoredAttachment = {
   filename: string;
   mime_type: string;
   size_bytes: number;
-  storage_path: string;
+  /**
+   * Object key of the stored bytes, or null when only the metadata was
+   * captured (connected-mailbox mail: the bytes stay in Gmail / Outlook).
+   * Readers must list the filename with no download URL for a null path.
+   */
+  storage_path: string | null;
   bucket?: string;
 };
 
@@ -338,6 +343,7 @@ function mailboxAddressPatterns(address: string): string[] {
   return [
     escaped,
     `%<${escaped}>`,
+    `%<${escaped}>,%`,
     `${escaped},%`,
     `%,${escaped}`,
     `%,${escaped},%`,
@@ -817,6 +823,10 @@ export type RecordInboundTriggerEmailInput = {
   fromEmail: string;
   subject: string;
   bodyText: string;
+  /** Raw HTML alternative for reading-pane rendering, when captured. */
+  bodyHtml?: string | null;
+  /** Attachment metadata; storage_path is null when bytes were not copied. */
+  attachments?: StoredAttachment[];
   flowId: string;
   runId: string | null;
   providerMessageId: string;
@@ -853,6 +863,8 @@ export async function recordInboundTriggerEmail(
     subject: input.subject,
     body_preview: input.bodyText.slice(0, 500),
     body_full: input.bodyText,
+    body_html: input.bodyHtml ?? null,
+    attachments: input.attachments ?? [],
     source: "email_trigger",
     run_id: input.runId,
     flow_id: input.flowId,
@@ -975,6 +987,10 @@ export type PriorEmailLogRow = {
   thread_id: string | null;
   direction: string | null;
   from_email: string | null;
+  /** Recipients, so outbound rows addressed to a sender are recognizable. */
+  to_email: string | null;
+  cc_email: string | null;
+  bcc_email: string | null;
   subject: string | null;
   body_preview: string | null;
   provider_message_id: string | null;
@@ -986,8 +1002,9 @@ export type PriorEmailLogRow = {
  *
  * The email poller's classify context: recent messages on the same provider
  * thread (both directions, so our own platform sends count) plus prior
- * correspondence from the same sender on other threads (the relationship
- * evidence). The thread axis is a plain `.in()` query; the sender axis is
+ * correspondence from the same sender on other threads and our outbound
+ * mail addressed to that sender (the relationship evidence, inbound and
+ * outbound counted separately by the caller). The thread axis is a plain `.in()` query; the sender axis is
  * one `.or()` of escaped exact ilike patterns (case-insensitive in the
  * database, so stored provider casing matches any query casing), because an
  * interpolated OR predicate is one unescaped parenthesis away from a broken
@@ -1011,7 +1028,7 @@ export async function listPriorEmailLogForThreadAndSender(
   const senders = [...new Set(senderEmails.map((s) => s.trim()).filter(Boolean))];
   if (threads.length === 0 && senders.length === 0) return [];
   const columns =
-    "id, thread_id, direction, from_email, subject, body_preview, provider_message_id, created_at";
+    "id, thread_id, direction, from_email, to_email, cc_email, bcc_email, subject, body_preview, provider_message_id, created_at";
   try {
     const db = client ?? (await createSupabaseServiceClient());
     const [byThread, bySender] = await Promise.all([
@@ -1038,7 +1055,19 @@ export async function listPriorEmailLogForThreadAndSender(
             // `.in("from_email", senders)` never matched across casing.
             .or(
               senders
-                .map((s) => `from_email.ilike.${quoteFilterLiteral(escapeLikeLiteral(s))}`)
+                .flatMap((s) => [
+                  `from_email.ilike.${quoteFilterLiteral(escapeLikeLiteral(s))}`,
+                  // Our outbound mail TO this sender, on any of the three
+                  // recipient columns, using the same boundary patterns as
+                  // mailboxAddressPatterns so a longer address that merely
+                  // ends with the sender never matches. The JS re-check
+                  // below still decides exact membership.
+                  ...["to_email", "cc_email", "bcc_email"].flatMap((column) =>
+                    mailboxAddressPatterns(s).map(
+                      (pattern) => `${column}.ilike.${quoteFilterLiteral(pattern)}`
+                    )
+                  )
+                ])
                 .join(",")
             )
             .order("created_at", { ascending: false })
@@ -1054,8 +1083,21 @@ export async function listPriorEmailLogForThreadAndSender(
     // semantics, mirror listEmailLogForAddress's JS re-check. Thread-axis
     // rows match on thread, any sender, so they pass through untouched.
     const wantedSenders = new Set(senders.map((s) => s.toLowerCase()));
+    const recipientMatches = (field: string | null) =>
+      (field ?? "")
+        .split(",")
+        .map((entry) => {
+          const m = /<([^<>]+)>/.exec(entry);
+          return (m ? m[1] : entry).trim().toLowerCase();
+        })
+        .some((addr) => wantedSenders.has(addr));
     const senderRows = ((bySender.data ?? []) as PriorEmailLogRow[]).filter(
-      (row) => row.from_email != null && wantedSenders.has(row.from_email.toLowerCase())
+      (row) =>
+        (row.from_email != null && wantedSenders.has(row.from_email.toLowerCase())) ||
+        (row.direction === "outbound" &&
+          (recipientMatches(row.to_email) ||
+            recipientMatches(row.cc_email) ||
+            recipientMatches(row.bcc_email)))
     );
     const seen = new Set<string>();
     const rows: PriorEmailLogRow[] = [];

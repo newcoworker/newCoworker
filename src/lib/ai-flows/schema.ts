@@ -348,9 +348,9 @@ export const TRIGGER_SCOPE_KEYS = [
   // is its display filename for templates/notifications.
   "document",
   "document_name",
-  // tenant_email only: the comma-separated attachment filenames and their
+  // Email channels: the comma-separated attachment filenames and their
   // count, what document-receipt confirmations name back to the sender.
-  // "" / absent on every other channel.
+  // "" / 0 on the email scopes when there are none, absent elsewhere.
   "attachments",
   "attachment_count",
   // Contact-event channels (contact_created / tag_changed / owner_assigned;

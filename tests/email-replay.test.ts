@@ -493,6 +493,10 @@ describe("replayInboundEmails", () => {
 
   it("exposes the first inbound image attachment as {{trigger.image}}", async () => {
     const attachments = [
+      // Metadata-only rows (connected-mailbox capture) have no stored
+      // bytes, so they can never become an image or document ref.
+      { filename: "meta.png", mime_type: "image/png", size_bytes: 9, storage_path: null },
+      { filename: "meta.pdf", mime_type: "application/pdf", size_bytes: 9, storage_path: null },
       { filename: "notes.pdf", mime_type: "application/pdf", size_bytes: 9, storage_path: "inbound/m/0-notes.pdf" },
       // Foreign-bucket ref (outbound screenshot shape) is not inbound mail media.
       {
