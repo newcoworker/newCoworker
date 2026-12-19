@@ -54,6 +54,18 @@ function digitsOnly(value: string): string {
 }
 
 /**
+ * Digit-normalized number for DID matching: formatting is stripped
+ * and a NANP country code is dropped, so "+1 (555) 000-1001",
+ * "15550001001", and "5550001001" are the same number. Other country
+ * codes stay, so an international number never collapses onto a
+ * domestic one.
+ */
+function normalizeNumberDigits(value: string): string {
+  const digits = digitsOnly(value);
+  return digits.length === 11 && digits.startsWith("1") ? digits.slice(1) : digits;
+}
+
+/**
  * Resolve the conversation's brand key, or null for the primary brand.
  * Pure and total: never throws on malformed input, unknown values just
  * do not match.
@@ -113,10 +125,13 @@ export function resolveConversationBrand(input: BrandResolverInput): string | nu
   }
 
   // 5. Inbound number, matched against a brand's configured numbers.
-  const inbound = typeof input.inboundNumber === "string" ? digitsOnly(input.inboundNumber) : "";
+  const inbound =
+    typeof input.inboundNumber === "string" ? normalizeNumberDigits(input.inboundNumber) : "";
   if (inbound) {
     for (const brand of config.brands) {
-      if ((brand.numbers ?? []).some((n) => digitsOnly(n) === inbound)) return brand.key;
+      if ((brand.numbers ?? []).some((n) => normalizeNumberDigits(n) === inbound)) {
+        return brand.key;
+      }
     }
   }
 
