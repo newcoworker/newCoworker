@@ -213,4 +213,38 @@ describe("worker wiring: already_satisfied extracts, already_done and missing do
     expect(ret).toContain("already_satisfied");
     expect(ret).toContain("vars");
   });
+
+  it("does not retry the accept click when already_satisfied extraction throws", () => {
+    // A thrown error re-queues the step. On Clever the retry opens the
+    // already-claimed page, skipWhenText ends the run, and the contact card
+    // from the first attempt is gone. Retry the extract on the held page,
+    // then fail the step instead of throwing.
+    const recoverAt = skipBlock.indexOf("extractFieldsOrRecover(");
+    expect(recoverAt).toBeGreaterThan(-1);
+    const extractCatch = skipBlock.slice(recoverAt, skipBlock.indexOf("mergeBrowseActionExtractedFields(", recoverAt));
+    expect(extractCatch).toContain("SpendCapError");
+    expect(extractCatch).not.toContain("throw e");
+    expect(extractCatch).toContain('kind: "fail"');
+  });
+
+  it("remembers a referral id from the requested URL when the failure body has no finalUrl", () => {
+    expect(skipBlock).toContain("heldFinalUrl");
+    expect(skipBlock).toContain("let heldFinalUrl = safe");
+    expect(skipBlock).toContain("heldFinalUrl = rec.finalUrl");
+    const rememberAt = skipBlock.indexOf("rememberReferralId(");
+    expect(rememberAt).toBeGreaterThan(-1);
+    expect(skipBlock.slice(rememberAt, rememberAt + 80)).toContain("heldFinalUrl");
+  });
+});
+
+describe("action_failed carries the page URL for already_satisfied extraction", () => {
+  it("returns finalUrl on the credentialed action_failed body", () => {
+    const server = readFileSync("vps/aiflow-render/server.mjs", "utf8");
+    const start = server.indexOf("async function respondWithActions(");
+    const body = server.slice(start, server.indexOf("POST /pdf", start));
+    const failAt = body.indexOf('error: "action_failed"');
+    expect(failAt).toBeGreaterThan(-1);
+    const failReturn = body.slice(failAt, body.indexOf("Return the post-action page", failAt));
+    expect(failReturn).toContain("finalUrl: page.url()");
+  });
 });

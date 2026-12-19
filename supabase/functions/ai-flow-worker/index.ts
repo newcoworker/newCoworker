@@ -9246,33 +9246,53 @@ async function browseActionStepAttempt(
           let extractedVars: Record<string, string> | undefined;
           const heldHtml = readPageSource(parsedBody) ?? "";
           let heldText = "";
-          let heldFinalUrl = "";
+          // action_failed historically omitted finalUrl. Fall back to the URL
+          // this step asked the renderer to open so rememberReferralId can
+          // still read a HomeLight referralId from the query string.
+          let heldFinalUrl = safe;
           if (parsedBody && typeof parsedBody === "object") {
             const rec = parsedBody as Record<string, unknown>;
             if (typeof rec.text === "string") heldText = rec.text;
-            if (typeof rec.finalUrl === "string") heldFinalUrl = rec.finalUrl;
+            if (typeof rec.finalUrl === "string" && rec.finalUrl) heldFinalUrl = rec.finalUrl;
           }
           const heldPageText = heldText || (heldHtml ? htmlToText(heldHtml) : "");
           const skipFields = action.fields ?? [];
           if (browseActionSkipShouldExtractFields(actionVerdict, skipFields, heldPageText)) {
-            let extracted: Record<string, string>;
-            try {
-              extracted = await extractFieldsOrRecover(
-                supabase,
-                run,
-                scope,
-                skipFields,
-                heldPageText
-              );
-            } catch (e) {
-              if (e instanceof SpendCapError) {
-                return {
-                  kind: "fail",
-                  error: `browse_action: ${e.message}`,
-                  ...(Object.keys(diag).length > 0 ? { result: diag } : {})
-                };
+            let extracted: Record<string, string> | undefined;
+            let extractError: unknown;
+            // Retry the extract on the page we already hold. Throwing would
+            // re-queue the browse, and a Clever retry opens the already-claimed
+            // card, matches skipWhenText, and ends the run before read_details.
+            for (let extractAttempt = 0; extractAttempt < 2; extractAttempt++) {
+              try {
+                extracted = await extractFieldsOrRecover(
+                  supabase,
+                  run,
+                  scope,
+                  skipFields,
+                  heldPageText
+                );
+                extractError = undefined;
+                break;
+              } catch (e) {
+                if (e instanceof SpendCapError) {
+                  return {
+                    kind: "fail",
+                    error: `browse_action: ${e.message}`,
+                    ...(Object.keys(diag).length > 0 ? { result: diag } : {})
+                  };
+                }
+                extractError = e;
               }
-              throw e;
+            }
+            if (!extracted) {
+              const message =
+                extractError instanceof Error ? extractError.message : String(extractError ?? "extract failed");
+              return {
+                kind: "fail",
+                error: `browse_action: ${message}`,
+                ...(Object.keys(diag).length > 0 ? { result: diag } : {})
+              };
             }
             const raw = mergeBrowseActionExtractedFields(
               skipFields,
