@@ -18,6 +18,10 @@ import {
   shortenSmsBodyUrls
 } from "../../../../../../supabase/functions/_shared/sms_short_links";
 import { getSmsShorteningSettings } from "@/lib/db/businesses";
+import {
+  resolveCallBrandScope,
+  swapVoiceToolBookingLink
+} from "@/lib/voice-tools/call-brand";
 
 /**
  * `send_follow_up_sms`, sends an SMS to the caller (or another number the
@@ -126,9 +130,24 @@ export async function POST(request: Request) {
     // structural reader type trips supabase-js deep-instantiation in this
     // route, so the route uses the typed Next helper instead.
     const voiceSmsShortening = await getSmsShorteningSettings(envelope.businessId, linksDb);
+    // A primary-page booking link in the body becomes the call
+    // brand's page link before shortening, so the tracked redirect
+    // points at the right brand. Inactive text is unchanged.
+    const brandScope = await resolveCallBrandScope({
+      businessId: envelope.businessId,
+      callControlId: envelope.callControlId ?? null,
+      callerE164: envelope.callerE164 ?? null,
+      businessNumberE164: envelope.businessNumberE164 ?? null,
+      direction: envelope.direction ?? null
+    });
+    const brandedBody = await swapVoiceToolBookingLink(
+      envelope.businessId,
+      args.body,
+      brandScope
+    );
     const shortened = await shortenSmsBodyUrls(linksDb, {
       businessId: envelope.businessId,
-      text: args.body,
+      text: brandedBody,
       source: "voice_follow_up",
       baseUrl: process.env.NEXT_PUBLIC_APP_URL,
       toE164: toPhone,

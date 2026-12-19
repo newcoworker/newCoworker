@@ -1076,6 +1076,7 @@ serve(async (req: Request) => {
         businessId,
         callerE164: fromE164Informational ?? "",
         recipientE164: toDst,
+        businessNumberE164: toE164,
         ...(opts?.callerRule
           ? { kind: "caller_rule" as const }
           : { kind: "cue" as const, aLegCallControlId: callControlId })
@@ -1415,7 +1416,10 @@ serve(async (req: Request) => {
       reason: missedReason,
       telnyxApiKey: apiKey,
       defaultMessagingProfileId: Deno.env.get("TELNYX_MESSAGING_PROFILE_ID") ?? "",
-      defaultFromE164: Deno.env.get("TELNYX_SMS_FROM_E164") ?? ""
+      defaultFromE164: Deno.env.get("TELNYX_SMS_FROM_E164") ?? "",
+      businessNumberE164: toE164,
+      callControlId,
+      appOrigin: Deno.env.get("NEXT_PUBLIC_APP_URL") ?? null
     });
     await telemetryRecord(supabase, "voice_missed_call_autotext", {
       business_id: businessId,
@@ -1586,7 +1590,8 @@ serve(async (req: Request) => {
           clientState: encodeWtClientState({
             businessId,
             callerE164: fromE164Informational ?? "",
-            recipientE164: gate.forwardToE164
+            recipientE164: gate.forwardToE164,
+            businessNumberE164: toE164
           })
         }
       );
@@ -1705,7 +1710,8 @@ serve(async (req: Request) => {
       clientState: encodeWtClientState({
         businessId,
         callerE164: fromE164Informational ?? "",
-        recipientE164: failover.toE164
+        recipientE164: failover.toE164,
+        businessNumberE164: toE164
       })
     });
     if (!transferRes.ok) {

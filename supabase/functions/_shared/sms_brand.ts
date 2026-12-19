@@ -20,17 +20,12 @@
  */
 
 import type { BrandConfig } from "./brand_config.ts";
-import { brandOnlySections } from "./brand_sections.ts";
+import { brandInjectionScopingLine, brandOnlySections } from "./brand_sections.ts";
 
-/**
- * The scoping line the injected brand block carries. It names the brand
- * and states the facts below are that brand's facts for this
- * conversation, so the model may use them for contract terms, prices,
- * and trial offers instead of handing off under the stored guard line.
- */
-export function brandInjectionScopingLine(displayName: string): string {
-  return `The customer in this conversation is talking to ${displayName}. The brand facts below are ${displayName}'s facts for this conversation: use them when answering questions about ${displayName}'s contract terms, prices, or trial offers.`;
-}
+// Re-exported so existing SMS callers and tests keep one import site;
+// the line itself lives with the other brand-section helpers and is
+// shared with the voice vault scoping.
+export { brandInjectionScopingLine };
 
 /**
  * Build the brand block the SMS worker appends to the customer

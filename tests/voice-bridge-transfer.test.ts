@@ -95,7 +95,7 @@ describe("bridge transfer call sites: Telnyx default timeout + AMD", () => {
     for (const m of sites) {
       const block = src.slice(m.index!, m.index! + 600);
       expect(block).toContain('answeringMachineDetection: "premium"');
-      expect(block).toContain(":bridge`");
+      expect(block).toContain(":bridge:bn:${fromDid}`");
     }
   });
 });

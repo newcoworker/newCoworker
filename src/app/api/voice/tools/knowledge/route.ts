@@ -7,6 +7,7 @@ import {
   voiceToolValidationError
 } from "@/lib/voice-tools/common";
 import { lookupBusinessKnowledge, classifyGeminiError } from "@/lib/knowledge-tools/handlers";
+import { resolveCallBrandScope } from "@/lib/voice-tools/call-brand";
 import { logger } from "@/lib/logger";
 
 /**
@@ -51,8 +52,18 @@ export async function POST(request: Request) {
   try {
     // callerE164 scopes graph retrieval (memory_graph_mode tenants) to the
     // caller's own entity when their number is a known contact point.
+    // Brand scope comes from the session stamp / re-resolution, never
+    // from model args. Inactive tenants keep the unscoped lookup.
+    const brandScope = await resolveCallBrandScope({
+      businessId: envelope.businessId,
+      callControlId: envelope.callControlId ?? null,
+      callerE164: envelope.callerE164 ?? null,
+      businessNumberE164: envelope.businessNumberE164 ?? null,
+      direction: envelope.direction ?? null
+    });
     const result = await lookupBusinessKnowledge(envelope.businessId, parsed.data.question, {
-      ...(envelope.callerE164 ? { callerE164: envelope.callerE164 } : {})
+      ...(envelope.callerE164 ? { callerE164: envelope.callerE164 } : {}),
+      ...(brandScope.active ? { brandScope } : {})
     });
     return voiceToolResponse(result);
   } catch (err) {

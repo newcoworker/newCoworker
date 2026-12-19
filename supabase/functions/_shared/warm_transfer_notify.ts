@@ -40,13 +40,23 @@ export type WtClientState = {
    * ambiguous with the kind, so an A-leg id without a kind is not encoded.
    */
   aLegCallControlId?: string;
+  /**
+   * The dialed business number (called DID), when the transfer site
+   * knows it. The hangup path passes it to the missed-call auto-text
+   * so a forwarded miss resolves the called brand even though it
+   * never reached the bridge and has no session stamp. Encoded as a
+   * trailing `:bn:<number>` segment so every legacy shape still
+   * parses; absent on legs tagged by an older bridge or edge.
+   */
+  businessNumberE164?: string;
 };
 
 /**
  * Plain-text client_state we attach to a warm-transfer leg:
  * `wt:<businessId>:<callerE164>:<recipientE164>` (plus `:bridge` for a voice
  * bridge receptionist leg, `:caller_rule` for a caller-rule transfer leg,
- * `:cue:<aLegCallControlId>` for a Clever cue claim transfer leg).
+ * `:cue:<aLegCallControlId>` for a Clever cue claim transfer leg, and a
+ * trailing `:bn:<businessNumberE164>` when the called DID is known).
  * Telnyx requires client_state to be base64; the transfer helpers
  * base64-encode it, so this returns plain text (mirrors
  * `encodeHandoffClientState`).
@@ -54,9 +64,13 @@ export type WtClientState = {
 export function encodeWtClientState(state: WtClientState): string {
   const base = `${WT_CS_PREFIX}:${state.businessId}:${state.callerE164}:${state.recipientE164}`;
   const withKind = state.kind ? `${base}:${state.kind}` : base;
-  return state.aLegCallControlId && state.kind
-    ? `${withKind}:${state.aLegCallControlId}`
-    : withKind;
+  const withALeg =
+    state.aLegCallControlId && state.kind
+      ? `${withKind}:${state.aLegCallControlId}`
+      : withKind;
+  return state.businessNumberE164
+    ? `${withALeg}:bn:${state.businessNumberE164}`
+    : withALeg;
 }
 
 /**
@@ -75,6 +89,17 @@ export function parseWtClientState(raw: string | null | undefined): WtClientStat
     }
   }
   if (!text.startsWith(`${WT_CS_PREFIX}:`)) return null;
+  // Trailing `:bn:<businessNumberE164>` (the called DID). Stripped
+  // before segment parsing so the legacy shapes below are unchanged;
+  // a malformed tail is left in place and fails those checks.
+  let businessNumberE164: string | undefined;
+  const bnMatch = /:bn:(\+[1-9]\d{7,14})$/.exec(text);
+  if (bnMatch) {
+    businessNumberE164 = bnMatch[1];
+    text = text.slice(0, bnMatch.index);
+  }
+  const withBn = (state: WtClientState): WtClientState =>
+    businessNumberE164 ? { ...state, businessNumberE164 } : state;
   // businessId is a uuid and both numbers are E.164, so the first four
   // segments never contain ':'. The kind segment is one of bridge,
   // caller_rule, or cue. The A-leg id (cue legs only) is a Telnyx
@@ -86,26 +111,26 @@ export function parseWtClientState(raw: string | null | undefined): WtClientStat
   if (parts.length < 4) return null;
   const [, businessId, callerE164, recipientE164] = parts;
   if (!businessId || !recipientE164) return null;
-  if (parts.length === 4) return { businessId, callerE164, recipientE164 };
+  if (parts.length === 4) return withBn({ businessId, callerE164, recipientE164 });
   if (parts[4] !== "bridge" && parts[4] !== "caller_rule" && parts[4] !== "cue") return null;
   if (parts.length === 5) {
-    return {
+    return withBn({
       businessId,
       callerE164,
       recipientE164,
       kind: parts[4] as "bridge" | "caller_rule" | "cue"
-    };
+    });
   }
   if (parts[4] !== "cue") return null;
   const aLegCallControlId = parts.slice(5).join(":");
   if (!aLegCallControlId) return null;
-  return {
+  return withBn({
     businessId,
     callerE164,
     recipientE164,
     kind: "cue",
     aLegCallControlId
-  };
+  });
 }
 
 /** Trim to a comparable E.164 (nullish → ""). */

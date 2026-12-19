@@ -33,8 +33,9 @@
  * already in the config. A heading that does not mark a brand is unbranded
  * and always included.
  *
- * Only `filterBrandSections`, `toBrandIdentity`, and
- * `BRAND_POLICY_GUARD_LINE` are exported: the rest of this module is an
+ * Only `filterBrandSections`, `toBrandIdentity`,
+ * `BRAND_POLICY_GUARD_LINE`, and `brandInjectionScopingLine` are
+ * exported: the rest of this module is an
  * implementation detail, and the repo's knip-exports ratchet fails CI on
  * any new export whose only caller is a test (see
  * scripts/knip-exports-ratchet.mjs).
@@ -283,4 +284,16 @@ export function findUnbrandedPersonaNames(md: string, personaNames: string[]): s
     }
   }
   return found;
+}
+
+/**
+ * The scoping line a resolved brand's prompt block carries. It names
+ * the brand and states the facts in the prompt are that brand's facts
+ * for this conversation, so the model may use them for contract
+ * terms, prices, and trial offers instead of handing off under
+ * BRAND_POLICY_GUARD_LINE. Shared by the SMS brand injection and the
+ * voice vault scoping so both surfaces scope the model the same way.
+ */
+export function brandInjectionScopingLine(displayName: string): string {
+  return `The customer in this conversation is talking to ${displayName}. The brand facts below are ${displayName}'s facts for this conversation: use them when answering questions about ${displayName}'s contract terms, prices, or trial offers.`;
 }

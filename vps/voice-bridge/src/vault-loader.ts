@@ -23,6 +23,12 @@
 import { promises as fs } from "node:fs";
 import { join } from "node:path";
 import { KNOWLEDGE_WINS_LINE, memoryForPrompt } from "./knowledge-precedence.js";
+import {
+  BRAND_POLICY_GUARD_LINE,
+  brandInjectionScopingLine,
+  filterBrandSections,
+  type BrandIdentity
+} from "./brand-sections.js";
 
 export type VaultSnapshot = {
   soul: string;
@@ -35,12 +41,33 @@ export type VaultSnapshot = {
   totalChars: number;
   /** Files that actually had non-empty content after trimming. */
   presentFiles: Array<"soul" | "identity" | "memory" | "website" | "profile" | "documents">;
+  /**
+   * Brand scoping line for a resolved brand (active tenant only),
+   * rendered ahead of the vault sections so the model treats the
+   * facts below as that brand's facts for this call.
+   */
+  brandScopingLine?: string;
+  /**
+   * Brand guard line for an active tenant whose call resolved to no
+   * brand, rendered after the vault sections. Every brand-scoped
+   * section was dropped; policy facts are handed to the owner.
+   */
+  brandGuardLine?: string;
 };
 
 export type VaultLoaderOptions = {
   vaultPath?: string;
   maxPerFileChars?: number;
   maxTotalChars?: number;
+  /**
+   * Per-conversation brand separation. Only when true are vault files
+   * filtered to `brandIdentity` (null drops every brand-scoped
+   * section, fail-closed). Absent or false loads the vault exactly as
+   * before, byte for byte.
+   */
+  brandActive?: boolean;
+  /** The call's resolved brand, or null when none resolved. */
+  brandIdentity?: BrandIdentity | null;
 };
 
 const DEFAULT_MAX_PER_FILE_CHARS = 4_000;
@@ -88,10 +115,23 @@ export async function loadVaultForPrompt(
     presentFiles: []
   };
 
+  const brandActive = options.brandActive === true;
+  const brandIdentity = brandActive ? (options.brandIdentity ?? null) : null;
+  if (brandActive) {
+    if (brandIdentity) {
+      snapshot.brandScopingLine = brandInjectionScopingLine(brandIdentity.displayName);
+    } else {
+      snapshot.brandGuardLine = BRAND_POLICY_GUARD_LINE;
+    }
+  }
+
   for (const file of FILES) {
     try {
       const raw = await fs.readFile(join(vaultPath, file.name), "utf8");
-      const truncated = truncate(raw, maxPerFile, file.keep);
+      // Filter before truncation: another brand's text must never eat
+      // the cap and cut this brand's section away.
+      const scoped = brandActive ? filterBrandSections(raw, brandIdentity) : raw;
+      const truncated = truncate(scoped, maxPerFile, file.keep);
       if (truncated.length > 0) {
         snapshot[file.key] = truncated;
         snapshot.totalChars += truncated.length;
@@ -124,10 +164,11 @@ export async function loadVaultForPrompt(
 }
 
 export function composeVaultPromptSection(snapshot: VaultSnapshot): string {
-  if (snapshot.presentFiles.length === 0) return "";
+  if (snapshot.presentFiles.length === 0 && !snapshot.brandGuardLine) return "";
   const sections: string[] = [
     "Below is your business-specific knowledge. Treat it as the source of truth for anything specific to this business. Do not invent facts outside of it."
   ];
+  if (snapshot.brandScopingLine) sections.push(snapshot.brandScopingLine);
   if (snapshot.identity) {
     sections.push("=== identity.md (who the business is) ===", snapshot.identity);
   }
@@ -164,5 +205,6 @@ export function composeVaultPromptSection(snapshot: VaultSnapshot): string {
   if ((snapshot.identity.trim() || snapshot.soul.trim()) && snapshot.memory.trim()) {
     sections.push(KNOWLEDGE_WINS_LINE);
   }
+  if (snapshot.brandGuardLine) sections.push(snapshot.brandGuardLine);
   return sections.join("\n\n");
 }

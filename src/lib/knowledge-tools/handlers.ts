@@ -16,6 +16,15 @@ import {
   type GeminiUsage
 } from "@/lib/gemini-generate-content";
 import { meterGeminiSpendForBusiness } from "@/lib/billing/ai-spend-meter";
+import {
+  BRAND_POLICY_GUARD_LINE,
+  brandInjectionScopingLine,
+  filterBrandSections
+} from "@/lib/brand-sections";
+import {
+  filterDocumentsForBrand,
+  type BrandDocumentScope
+} from "@/lib/brand-documents";
 import { logger } from "@/lib/logger";
 
 /**
@@ -165,9 +174,25 @@ async function askGemini(
 export async function lookupBusinessKnowledge(
   businessId: string,
   question: string,
-  options: { audience?: DocumentAudienceView; callerE164?: string } = {}
+  options: {
+    audience?: DocumentAudienceView;
+    callerE164?: string;
+    /**
+     * Per-conversation brand scope (voice calls). Absent or inactive
+     * keeps the lookup byte-identical to the single-brand path. Active
+     * filters every vault document, the memory selection, and the
+     * document list to the call's brand, failing closed (all brand
+     * sections dropped, guard line added) when no brand resolved.
+     */
+    brandScope?: BrandDocumentScope;
+  } = {}
 ): Promise<KnowledgeToolResult> {
   const audience = options.audience ?? "clients";
+  const brandScope = options.brandScope;
+  const brandActive = brandScope?.active === true;
+  const brandIdentity = brandActive ? brandScope.identity : null;
+  const scoped = (md: string): string =>
+    brandActive ? filterBrandSections(md, brandIdentity) : md;
   const [config, business, documents] = await Promise.all([
     getBusinessConfig(businessId),
     getBusiness(businessId),
@@ -185,13 +210,23 @@ export async function lookupBusinessKnowledge(
   const graphMode = await resolveMemoryGraphMode(config?.memory_graph_mode);
 
   const parts: string[] = [];
-  if (business?.name) parts.push(`Business name: ${business.name}`);
-  if (config?.identity_md) parts.push(`# identity.md\n${config.identity_md}`);
+  // A resolved brand is the name this caller is talking to; the
+  // business name would frame the answer as the other brand.
+  const spokenName = brandIdentity ? brandIdentity.displayName : business?.name;
+  if (spokenName) parts.push(`Business name: ${spokenName}`);
+  if (brandActive && brandIdentity) {
+    parts.push(brandInjectionScopingLine(brandIdentity.displayName));
+  }
+  const identityMd = scoped(config?.identity_md ?? "");
+  if (identityMd) parts.push(`# identity.md\n${identityMd}`);
   // Structured business profile (hours/address/contact) rendered from the
   // businesses row, the canonical answer source for "when are you open?".
-  if (config?.profile_md) parts.push(`# profile.md\n${config.profile_md}`);
-  if (config?.soul_md) parts.push(`# soul.md\n${config.soul_md}`);
-  if (config?.website_md) parts.push(`# website.md\n${config.website_md}`);
+  const profileMd = scoped(config?.profile_md ?? "");
+  if (profileMd) parts.push(`# profile.md\n${profileMd}`);
+  const soulMd = scoped(config?.soul_md ?? "");
+  if (soulMd) parts.push(`# soul.md\n${soulMd}`);
+  const websiteMd = scoped(config?.website_md ?? "");
+  if (websiteMd) parts.push(`# website.md\n${websiteMd}`);
 
   // Memory knowledge graph (per-tenant rollout via memory_graph_mode):
   //   shadow, compute + log the graph context; the live answer path stays
@@ -210,7 +245,10 @@ export async function lookupBusinessKnowledge(
   // ledger so /admin/memory-graph can report TIME beside cost. Whole ms is
   // plenty of resolution against a multi-second Gemini answer.
   let graphRetrievalMs = 0;
-  if (graphMode === "shadow" || graphMode === "active") {
+  // Graph facts carry no brand marking, so they cannot be scoped to
+  // one brand; an active brand scope skips the graph entirely rather
+  // than risk quoting the other brand's facts.
+  if (!brandActive && (graphMode === "shadow" || graphMode === "active")) {
     const graphBudget = Math.max(
       0,
       Math.min(
@@ -243,12 +281,12 @@ export async function lookupBusinessKnowledge(
   );
   const memoryStarted = performance.now();
   const memorySelection = selectMemoryForQuestion(
-    config?.memory_md ?? "",
-    config?.memory_archive_md ?? "",
+    scoped(config?.memory_md ?? ""),
+    scoped(config?.memory_archive_md ?? ""),
     question,
     memoryBudget,
-    config?.identity_md ?? "",
-    config?.soul_md ?? ""
+    identityMd,
+    soulMd
   );
   const memoryRetrievalMs = Math.round(performance.now() - memoryStarted);
   if (memorySelection.context) {
@@ -274,13 +312,31 @@ export async function lookupBusinessKnowledge(
   // full contents into whatever budget the vault left over; mention the
   // rest by title+summary. Expired and wrong-audience docs are excluded by
   // selectDocumentsForQuestion.
+  // Active tenant, no brand resolved: every brand section above was
+  // dropped, and the guard line tells the answering model to hand
+  // policy questions to the owner instead of stating them from memory.
+  // Its space is reserved up front (document budget and final slice)
+  // so a full vault can never truncate it off the end.
+  const guardLine = brandActive && !brandIdentity ? BRAND_POLICY_GUARD_LINE : null;
+  const guardReserve = guardLine ? guardLine.length + 2 : 0;
   const vaultContext = parts.join("\n\n");
-  const docBudget = Math.max(0, PROMPT_MAX_CONTEXT_CHARS - vaultContext.length);
-  const selection = selectDocumentsForQuestion(documents, question, audience, docBudget);
+  const docBudget = Math.max(
+    0,
+    PROMPT_MAX_CONTEXT_CHARS - vaultContext.length - guardReserve
+  );
+  const scopedDocuments = brandActive
+    ? filterDocumentsForBrand(documents, brandScope)
+    : documents;
+  const selection = selectDocumentsForQuestion(scopedDocuments, question, audience, docBudget);
   const documentsContext = renderDocumentsContext(selection);
   if (documentsContext) parts.push(documentsContext);
 
-  const context = parts.join("\n\n").slice(0, PROMPT_MAX_CONTEXT_CHARS);
+  const body = parts.join("\n\n");
+  const context = guardLine
+    ? [body.slice(0, PROMPT_MAX_CONTEXT_CHARS - guardReserve), guardLine]
+        .filter(Boolean)
+        .join("\n\n")
+    : body.slice(0, PROMPT_MAX_CONTEXT_CHARS);
   if (!context.trim()) {
     return { ok: false, detail: "knowledge_empty" };
   }
@@ -302,7 +358,10 @@ export async function lookupBusinessKnowledge(
     // shadow AND active tenants, the comparison must keep accumulating
     // after a flip. Never fatal: a ledger write failure can't break a
     // lookup the caller is waiting on.
-    if (graphMode === "shadow" || graphMode === "active") {
+    // Graph facts carry no brand marking, so they cannot be scoped to
+    // one brand; an active brand scope skips the graph entirely rather
+    // than risk quoting the other brand's facts.
+    if (!brandActive && (graphMode === "shadow" || graphMode === "active")) {
       try {
         await recordKgRetrievalEvent({
           business_id: businessId,

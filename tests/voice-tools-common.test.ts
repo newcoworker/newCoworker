@@ -45,11 +45,21 @@ describe("voiceToolEnvelopeSchema", () => {
       businessId,
       callControlId: "cc_1",
       callerE164: "+15555550100",
+      businessNumberE164: "+15550001002",
+      direction: "outbound",
       args: { foo: 1 }
     });
     expect(parsed.callControlId).toBe("cc_1");
     expect(parsed.callerE164).toBe("+15555550100");
+    expect(parsed.businessNumberE164).toBe("+15550001002");
+    expect(parsed.direction).toBe("outbound");
     expect(parsed.args).toEqual({ foo: 1 });
+    // Direction is bridge-supplied call metadata, never free text: an
+    // older bridge omits it, anything else is rejected.
+    expect(voiceToolEnvelopeSchema.parse({ businessId }).direction).toBeUndefined();
+    expect(() =>
+      voiceToolEnvelopeSchema.parse({ businessId, direction: "sideways" })
+    ).toThrow();
   });
 });
 

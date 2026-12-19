@@ -64,6 +64,36 @@ describe("warm_transfer_notify client_state", () => {
     });
   });
 
+  it("round-trips the dialed business number as a trailing bn segment", () => {
+    for (const extra of [
+      {},
+      { kind: "bridge" as const },
+      { kind: "caller_rule" as const },
+      { kind: "cue" as const, aLegCallControlId: "v3:AbC123xyz" }
+    ]) {
+      const cs = encodeWtClientState({
+        businessId: BIZ,
+        callerE164: "+15550002001",
+        recipientE164: "+15550002002",
+        businessNumberE164: "+15550001002",
+        ...extra
+      });
+      expect(cs.endsWith(":bn:+15550001002")).toBe(true);
+      expect(parseWtClientState(cs)).toEqual({
+        businessId: BIZ,
+        callerE164: "+15550002001",
+        recipientE164: "+15550002002",
+        businessNumberE164: "+15550001002",
+        ...extra
+      });
+    }
+    // A malformed bn tail is not a business number; the leg still parses
+    // only when the rest of the state is well formed without it.
+    expect(
+      parseWtClientState(`wt:${BIZ}:+15550002001:+15550002002:bn:not-a-number`)
+    ).toBeNull();
+  });
+
   it("round-trips a bridge receptionist leg (fifth :bridge segment)", () => {
     const cs = encodeWtClientState({
       businessId: BIZ,

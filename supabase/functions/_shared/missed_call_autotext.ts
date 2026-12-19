@@ -27,6 +27,11 @@ import { smsTextUnits } from "./sms_text_units.ts";
 import { smsDestinationCountry, smsDestinationMultiplier } from "./sms_destination_rates.ts";
 import { resolveInternationalFrom } from "./sms_international_gateway.ts";
 import { isContactDoNotContact } from "./do_not_contact.ts";
+import { parseBrandConfig } from "./brand_config.ts";
+import {
+  resolveEdgeVoiceBrand,
+  type VoiceBrandSupabase
+} from "./voice_brand.ts";
 
 type Row = { data: unknown; error: { message: string } | null };
 
@@ -75,11 +80,22 @@ export function missedCallAutotextTierAllowed(tier: string | null | undefined): 
   return tier === "standard" || tier === "enterprise";
 }
 
-/** Follow-up copy; keeps under one SMS segment-ish and invites a reply. */
-export function buildMissedCallAutotextMessage(businessName: string | null | undefined): string {
+/**
+ * Follow-up copy; keeps under one SMS segment-ish and invites a reply.
+ * A resolved brand passes its display name as `businessName` and its
+ * booking page as `bookingUrl`; both absent keeps the original copy
+ * byte-identical.
+ */
+export function buildMissedCallAutotextMessage(
+  businessName: string | null | undefined,
+  bookingUrl?: string | null
+): string {
   const name = (businessName ?? "").trim();
   const intro = name.length > 0 ? `Sorry we missed your call! This is ${name}.` : "Sorry we missed your call!";
-  return `${intro} Reply here and we'll help you by text.`;
+  const link = (bookingUrl ?? "").trim();
+  return link
+    ? `${intro} Reply here and we'll help you by text, or book here: ${link}`
+    : `${intro} Reply here and we'll help you by text.`;
 }
 
 export async function sendMissedCallAutotext(
@@ -93,6 +109,12 @@ export async function sendMissedCallAutotext(
     /** Env fallbacks (TELNYX_MESSAGING_PROFILE_ID / TELNYX_SMS_FROM_E164). */
     defaultMessagingProfileId: string;
     defaultFromE164: string;
+    /** The called DID, for per-conversation brand resolution. */
+    businessNumberE164?: string | null;
+    /** The missed call's id, for the session brand stamp read. */
+    callControlId?: string | null;
+    /** Public app origin (NEXT_PUBLIC_APP_URL) for the brand booking link. */
+    appOrigin?: string | null;
     fetchFn?: typeof fetch;
   }
 ): Promise<MissedCallAutotextOutcome> {
@@ -104,11 +126,15 @@ export async function sendMissedCallAutotext(
 
     const { data: bizData, error: bizErr } = await supabase
       .from("businesses")
-      .select("tier, name")
+      .select("tier, name, brand_config")
       .eq("id", opts.businessId)
       .maybeSingle();
     if (bizErr) return { status: "failed", reason: `business_lookup:${bizErr.message}` };
-    const biz = bizData as { tier?: string | null; name?: string | null } | null;
+    const biz = bizData as {
+      tier?: string | null;
+      name?: string | null;
+      brand_config?: unknown;
+    } | null;
     if (!missedCallAutotextTierAllowed(biz?.tier)) {
       return { status: "skipped", reason: "tier" };
     }
@@ -186,10 +212,30 @@ export async function sendMissedCallAutotext(
       return { status: "skipped", reason: "no_messaging" };
     }
 
-    // Customer-facing send → metered against the monthly SMS pool like every
-    // other outbound (see README "SMS hard stop" policy). Units computed on
-    // the exact body sent below.
-    const autotextBody = buildMissedCallAutotextMessage(biz?.name ?? null);
+    // Per-conversation brand separation: an active tenant's missed
+    // caller is texted as the brand they called, with that brand's
+    // booking link. Inactive or unresolved keeps the business name
+    // and the original copy. Resolution never throws. The real client
+    // carries the full query builder voice_brand reads through;
+    // AutotextSupabase above is the narrower shape this module needs.
+    const voiceBrand = await resolveEdgeVoiceBrand(
+      supabase as unknown as VoiceBrandSupabase,
+      {
+        businessId: opts.businessId,
+        config: parseBrandConfig(biz?.brand_config ?? null),
+        callerE164: caller,
+        businessNumberE164: opts.businessNumberE164 ?? null,
+        callControlId: opts.callControlId ?? null,
+        appOrigin: opts.appOrigin ?? null
+      }
+    );
+    // Customer-facing send, metered against the monthly SMS pool like
+    // every other outbound (see README "SMS hard stop" policy). Units
+    // are computed on the exact body sent below.
+    const autotextBody = buildMissedCallAutotextMessage(
+      voiceBrand?.displayName ?? biz?.name ?? null,
+      voiceBrand?.bookingUrl ?? null
+    );
     const autotextUnits =
       smsTextUnits(autotextBody) * smsDestinationMultiplier(smsDestinationCountry(caller));
     const { data: reserveRaw, error: reserveErr } = await supabase.rpc(

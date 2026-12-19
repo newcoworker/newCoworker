@@ -45,6 +45,10 @@ import { isDocumentExpired, parseExpirationInput, resolveDocumentReference } fro
 import { mintDocumentShare, type DocumentShareChannel } from "./share";
 import { mintSignatureRequest } from "./signing";
 import { rewriteDocumentContent } from "./ingest";
+import {
+  filterDocumentsForBrand,
+  type BrandDocumentScope
+} from "@/lib/brand-documents";
 
 export type DocumentToolSurface = "dashboard" | "sms" | "voice" | "webchat";
 
@@ -112,9 +116,21 @@ export type ShareDocumentArgs = {
 export async function shareDocumentTool(
   businessId: string,
   args: ShareDocumentArgs,
-  surface: DocumentToolSurface
+  surface: DocumentToolSurface,
+  opts: {
+    /**
+     * Per-conversation brand scope (voice calls). A document marked
+     * for another brand is filtered out before resolution, so it
+     * reads as not on file instead of confirming it exists. Absent or
+     * inactive shares exactly as before.
+     */
+    brandScope?: BrandDocumentScope;
+  } = {}
 ): Promise<DocumentToolResult> {
-  const docs = await listBusinessDocuments(businessId);
+  const allDocs = await listBusinessDocuments(businessId);
+  const docs = opts.brandScope
+    ? filterDocumentsForBrand(allDocs, opts.brandScope)
+    : allDocs;
   const resolved = resolveDocumentReference(docs, args.documentRef);
   if (!resolved.ok) {
     return {
@@ -213,7 +229,8 @@ export async function shareDocumentTool(
   let delivered: "sms" | "email" | "inline" = "inline";
   if (surface !== "webchat" && args.phone) {
     const business = await getBusiness(businessId);
-    const base = (args.message ?? "").trim() || `Here is "${title}"${business?.name ? ` from ${business.name}` : ""}`;
+    const senderName = opts.brandScope?.identity?.displayName ?? business?.name;
+    const base = (args.message ?? "").trim() || `Here is "${title}"${senderName ? ` from ${senderName}` : ""}`;
     const body = base.includes(minted.url) ? base : `${base}: ${minted.url}`;
     const config = await getTelnyxMessagingForBusiness(businessId, undefined, { resolveRcs: true });
     try {
@@ -228,8 +245,9 @@ export async function shareDocumentTool(
     }
   } else if (surface !== "webchat" && args.email) {
     const business = await getBusiness(businessId);
+    const senderName = opts.brandScope?.identity?.displayName ?? business?.name;
     const bodyText = [
-      (args.message ?? "").trim() || `Here is "${title}"${business?.name ? ` from ${business.name}` : ""}.`,
+      (args.message ?? "").trim() || `Here is "${title}"${senderName ? ` from ${senderName}` : ""}.`,
       "",
       minted.url,
       "",
