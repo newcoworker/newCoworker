@@ -12,6 +12,7 @@ import {
 } from "../supabase/functions/_shared/ai_flows/steps";
 import type { FlowStep } from "../supabase/functions/_shared/ai_flows/types";
 import { CLEVER_TAKEN_MARKERS } from "../supabase/functions/_shared/ai_flows/clever_accept_briefing";
+import { normalizeBrowseUrl } from "../supabase/functions/_shared/ai_flows/browse";
 import { smsQuietDecision } from "../supabase/functions/_shared/ai_flows/quiet_hours";
 
 describe("planStep: send_whatsapp", () => {
@@ -933,6 +934,89 @@ describe("planStep: browse_extract", () => {
       ok: false,
       error: 'browse_extract: urlVar "lead_url" is not set'
     });
+  });
+  it("plans a fixed url with no urlVar, even in a schedule-trigger scope", () => {
+    const fixed: FlowStep = {
+      id: "b",
+      type: "browse_extract",
+      url: "https://agents.listwithclever.com/today",
+      fields: [{ name: "seller_phone" }]
+    };
+    // A schedule trigger starts with no URL variable at all.
+    const scope: StepScope = { trigger: { url: null, windowText: "" }, vars: {} };
+    expect(planStep(fixed, scope)).toEqual({
+      ok: true,
+      action: {
+        kind: "browse",
+        url: "https://agents.listwithclever.com/today",
+        fields: [{ name: "seller_phone" }]
+      }
+    });
+  });
+  it("renders templates in a fixed url from vars", () => {
+    const fixed: FlowStep = {
+      id: "b",
+      type: "browse_extract",
+      url: "https://example.com/leads/{{vars.lead_id}}",
+      fields: [{ name: "seller_phone" }]
+    };
+    const r = planStep(fixed, { vars: { lead_id: "abc123" } });
+    expect(r.ok && r.action.kind === "browse" && r.action.url).toBe(
+      "https://example.com/leads/abc123"
+    );
+  });
+  it("urlVar wins over url when set; url is the fallback when the var is empty", () => {
+    const both: FlowStep = {
+      id: "b",
+      type: "browse_extract",
+      url: "https://example.com/today",
+      urlVar: "lead_url",
+      fields: [{ name: "seller_phone" }]
+    };
+    const fromVar = planStep(both, { vars: { lead_url: "https://rfrl.to/x" } });
+    expect(fromVar.ok && fromVar.action.kind === "browse" && fromVar.action.url).toBe(
+      "https://rfrl.to/x"
+    );
+    for (const vars of [{}, { lead_url: "" }, { lead_url: "   " }, { lead_url: 123 }]) {
+      const r = planStep(both, { vars });
+      expect(r.ok && r.action.kind === "browse" && r.action.url).toBe("https://example.com/today");
+    }
+  });
+  it("fails when a fixed url renders empty, and when neither url nor urlVar is set", () => {
+    const templated: FlowStep = {
+      id: "b",
+      type: "browse_extract",
+      url: "https://example.com/{{vars.lead_id}}",
+      fields: [{ name: "seller_phone" }]
+    };
+    // The literal origin survives rendering, so this plans; the worker's
+    // normalizeBrowseUrl is the backstop for a malformed resolved URL.
+    expect(planStep(templated, { vars: {} }).ok).toBe(true);
+    // A hand-edited definition whose url is only a template can render
+    // empty; that fails the step instead of browsing "".
+    const bare = { ...templated, url: "{{vars.lead_id}}" } as FlowStep;
+    expect(planStep(bare, { vars: {} })).toEqual({
+      ok: false,
+      error: "browse_extract: url rendered empty"
+    });
+    const neither = { id: "b", type: "browse_extract", fields: [{ name: "x" }] } as FlowStep;
+    expect(planStep(neither, { vars: {} })).toEqual({
+      ok: false,
+      error: "browse_extract: no url or urlVar configured"
+    });
+  });
+  it("a resolved fixed url on an unsafe host is still refused by normalizeBrowseUrl", () => {
+    const fixed: FlowStep = {
+      id: "b",
+      type: "browse_extract",
+      url: "http://169.254.169.254/latest/meta-data",
+      fields: [{ name: "seller_phone" }]
+    };
+    const r = planStep(fixed, { vars: {} });
+    expect(r.ok && r.action.kind === "browse").toBe(true);
+    if (r.ok && r.action.kind === "browse") {
+      expect(normalizeBrowseUrl(r.action.url)).toBeNull();
+    }
   });
   it("carries the screenshot flag into the browse action", () => {
     const withShot: FlowStep = {
@@ -2485,6 +2569,53 @@ describe("planStep: browse_action", () => {
       ok: false,
       error: 'browse_action: urlVar "lead_url" is not set'
     });
+  });
+  it("plans a fixed url with no urlVar, even in a schedule-trigger scope", () => {
+    const fixed: FlowStep = {
+      id: "sweep_today",
+      type: "browse_action",
+      url: "https://agents.listwithclever.com/today",
+      auth: { integrationLabel: "Clever" },
+      forEachLink: "#hub-tabpanel ol > li button.text-left",
+      actions: [{ kind: "click_text", target: "No change" }]
+    };
+    const scope: StepScope = { trigger: { url: null, windowText: "" }, vars: {} };
+    const r = planStep(fixed, scope);
+    expect(r.ok && r.action.kind === "browse_action" && r.action.url).toBe(
+      "https://agents.listwithclever.com/today"
+    );
+    expect(r.ok && r.action.kind === "browse_action" && r.action.forEachLink).toBe(
+      "#hub-tabpanel ol > li button.text-left"
+    );
+  });
+  it("urlVar wins over url when set; url is the fallback when the var is empty", () => {
+    const both: FlowStep = {
+      id: "u",
+      type: "browse_action",
+      url: "https://example.com/today",
+      urlVar: "lead_url",
+      actions: [{ kind: "click_text", target: "No change" }]
+    };
+    const fromVar = planStep(both, { vars: { lead_url: "https://rfrl.to/x" } });
+    expect(fromVar.ok && fromVar.action.kind === "browse_action" && fromVar.action.url).toBe(
+      "https://rfrl.to/x"
+    );
+    const fallback = planStep(both, { vars: { lead_url: "" } });
+    expect(fallback.ok && fallback.action.kind === "browse_action" && fallback.action.url).toBe(
+      "https://example.com/today"
+    );
+  });
+  it("renders templates in a fixed url from vars", () => {
+    const fixed: FlowStep = {
+      id: "u",
+      type: "browse_action",
+      url: "https://example.com/leads/{{vars.lead_id}}",
+      actions: [{ kind: "click_text", target: "No change" }]
+    };
+    const r = planStep(fixed, { vars: { lead_id: "abc123" } });
+    expect(r.ok && r.action.kind === "browse_action" && r.action.url).toBe(
+      "https://example.com/leads/abc123"
+    );
   });
   it("fails when no actions are configured", () => {
     expect(planStep({ ...base, actions: [] }, { vars: { lead_url: "https://rfrl.to/x" } })).toEqual({

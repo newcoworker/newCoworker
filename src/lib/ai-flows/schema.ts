@@ -782,6 +782,43 @@ const browseAuthSchema = z.object({
     .optional()
 });
 
+/**
+ * A browse step's fixed page URL: a literal http(s) URL that may carry
+ * {{vars.*}} / {{now.*}} templates in its path or query, rendered at plan
+ * time. The origin must be literal (a url that is only a template is what
+ * urlVar is for), and a url with no template must parse as an absolute URL.
+ * The resolved URL still passes the worker's normalizeBrowseUrl SSRF check
+ * before anything is fetched, exactly like a urlVar value.
+ */
+const browseUrlSchema = z
+  .string()
+  .min(1)
+  .max(2000)
+  .refine(
+    (url) => {
+      const scheme = /^https?:\/\//i.exec(url);
+      if (!scheme) return false;
+      // The authority (host, optional port/userinfo) is everything up to the
+      // first path/query/fragment delimiter, and it must be literal: a
+      // template there would let a var pick the origin this step's stored
+      // credentials are sent to. Templates may only fill what follows.
+      const rest = url.slice(scheme[0].length);
+      const authorityEnd = rest.search(/[/?#]/);
+      const authority = authorityEnd === -1 ? rest : rest.slice(0, authorityEnd);
+      if (!authority || authority.includes("{{")) return false;
+      try {
+        // Parse with path/query/fragment templates stubbed out, so a broken
+        // literal origin (bad host, out-of-range port) is rejected at author
+        // time exactly like a template-free url.
+        new URL(url.replace(/\{\{[^}]*\}\}/g, "x"));
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    { message: "url must be an absolute http(s) URL (templates may fill its path or query)" }
+  );
+
 const stepId = z.string().min(1).max(60);
 
 /**
@@ -995,7 +1032,13 @@ const nonBranchStepMembers = [
     .object({
       id: stepId,
       type: z.literal("browse_extract"),
-      urlVar: varName,
+      // The page to open: a fixed url, a urlVar an earlier step produced, or
+      // both (urlVar wins when set, url is the fallback). At least one is
+      // required (refined below). A url-only step needs no earlier URL
+      // producer, which is what lets a schedule-triggered sweep open a fixed
+      // portal page.
+      url: browseUrlSchema.optional(),
+      urlVar: varName.optional(),
       // Either pull structured text fields, capture link hrefs by button text,
       // or both; but the step must do at least one (refined below).
       fields: z.array(extractFieldSchema).min(1).max(MAX_EXTRACT_FIELDS).optional(),
@@ -1056,6 +1099,9 @@ const nonBranchStepMembers = [
     })
     .refine((s) => (s.fields?.length ?? 0) > 0 || (s.extractLinks?.length ?? 0) > 0, {
       message: "browse_extract needs at least one of fields or extractLinks"
+    })
+    .refine((s) => s.url !== undefined || s.urlVar !== undefined, {
+      message: "browse_extract needs a url or a urlVar"
     }),
   // Browser-free sibling of browse_extract: pull the same structured fields out
   // of the inbound message text ({{trigger.windowText}}) instead of a fetched
@@ -2089,87 +2135,97 @@ const nonBranchStepMembers = [
     saveAs: varName.optional(),
     when: whenSchema.optional()
   }),
-  z.object({
-    id: stepId,
-    type: z.literal("browse_action"),
-    urlVar: varName,
-    auth: browseAuthSchema.optional(),
-    actions: z.array(browseActionItemSchema).min(1).max(15),
-    // Optional same-pass extraction: pull these fields from the page text AFTER
-    // the actions run (e.g. accept a lead then read its name/phone/email in one
-    // credentialed session). Produces {{vars.<field>}} like browse_extract.
-    fields: z.array(extractFieldSchema).min(1).max(MAX_EXTRACT_FIELDS).optional(),
-    screenshot: z.boolean().optional(),
-    // Persist this step's final URL keyed by the (normalized) phone in this var,
-    // so a later run for the same person can recall it via a recall_url step.
-    rememberUrlKeyedByVar: varName.optional(),
-    // Loop-over-list: a CSS selector for link rows on the urlVar page. The render
-    // service visits each match's href and runs `actions` on every one. Per-item,
-    // so it's incompatible with fields/screenshot/rememberUrlKeyedByVar (enforced
-    // in validateDefinitionSemantics).
-    forEachLink: z.string().min(1).max(200).optional(),
-    // Restrict the forEachLink loop to rows whose text contains one of the names
-    // in this earlier-produced var (split on commas/newlines/semicolons). Only
-    // valid alongside forEachLink (enforced in validateDefinitionSemantics).
-    forEachLinkMatchVar: varName.optional(),
-    // Pre-loop actions for a forEachLink sweep: run once on the landing page,
-    // after it settles and before the list is collected (e.g. click_text
-    // "This week" to reveal the tab holding the rows). Only valid alongside
-    // forEachLink (enforced in validateDefinitionSemantics).
-    forEachSetupActions: z.array(browseActionItemSchema).min(1).max(15).optional(),
-    // Terminal-state guard: when an action fails AND the page contains this
-    // marker text (case-insensitive), the goal is already met (e.g. a lead
-    // another agent already claimed) so the run ENDS gracefully; the step is
-    // recorded "skipped" and the run finishes as done; instead of failing.
-    skipWhenText: markerTextSchema.optional(),
-    // Already-satisfied guard. Same trigger as skipWhenText (an action failed
-    // and the failure page carries this marker) but the OPPOSITE conclusion
-    // about the rest of the run:
-    //   skipWhenText     "there is nothing left to do ANYWHERE" -> run ends
-    //   continueWhenText "THIS STEP's goal is met, later steps still matter"
-    //                    -> step recorded "skipped", run CARRIES ON
-    // The distinction is not academic. A lead-accept step whose wizard finished
-    // but whose last click timed out has already accepted the lead: ending the
-    // run there loses the filing, the owner email and the teammate hand-off for
-    // a lead we now own (Amy / Clever, Aug 4 2026). Pointing this at a fragment
-    // of the post-accept confirmation also makes such a step idempotent, so the
-    // flow can be safely re-run for the same lead.
-    // skipWhenText is evaluated FIRST and wins when both markers match.
-    continueWhenText: markerTextSchema.optional(),
-    // Soft-fail: when an action fails with "no matching control on the page"
-    // AFTER the render service's appear wait, skip this step and keep the rest
-    // of the run going. Distinct from continueWhenText, which needs a success
-    // phrase on the failure page. HomeLight's post-claim "Call me again" is
-    // the case: the overlay / a broken page / a copy change leaves no button
-    // and no "We're calling you", and dead-lettering there drops seller intro
-    // and the late ladder. Not the same as optional click_text: that would
-    // skip before waiting, which is the hydration-lag bug CLICK_TEXT_APPEAR_MS
-    // exists to stop. This flag is consulted only after that wait, and only
-    // for the missing-control error (other failures stay loud).
-    continueWhenMissingControl: z.boolean().optional(),
-    // Optional var written as "missing" when continueWhenMissingControl fires,
-    // so a later when can skip the follow-up wait or text the owner. Only
-    // valid alongside the flag (validateDefinitionSemantics).
-    missingControlSaveAs: varName.optional(),
-    // Postcondition: after every action completed, the page's VISIBLE text must
-    // show this marker (case-insensitive) within the render service's expect
-    // window, or the step fails exactly like an action failure (failure shots,
-    // then skipWhenText/continueWhenText classification). Exists because a
-    // dispatched click is not an applied click: on 2026-08-16 Amy's HomeLight
-    // claim button was really clicked (actionsCompleted: 1) and HomeLight's
-    // backend never registered the claim; the page state ("We're calling you
-    // at") is the only honest signal the action DID something. Incompatible
-    // with forEachLink (no single after-page in a loop; enforced in
-    // validateDefinitionSemantics).
-    expectText: z.string().min(1).max(200).optional(),
-    // Blank-parse guard: when EVERY named field is blank (or "none") after the
-    // extraction is merged into the run vars, the step fails and the owner and
-    // team are paged with the lead link, instead of the flow working a lead
-    // with no name, phone, email or address. Each name must be one of this
-    // step's `fields` (validateDefinitionSemantics).
-    failWhenBlank: z.array(varName).min(1).max(10).optional(),
-    when: whenSchema.optional()
-  }),
+  z
+    .object({
+      id: stepId,
+      type: z.literal("browse_action"),
+      // The page to open: a fixed url, a urlVar an earlier step produced, or
+      // both (urlVar wins when set, url is the fallback). At least one is
+      // required (refined below). A url-only step needs no earlier URL
+      // producer, which is what lets a schedule-triggered sweep open a fixed
+      // portal page.
+      url: browseUrlSchema.optional(),
+      urlVar: varName.optional(),
+      auth: browseAuthSchema.optional(),
+      actions: z.array(browseActionItemSchema).min(1).max(15),
+      // Optional same-pass extraction: pull these fields from the page text AFTER
+      // the actions run (e.g. accept a lead then read its name/phone/email in one
+      // credentialed session). Produces {{vars.<field>}} like browse_extract.
+      fields: z.array(extractFieldSchema).min(1).max(MAX_EXTRACT_FIELDS).optional(),
+      screenshot: z.boolean().optional(),
+      // Persist this step's final URL keyed by the (normalized) phone in this var,
+      // so a later run for the same person can recall it via a recall_url step.
+      rememberUrlKeyedByVar: varName.optional(),
+      // Loop-over-list: a CSS selector for link rows on the landing page. The render
+      // service visits each match's href and runs `actions` on every one. Per-item,
+      // so it's incompatible with fields/screenshot/rememberUrlKeyedByVar (enforced
+      // in validateDefinitionSemantics).
+      forEachLink: z.string().min(1).max(200).optional(),
+      // Restrict the forEachLink loop to rows whose text contains one of the names
+      // in this earlier-produced var (split on commas/newlines/semicolons). Only
+      // valid alongside forEachLink (enforced in validateDefinitionSemantics).
+      forEachLinkMatchVar: varName.optional(),
+      // Pre-loop actions for a forEachLink sweep: run once on the landing page,
+      // after it settles and before the list is collected (e.g. click_text
+      // "This week" to reveal the tab holding the rows). Only valid alongside
+      // forEachLink (enforced in validateDefinitionSemantics).
+      forEachSetupActions: z.array(browseActionItemSchema).min(1).max(15).optional(),
+      // Terminal-state guard: when an action fails AND the page contains this
+      // marker text (case-insensitive), the goal is already met (e.g. a lead
+      // another agent already claimed) so the run ENDS gracefully; the step is
+      // recorded "skipped" and the run finishes as done; instead of failing.
+      skipWhenText: markerTextSchema.optional(),
+      // Already-satisfied guard. Same trigger as skipWhenText (an action failed
+      // and the failure page carries this marker) but the OPPOSITE conclusion
+      // about the rest of the run:
+      //   skipWhenText     "there is nothing left to do ANYWHERE" -> run ends
+      //   continueWhenText "THIS STEP's goal is met, later steps still matter"
+      //                    -> step recorded "skipped", run CARRIES ON
+      // The distinction is not academic. A lead-accept step whose wizard finished
+      // but whose last click timed out has already accepted the lead: ending the
+      // run there loses the filing, the owner email and the teammate hand-off for
+      // a lead we now own (Amy / Clever, Aug 4 2026). Pointing this at a fragment
+      // of the post-accept confirmation also makes such a step idempotent, so the
+      // flow can be safely re-run for the same lead.
+      // skipWhenText is evaluated FIRST and wins when both markers match.
+      continueWhenText: markerTextSchema.optional(),
+      // Soft-fail: when an action fails with "no matching control on the page"
+      // AFTER the render service's appear wait, skip this step and keep the rest
+      // of the run going. Distinct from continueWhenText, which needs a success
+      // phrase on the failure page. HomeLight's post-claim "Call me again" is
+      // the case: the overlay / a broken page / a copy change leaves no button
+      // and no "We're calling you", and dead-lettering there drops seller intro
+      // and the late ladder. Not the same as optional click_text: that would
+      // skip before waiting, which is the hydration-lag bug CLICK_TEXT_APPEAR_MS
+      // exists to stop. This flag is consulted only after that wait, and only
+      // for the missing-control error (other failures stay loud).
+      continueWhenMissingControl: z.boolean().optional(),
+      // Optional var written as "missing" when continueWhenMissingControl fires,
+      // so a later when can skip the follow-up wait or text the owner. Only
+      // valid alongside the flag (validateDefinitionSemantics).
+      missingControlSaveAs: varName.optional(),
+      // Postcondition: after every action completed, the page's VISIBLE text must
+      // show this marker (case-insensitive) within the render service's expect
+      // window, or the step fails exactly like an action failure (failure shots,
+      // then skipWhenText/continueWhenText classification). Exists because a
+      // dispatched click is not an applied click: on 2026-08-16 Amy's HomeLight
+      // claim button was really clicked (actionsCompleted: 1) and HomeLight's
+      // backend never registered the claim; the page state ("We're calling you
+      // at") is the only honest signal the action DID something. Incompatible
+      // with forEachLink (no single after-page in a loop; enforced in
+      // validateDefinitionSemantics).
+      expectText: z.string().min(1).max(200).optional(),
+      // Blank-parse guard: when EVERY named field is blank (or "none") after the
+      // extraction is merged into the run vars, the step fails and the owner and
+      // team are paged with the lead link, instead of the flow working a lead
+      // with no name, phone, email or address. Each name must be one of this
+      // step's `fields` (validateDefinitionSemantics).
+      failWhenBlank: z.array(varName).min(1).max(10).optional(),
+      when: whenSchema.optional()
+    })
+    .refine((s) => s.url !== undefined || s.urlVar !== undefined, {
+      message: "browse_action needs a url or a urlVar"
+    }),
   // Recall a URL a PRIOR run persisted (browse_action.rememberUrlKeyedByVar) for
   // the same person into {{vars.<saveAs>}}. Keys come from the inbound group
   // participants and/or vars naming phone numbers. Saves "" on a miss.
@@ -2851,6 +2907,9 @@ function templateStringsForStep(step: FlowStep): string[] {
       // action's target/valueTemplate must fail at author time, not at
       // runtime when the loop's pre-loop actions run.
       return [
+        // A fixed url may carry {{vars.*}} / {{now.*}} in its path or query;
+        // it renders at plan time, so its refs need the same scope check.
+        step.url ?? "",
         ...step.actions.flatMap((a) => [
           a.valueTemplate ?? "",
           a.target.includes("{{") ? a.target : ""
@@ -2932,10 +2991,13 @@ function templateStringsForStep(step: FlowStep): string[] {
     // upsertKeyField/contactPhoneVar are ids and var NAMES, not templates.
     case "add_table_row":
       return Object.values(step.values);
+    // A fixed url may carry {{vars.*}} / {{now.*}} in its path or query; it
+    // renders at plan time, so its refs need the same scope check.
+    case "browse_extract":
+      return [step.url ?? ""];
     // wait_for_call carries a literal partner E.164 and var NAMES, no templates.
     case "wait_for_call":
     case "extract_url":
-    case "browse_extract":
     case "extract_text":
     case "recall_url":
     case "upsert_customer":
@@ -3207,7 +3269,7 @@ export function validateVoiceFlow(def: AiFlowDefinition): string[] {
  *   - step ids are unique;
  *   - every `{{vars.x}}` a step references was produced by an EARLIER step;
  *   - every `{{trigger.x}}` references a real trigger-scope key;
- *   - a `browse_extract.urlVar` is in scope (produced earlier);
+ *   - a browse step's `urlVar` (when set) is in scope (produced earlier);
  *   - any other template scope is unknown → error.
  * Returns a (possibly empty) list of human-readable issues.
  */
@@ -3387,7 +3449,11 @@ export function validateDefinitionSemantics(def: AiFlowDefinition): string[] {
       }
     }
 
-    if ((step.type === "browse_extract" || step.type === "browse_action") && !vars.has(step.urlVar)) {
+    if (
+      (step.type === "browse_extract" || step.type === "browse_action") &&
+      step.urlVar &&
+      !vars.has(step.urlVar)
+    ) {
       issues.push(`Step "${step.id}" browses urlVar "${step.urlVar}" which no earlier step produces.`);
     }
 
@@ -4337,6 +4403,14 @@ function mendStepForIssue(step: Record<string, unknown>, issue: string): boolean
   // what the owner wants, send it without the image.
   if (/attaches an image from/.test(issue)) {
     delete step.mediaUrlVar;
+    return true;
+  }
+  // A browse step whose urlVar no earlier step produces but which also
+  // carries a fixed url: strip the optional urlVar and keep the step
+  // browsing the fixed page. A urlVar-only step has nothing to fall back
+  // to, so it is dropped.
+  if (/browses urlVar/.test(issue) && typeof step.url === "string" && step.url) {
+    delete step.urlVar;
     return true;
   }
   // A generate_image whose source-image template references an unproduced

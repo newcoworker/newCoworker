@@ -578,7 +578,16 @@ export type FlowStep =
   | {
       id: string;
       type: "browse_extract";
-      urlVar: string;
+      /**
+       * Fixed page URL (literal http(s), may carry {{vars.*}} / {{now.*}}
+       * templates rendered at plan time). At least one of url/urlVar is set
+       * (authoring schema); urlVar wins when it resolves non-empty, url is
+       * the fallback. A url-only step needs no earlier URL producer, so a
+       * schedule-triggered flow can open a fixed portal page.
+       */
+      url?: string;
+      /** Var holding the page URL, produced by an earlier step. */
+      urlVar?: string;
       /** Structured text fields (Gemini extraction). Optional when only capturing links. */
       fields?: ExtractField[];
       /**
@@ -1267,8 +1276,16 @@ export type FlowStep =
   | {
       id: string;
       type: "browse_action";
+      /**
+       * Fixed page URL (literal http(s), may carry {{vars.*}} / {{now.*}}
+       * templates rendered at plan time). At least one of url/urlVar is set
+       * (authoring schema); urlVar wins when it resolves non-empty, url is
+       * the fallback. A url-only step needs no earlier URL producer, so a
+       * schedule-triggered flow can open a fixed portal page.
+       */
+      url?: string;
       /** Var holding the page URL (usually the same lead URL a browse used). */
-      urlVar: string;
+      urlVar?: string;
       /** Credentialed session config (required for login-gated pages). */
       auth?: BrowseAuth;
       /** UI actions performed in order; the FIRST failure fails the step. */
@@ -1290,7 +1307,7 @@ export type FlowStep =
        */
       rememberUrlKeyedByVar?: string;
       /**
-       * Loop-over-list: a CSS selector for link rows on the urlVar page. The
+       * Loop-over-list: a CSS selector for link rows on the landing page. The
        * render service collects each match's href and runs `actions` on every
        * one in turn (e.g. apply a status update to every "Needs Action" lead).
        * Incompatible with fields/screenshot/rememberUrlKeyedByVar (per-item, not
