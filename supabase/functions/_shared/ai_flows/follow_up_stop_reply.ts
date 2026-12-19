@@ -63,15 +63,67 @@ export function parseFollowUpStopReply(text: string): string | null {
 }
 
 /**
- * Rows fetched for the named-contact lookup, one past the old 100 cap.
- * The lookup is a superset of every possible name match (each typed token
- * as a substring), so uniqueness is only sound when the fetch comes back
- * under this limit. At the limit the set may be truncated: a common first
+ * Rows fetched per pattern set for the named-contact lookup, one past the
+ * old 100 cap. The pattern sets are a superset of every possible name
+ * match, so uniqueness is only sound when every fetch comes back under
+ * this limit. At the limit a set may be truncated: a common first
  * name can look unique while another match sits outside the window, and
  * stopping the wrong lead cancels their runs and scheduled texts. The
  * caller must refuse and ask for a more specific name instead.
  */
 export const FOLLOW_UP_STOP_LOOKUP_LIMIT = 101;
+
+function escapeIlike(value: string): string {
+  return value.replace(/[%_\\]/g, "\\$&");
+}
+
+/**
+ * Ilike pattern sets for the named-contact lookup, one query per set.
+ *
+ * The name matcher (leadNamesMatch) accepts initials and accent-folded
+ * names, so a plain every-token substring query is NOT a superset of its
+ * matches: "John S." never substring-matches the stored "John Smith", and
+ * that older contact was excluded, letting a different contact be stopped
+ * as if unique. Each set below covers one shape a match can take, and the
+ * caller unions them before filtering with the matcher:
+ * - every full typed token as a substring (initials dropped, so a typed
+ *   initial still fetches the full stored name);
+ * - each full token replaced by its stored-initial forms ("John Smith"
+ *   also fetches "John S.", "John S", "J. Smith");
+ * - every full token truncated to two letters, so accent or punctuation
+ *   differences later in a token ("Jose Garcia" vs the accented stored
+ *   form) still fetch.
+ * Initials-only typing has no anchor token: one unfiltered set, and the
+ * truncation guard decides whether uniqueness is sound.
+ */
+export function followUpStopLookupPatternSets(name: string): string[][] {
+  const tokens = name
+    .split(/\s+/)
+    .map((token) => token.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, ""))
+    .filter(Boolean);
+  const full = tokens.filter((token) => token.length > 1);
+  if (full.length === 0) return [[]];
+  const substring = (token: string) => `%${escapeIlike(token)}%`;
+  const sets: string[][] = [full.map(substring)];
+  full.forEach((token, index) => {
+    const initial = escapeIlike(token[0]!);
+    const others = full.filter((_, i) => i !== index).map(substring);
+    for (const form of [
+      `% ${initial}.%`,
+      `% ${initial} %`,
+      `% ${initial}`,
+      `${initial}. %`,
+      `${initial} %`
+    ]) {
+      sets.push([...others, form]);
+    }
+  });
+  const truncated = full.map((token) => substring(token.slice(0, 2)));
+  if (truncated.some((pattern, i) => pattern !== sets[0]![i])) {
+    sets.push(truncated);
+  }
+  return sets;
+}
 
 export function followUpStopLookupTruncated(rowCount: number): boolean {
   return rowCount >= FOLLOW_UP_STOP_LOOKUP_LIMIT;

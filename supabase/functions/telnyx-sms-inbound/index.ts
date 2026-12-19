@@ -109,6 +109,7 @@ import {
 } from "../_shared/ai_flows/follow_up_reply.ts";
 import {
   FOLLOW_UP_STOP_LOOKUP_LIMIT,
+  followUpStopLookupPatternSets,
   followUpStopLookupTruncated,
   followUpStopTruncatedText,
   handleFollowUpStopReply,
@@ -2960,27 +2961,27 @@ async function tryFollowUpStop(args: FollowUpTagArgs): Promise<Response | null> 
     });
   };
 
-  // Every typed token as a substring filter: the fetched set is then a
-  // superset of every contact the name matcher could pick, so a unique
-  // match in a complete fetch is really unique. A fetch that hits the
-  // limit may be truncated and must not decide uniqueness.
-  const nameTokens = name
-    .split(/\s+/)
-    .filter(Boolean)
-    .map((token) => token.replace(/[%_\\]/g, "\\$&"));
+  // One query per ilike pattern set: their union is a superset of every
+  // contact the name matcher could pick (initials and accent-folded names
+  // included), so a unique match in a complete fetch is really unique. A
+  // fetch that hits the limit may be truncated and must not decide
+  // uniqueness.
   const select =
     "id, display_name, customer_e164, email, tags, type, never_auto_follow_up, updated_at";
-  let namedQuery = supabase
-    .from("contacts")
-    .select(select)
-    .eq("business_id", businessId);
-  for (const token of nameTokens) {
-    namedQuery = namedQuery.ilike("display_name", `%${token}%`);
-  }
-  const [namedRes, recentRes] = await Promise.all([
-    namedQuery
+  const namedQueries = followUpStopLookupPatternSets(name).map((patterns) => {
+    let query = supabase
+      .from("contacts")
+      .select(select)
+      .eq("business_id", businessId);
+    for (const pattern of patterns) {
+      query = query.ilike("display_name", pattern);
+    }
+    return query
       .order("updated_at", { ascending: false })
-      .limit(FOLLOW_UP_STOP_LOOKUP_LIMIT),
+      .limit(FOLLOW_UP_STOP_LOOKUP_LIMIT);
+  });
+  const [namedResults, recentRes] = await Promise.all([
+    Promise.all(namedQueries),
     supabase
       .from("contacts")
       .select(select)
@@ -2988,16 +2989,20 @@ async function tryFollowUpStop(args: FollowUpTagArgs): Promise<Response | null> 
       .order("updated_at", { ascending: false })
       .limit(FOLLOW_UP_CANDIDATE_SCAN)
   ]);
-  if (namedRes.error || recentRes.error) {
-    console.error("follow-up stop candidate lookup", namedRes.error ?? recentRes.error);
+  const namedError = namedResults.find((res) => res.error)?.error;
+  if (namedError || recentRes.error) {
+    console.error("follow-up stop candidate lookup", namedError ?? recentRes.error);
     return await ack(
       "Could not look up that lead just now, so nothing was stopped. Please try again.",
       "fu-stop-lookup-error"
     );
   }
-  if (followUpStopLookupTruncated((namedRes.data ?? []).length)) {
+  if (
+    namedResults.some((res) => followUpStopLookupTruncated((res.data ?? []).length))
+  ) {
     return await ack(followUpStopTruncatedText(name), "fu-stop-truncated");
   }
+  const namedRows = namedResults.flatMap((res) => res.data ?? []);
   const staff = await loadStaffMatcher(supabase, businessId);
   if (staff.readFailed) {
     return await ack(
@@ -3006,7 +3011,7 @@ async function tryFollowUpStop(args: FollowUpTagArgs): Promise<Response | null> 
     );
   }
   const byId = new Map<string, Record<string, unknown>>();
-  for (const row of [...(namedRes.data ?? []), ...(recentRes.data ?? [])]) {
+  for (const row of [...namedRows, ...(recentRes.data ?? [])]) {
     if (row && typeof row.id === "string" && !byId.has(row.id)) byId.set(row.id, row);
   }
   const rows = [...byId.values()] as Array<FollowUpContactRow & {

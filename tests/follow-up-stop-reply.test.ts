@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
+import { readFileSync } from "node:fs";
 import {
   FOLLOW_UP_STOP_LOOKUP_LIMIT,
+  followUpStopLookupPatternSets,
   followUpStopLookupTruncated,
   followUpStopTruncatedText,
   handleFollowUpStopReply,
@@ -186,5 +188,72 @@ describe("followUpStopLookupTruncated", () => {
     const text = followUpStopTruncatedText("Test");
     expect(text).toContain("nothing was stopped");
     expect(text).toContain("full name");
+  });
+});
+
+describe("followUpStopLookupPatternSets", () => {
+  // Simulate PostgREST ilike: % is any run, _ is one char, backslash escapes.
+  function ilike(value: string, pattern: string): boolean {
+    let source = "^";
+    for (let i = 0; i < pattern.length; i += 1) {
+      const ch = pattern[i]!;
+      if (ch === "\\") {
+        i += 1;
+        source += pattern[i]!.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      } else if (ch === "%") source += ".*";
+      else if (ch === "_") source += ".";
+      else source += ch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    }
+    return new RegExp(`${source}$`, "i").test(value);
+  }
+  function fetched(typed: string, stored: string): boolean {
+    return followUpStopLookupPatternSets(typed).some((set) =>
+      set.every((pattern) => ilike(stored, pattern))
+    );
+  }
+
+  it.each([
+    // Typed initial, stored full name (the reported miss) and vice versa.
+    ["John S.", "John Smith"],
+    ["John S.", "John S."],
+    ["John Smith", "John S."],
+    ["John Smith", "John S"],
+    ["J Smith", "John Smith"],
+    ["John Smith", "J. Smith"],
+    ["John Q Smith", "John Smith"],
+    ["John Smith", "John Q. Smith"],
+    // Accent-folded typing against accented storage, and the reverse.
+    ["Jose Garcia", "José García"],
+    ["José García", "Jose Garcia"],
+    ["Test Lead A", "Test Lead A"],
+    ["Villanueva", "Maria Villanueva"]
+  ])("lookup for %s fetches stored %s", (typed, stored) => {
+    expect(fetched(typed, stored)).toBe(true);
+  });
+
+  it("initials-only typing falls back to an unfiltered set", () => {
+    expect(followUpStopLookupPatternSets("J S")).toEqual([[]]);
+    expect(followUpStopLookupPatternSets("  ")).toEqual([[]]);
+  });
+
+  it("two-letter tokens need no separate truncated set", () => {
+    const sets = followUpStopLookupPatternSets("Jo Sm");
+    expect(sets).not.toContainEqual(["%Jo%", "%Sm%", "%Jo%", "%Sm%"]);
+    expect(
+      sets.filter((set) => set[0] === "%Jo%" && set[1] === "%Sm%")
+    ).toHaveLength(1);
+  });
+
+  it("escapes ilike wildcards in typed tokens", () => {
+    const sets = followUpStopLookupPatternSets("Jo%hn Sm_th");
+    expect(sets[0]).toEqual(["%Jo\\%hn%", "%Sm\\_th%"]);
+  });
+
+  it("the webhook lookup runs every pattern set", () => {
+    const webhook = readFileSync(
+      "supabase/functions/telnyx-sms-inbound/index.ts",
+      "utf8"
+    );
+    expect(webhook).toContain("followUpStopLookupPatternSets(name)");
   });
 });
