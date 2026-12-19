@@ -2641,6 +2641,7 @@ async function handleHandoffLifecycle(
       callControlId,
       callerE164: sessEnd.from_e164 || null,
       forwardedToE164: null,
+      businessNumberE164: sessCtx.to_e164 || null,
       startedAtIso: String(payload["start_time"] ?? "") || null,
       outcome: priorStatus === "bridged" ? "answered" : "missed",
       context: "handoff_chain"
@@ -2935,6 +2936,8 @@ async function logForwardedCallOutcome(
     callControlId: string;
     callerE164: string | null;
     forwardedToE164: string | null;
+    /** The dialed business number, for called-brand resolution. */
+    businessNumberE164?: string | null;
     startedAtIso: string | null;
     outcome: ForwardedCallOutcome;
     /** Ledger/telemetry tag: which forwarding path produced this outcome. */
@@ -2973,6 +2976,7 @@ async function logForwardedCallOutcome(
       telnyxApiKey: deps.apiKey,
       defaultMessagingProfileId: Deno.env.get("TELNYX_MESSAGING_PROFILE_ID") ?? "",
       defaultFromE164: Deno.env.get("TELNYX_SMS_FROM_E164") ?? "",
+      businessNumberE164: args.businessNumberE164 ?? null,
       callControlId: args.callControlId,
       appOrigin: Deno.env.get("NEXT_PUBLIC_APP_URL") ?? null
     });
@@ -3198,6 +3202,7 @@ async function handleWarmTransferLifecycle(
     callControlId: legId,
     callerE164: wt.callerE164 || null,
     forwardedToE164: wt.recipientE164 || null,
+    businessNumberE164: wt.businessNumberE164 ?? null,
     startedAtIso: String(payload["start_time"] ?? "") || null,
     outcome: decision.recordOutcome,
     context: "warm_transfer"

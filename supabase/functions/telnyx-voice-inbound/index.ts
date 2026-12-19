@@ -1076,6 +1076,7 @@ serve(async (req: Request) => {
         businessId,
         callerE164: fromE164Informational ?? "",
         recipientE164: toDst,
+        businessNumberE164: toE164,
         ...(opts?.callerRule
           ? { kind: "caller_rule" as const }
           : { kind: "cue" as const, aLegCallControlId: callControlId })
@@ -1589,7 +1590,8 @@ serve(async (req: Request) => {
           clientState: encodeWtClientState({
             businessId,
             callerE164: fromE164Informational ?? "",
-            recipientE164: gate.forwardToE164
+            recipientE164: gate.forwardToE164,
+            businessNumberE164: toE164
           })
         }
       );
@@ -1708,7 +1710,8 @@ serve(async (req: Request) => {
       clientState: encodeWtClientState({
         businessId,
         callerE164: fromE164Informational ?? "",
-        recipientE164: failover.toE164
+        recipientE164: failover.toE164,
+        businessNumberE164: toE164
       })
     });
     if (!transferRes.ok) {

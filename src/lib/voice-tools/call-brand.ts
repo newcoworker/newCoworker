@@ -10,7 +10,11 @@
  * stamp is absent, null, or no longer defined by the config, this
  * re-resolves from the same evidence the bridge used: the business
  * number on inbound, contact tags and lead source, the stored SMS
- * thread brand, and the most recent earlier call's brand.
+ * thread brand, and the most recent earlier call's brand. The called
+ * number comes from the caller when it knows it (the tool envelope,
+ * the sales-mode fetch) and otherwise from the session context: the
+ * bridge stamps business_number_e164 next to the brand, and handoff
+ * sessions carry the called DID as context.to_e164.
  *
  * Activation gate: brand handling runs only when the business has a
  * parseable brand_config with at least one brand. Inactive scope is
@@ -149,6 +153,10 @@ export async function resolveCallBrandScope(
 
   const direction =
     args.direction ?? (context?.outbound === true ? "outbound" : "inbound");
+  const sessionBusinessNumber =
+    [context?.business_number_e164, context?.to_e164].find(
+      (v): v is string => typeof v === "string" && E164_RE.test(v)
+    ) ?? null;
   const otherParty =
     (args.callerE164 && E164_RE.test(args.callerE164) ? args.callerE164 : null) ??
     (session?.from_e164 && E164_RE.test(session.from_e164) ? session.from_e164 : null);
@@ -246,7 +254,7 @@ export async function resolveCallBrandScope(
   const key = resolveVoiceCallBrand({
     config,
     direction,
-    businessNumber: args.businessNumberE164 ?? null,
+    businessNumber: args.businessNumberE164 ?? sessionBusinessNumber,
     explicitBrand: stamped,
     contactTags,
     contactLeadSource,

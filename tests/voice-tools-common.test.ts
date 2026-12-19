@@ -45,10 +45,12 @@ describe("voiceToolEnvelopeSchema", () => {
       businessId,
       callControlId: "cc_1",
       callerE164: "+15555550100",
+      businessNumberE164: "+15550001002",
       args: { foo: 1 }
     });
     expect(parsed.callControlId).toBe("cc_1");
     expect(parsed.callerE164).toBe("+15555550100");
+    expect(parsed.businessNumberE164).toBe("+15550001002");
     expect(parsed.args).toEqual({ foo: 1 });
   });
 });

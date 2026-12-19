@@ -24,6 +24,13 @@ export const voiceToolEnvelopeSchema = z.object({
   businessId: z.string().uuid(),
   callControlId: z.string().optional(),
   callerE164: z.string().optional(),
+  /**
+   * The business number this call is on (the called DID on inbound),
+   * bridge-supplied like callerE164. Brand re-resolution for an
+   * unstamped call needs it for the called-number-wins rule; absent
+   * on an older bridge, which falls back to the session context.
+   */
+  businessNumberE164: z.string().optional(),
   args: z.record(z.string(), z.unknown()).default({}),
   /**
    * Voice-bridge call log for the booking guard. Absent on an older bridge,

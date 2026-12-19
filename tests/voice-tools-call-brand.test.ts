@@ -190,6 +190,43 @@ describe("resolveCallBrandScope re-resolution evidence", () => {
     expect(scope.brandKey).toBe("brandy");
   });
 
+  it("unstamped session re-resolves from the persisted called number", async () => {
+    // The bridge stamps business_number_e164 next to a null brand, and
+    // handoff sessions carry the called DID as context.to_e164. Either
+    // way the called-number-wins rule must beat contact evidence when
+    // the tool envelope carries no business number.
+    for (const [context, expected] of [
+      [{ brand: null, business_number_e164: "+15550001002" }, "brandy"],
+      [{ to_e164: "+15550001001" }, "brandx"],
+      [{ brand: null, business_number_e164: "junk", to_e164: "+15550001002" }, "brandy"]
+    ] as const) {
+      const { db } = makeDb({
+        businesses: [bizActive],
+        voice_handoff_sessions: [
+          { data: { context, from_e164: CALLER }, error: null },
+          { data: [], error: null }
+        ],
+        contacts: [
+          {
+            data: {
+              tags: [expected === "brandy" ? "brandx-lead" : "brandy-lead"],
+              lead_source: null,
+              customer_e164: CALLER,
+              alias_e164s: []
+            },
+            error: null
+          }
+        ],
+        sms_rowboat_threads: [{ data: [], error: null }]
+      });
+      const scope = await resolveCallBrandScope(
+        { businessId: BIZ, callControlId: "call-1", callerE164: CALLER },
+        db as never
+      );
+      expect(scope.brandKey).toBe(expected);
+    }
+  });
+
   it("outbound ignores the DID and uses contact, stored SMS, then prior call", async () => {
     const { db } = makeDb({
       businesses: [bizActive],

@@ -95,7 +95,8 @@ export async function POST(request: Request) {
     const brandScope = await resolveCallBrandScope({
       businessId: envelope.businessId,
       callControlId: envelope.callControlId ?? null,
-      callerE164: envelope.callerE164 ?? null
+      callerE164: envelope.callerE164 ?? null,
+      businessNumberE164: envelope.businessNumberE164 ?? null
     });
     text = await swapVoiceToolBookingLink(envelope.businessId, text, brandScope);
   }

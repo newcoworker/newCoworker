@@ -127,6 +127,7 @@ function req(path: string, args: Record<string, unknown>) {
       businessId: BIZ,
       callControlId: "call-1",
       callerE164: CALLER,
+      businessNumberE164: "+15550001002",
       args
     })
   });
@@ -146,7 +147,8 @@ describe("voice knowledge route brand scope", () => {
     expect(resolveCallBrandScope).toHaveBeenCalledWith({
       businessId: BIZ,
       callControlId: "call-1",
-      callerE164: CALLER
+      callerE164: CALLER,
+      businessNumberE164: "+15550001002"
     });
     expect(lookupBusinessKnowledge).toHaveBeenCalledWith(BIZ, "trial length?", {
       callerE164: CALLER,
@@ -212,7 +214,8 @@ describe("voice sms route booking link swap", () => {
     expect(resolveCallBrandScope).toHaveBeenCalledWith({
       businessId: BIZ,
       callControlId: "call-1",
-      callerE164: CALLER
+      callerE164: CALLER,
+      businessNumberE164: "+15550001002"
     });
     expect(sendTelnyxSms).toHaveBeenCalledWith(
       expect.anything(),

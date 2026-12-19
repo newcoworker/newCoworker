@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { readFileSync } from "node:fs";
 import {
   MISSED_CALL_AUTOTEXT_WINDOW_SECONDS,
   buildMissedCallAutotextMessage,
@@ -709,5 +710,25 @@ describe("missed-call autotext brand separation", () => {
     expect(body.text).toBe(
       "Sorry we missed your call! This is Example Co. Reply here and we'll help you by text."
     );
+  });
+});
+
+describe("forwarded missed call autotext wiring", () => {
+  it("passes the dialed business number on every forwarded path", () => {
+    const callEnd = readFileSync(
+      "supabase/functions/telnyx-voice-call-end/index.ts",
+      "utf8"
+    );
+    // logForwardedCallOutcome forwards it into sendMissedCallAutotext,
+    // the handoff chain reads it off the session context, and the
+    // warm-transfer leg carries it in its wt client_state.
+    expect(callEnd).toContain("businessNumberE164: args.businessNumberE164 ?? null");
+    expect(callEnd).toContain("businessNumberE164: sessCtx.to_e164 || null");
+    expect(callEnd).toContain("businessNumberE164: wt.businessNumberE164 ?? null");
+    const inbound = readFileSync(
+      "supabase/functions/telnyx-voice-inbound/index.ts",
+      "utf8"
+    );
+    expect(inbound.match(/businessNumberE164: toE164/g)).toHaveLength(4);
   });
 });

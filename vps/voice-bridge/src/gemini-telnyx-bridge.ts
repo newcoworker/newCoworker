@@ -507,6 +507,8 @@ export type VoiceToolsConfig = {
   callControlId: string;
   /** Caller's E.164 number as reported by Telnyx. May be empty / anonymous. */
   callerE164?: string;
+  /** The business number this call is on, for brand re-resolution. */
+  businessNumberE164?: string;
 };
 
 // The system-instruction builder (persona/tool/context prompt composition,
@@ -962,6 +964,7 @@ async function callVoiceTool(
         businessId,
         callControlId: cfg.callControlId,
         callerE164: cfg.callerE164 ?? "",
+        businessNumberE164: cfg.businessNumberE164 ?? "",
         args,
         ...(slotChoice !== undefined ? { slotChoice } : {})
       })

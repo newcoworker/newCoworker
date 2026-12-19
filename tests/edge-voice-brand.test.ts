@@ -123,6 +123,32 @@ describe("resolveEdgeVoiceBrand", () => {
     expect(byContact?.bookingUrl).toBeNull();
   });
 
+  it("an unstamped session re-resolves from its persisted called number", async () => {
+    for (const [context, expected] of [
+      [{ brand: null, business_number_e164: "+15550001002" }, "brandy"],
+      [{ to_e164: "+15550001001" }, "brandx"]
+    ] as const) {
+      const { db } = makeDb({
+        voice_handoff_sessions: [{ data: { context }, error: null }, emptyList],
+        contacts: [
+          {
+            data: {
+              tags: [expected === "brandy" ? "brandx-lead" : "brandy-lead"],
+              lead_source: null,
+              customer_e164: CALLER,
+              alias_e164s: []
+            },
+            error: null
+          }
+        ],
+        sms_rowboat_threads: [emptyList],
+        booking_pages: [emptyList]
+      });
+      const resolved = await resolveEdgeVoiceBrand(db as never, args());
+      expect(resolved?.key).toBe(expected);
+    }
+  });
+
   it("stored SMS brand beats prior call brand; prior is the last fallback", async () => {
     const sms = makeDb({
       voice_handoff_sessions: [

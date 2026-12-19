@@ -132,7 +132,10 @@ describe("resolveVoiceBrandForCall", () => {
     expect(rpcCalls).toEqual([
       {
         fn: "voice_session_context_merge",
-        args: { p_call_control_id: "call-1", p_patch: { brand: "brandy" } }
+        args: {
+          p_call_control_id: "call-1",
+          p_patch: { brand: "brandy", business_number_e164: "+15550001002" }
+        }
       }
     ]);
   });
@@ -193,7 +196,7 @@ describe("resolveVoiceBrandForCall", () => {
     expect(state.brandKey).toBeNull();
     expect(rpcCalls[0].args).toEqual({
       p_call_control_id: "call-1",
-      p_patch: { brand: null }
+      p_patch: { brand: null, business_number_e164: "+15550009999" }
     });
   });
 
@@ -488,5 +491,23 @@ describe("sales mode per-brand cache", () => {
     expect(await loadVoiceSalesModePrompt(params)).toBe("FRESH PROMPT");
     expect(await loadVoiceSalesModePrompt(params)).toBe("FRESH PROMPT");
     expect(fetchImpl).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("bridge contact memory brand scoping wiring", () => {
+  it("scopes pinned notes, summary, timeline, booking line, and flow note", async () => {
+    const src = await fs.readFile(
+      join(process.cwd(), "vps/voice-bridge/src/index.ts"),
+      "utf8"
+    );
+    expect(src).toContain("scopeBrandText(pinnedRaw)");
+    expect(src).toContain("scopeBrandText(summaryRaw)");
+    expect(src).toContain("scopeBrandText(recentInteractionsNote)");
+    expect(src).toContain("scopeBrandText(bookingStatusNote)");
+    expect(src).toContain("scopeBrandText(flowContextNote)");
+    // The tool envelope and the warm-transfer leg carry the dialed
+    // business number so unstamped calls still resolve by called DID.
+    expect(src).toContain("businessNumberE164: toE164");
+    expect(src).toContain(":bridge:bn:${fromDid}");
   });
 });

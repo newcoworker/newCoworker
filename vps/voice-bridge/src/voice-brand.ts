@@ -186,7 +186,10 @@ export async function resolveVoiceBrandForCall(
   const brand = brandKey ? config.brands.find((b) => b.key === brandKey) : undefined;
   const identity = brand ? { key: brand.key, displayName: brand.displayName } : null;
 
-  // Persist for the voice tools and post-call surfaces. The merge RPC
+  // Persist for the voice tools and post-call surfaces. The called
+  // number rides along even when no brand resolved, so an unstamped
+  // session re-resolves with the called-number-wins rule instead of
+  // falling back to contact evidence alone. The merge RPC
   // keeps every other context key and serializes against concurrent
   // stamps; when no session row exists it updates nothing and the
   // tools re-resolve from evidence instead. Best-effort: a failed
@@ -194,7 +197,12 @@ export async function resolveVoiceBrandForCall(
   try {
     const { error } = await supabase.rpc("voice_session_context_merge", {
       p_call_control_id: args.callControlId,
-      p_patch: { brand: identity ? identity.key : null }
+      p_patch: {
+        brand: identity ? identity.key : null,
+        business_number_e164: E164_RE.test(args.businessNumberE164)
+          ? args.businessNumberE164
+          : null
+      }
     });
     if (error) {
       console.warn("voice-bridge: brand stamp failed (non-fatal)", error);

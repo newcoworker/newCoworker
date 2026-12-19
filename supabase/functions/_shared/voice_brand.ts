@@ -89,7 +89,12 @@ export async function resolveEdgeVoiceBrand(
   };
 
   // The bridge's persisted stamp wins when it names a defined brand.
+  // An unstamped session still carries the called DID (the bridge
+  // stamps business_number_e164 next to the brand; handoff sessions
+  // carry context.to_e164), so re-resolution keeps the
+  // called-number-wins rule when the caller did not pass it.
   let stamped: string | null = null;
+  let sessionBusinessNumber: string | null = null;
   if (args.callControlId) {
     try {
       const { data, error } = await supabase
@@ -101,6 +106,10 @@ export async function resolveEdgeVoiceBrand(
       if (!error) {
         const ctx = asRecord(asRecord(data)?.context);
         stamped = typeof ctx?.brand === "string" ? ctx.brand : null;
+        sessionBusinessNumber =
+          [ctx?.business_number_e164, ctx?.to_e164].find(
+            (v): v is string => typeof v === "string" && E164_RE.test(v)
+          ) ?? null;
       }
     } catch {
       stamped = null;
@@ -201,7 +210,7 @@ export async function resolveEdgeVoiceBrand(
     resolveVoiceCallBrand({
       config,
       direction: "inbound",
-      businessNumber: args.businessNumberE164 ?? null,
+      businessNumber: args.businessNumberE164 ?? sessionBusinessNumber,
       contactTags,
       contactLeadSource,
       storedSmsBrand,

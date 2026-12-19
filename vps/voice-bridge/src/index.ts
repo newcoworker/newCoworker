@@ -2171,7 +2171,7 @@ async function bootGeminiCall(args: {
           // machine verdict; the :bridge marker tells it to leave the leg up
           // instead of hanging it up.
           answeringMachineDetection: "premium",
-          clientState: `wt:${businessId}:${notifyCaller}:${forwardE164}:bridge`
+          clientState: `wt:${businessId}:${notifyCaller}:${forwardE164}:bridge:bn:${fromDid}`
         });
         if (!result.ok) {
           console.error("voice-bridge: telnyx transfer failed", result.status, result.body);
@@ -2599,7 +2599,8 @@ async function bootGeminiCall(args: {
               callControlId,
               // Trusted number only: voice tools (and the interaction
               // write-through they feed) must not act on a spoofed v1 caller.
-              callerE164: trustedFromE164
+              callerE164: trustedFromE164,
+              businessNumberE164: toE164
             }
           : undefined;
 
@@ -2766,8 +2767,14 @@ async function bootGeminiCall(args: {
         if (bookingLine) bookingStatusNote = `Booking status: ${bookingLine}`;
       }
 
-      // Brand-scope the shared timeline and booking line the same way
-      // as the memory segments above.
+      // Brand-scope the flow note, shared timeline, and booking line
+      // the same way as the memory segments above. The flow note is
+      // contact context too: another brand's marked section in it
+      // must not ride into this call.
+      if (flowContextNote) {
+        const scopedFlow = scopeBrandText(flowContextNote).trim();
+        flowContextNote = scopedFlow ? scopedFlow : undefined;
+      }
       if (recentInteractionsNote) {
         const scopedTimeline = scopeBrandText(recentInteractionsNote).trim();
         recentInteractionsNote = scopedTimeline ? scopedTimeline : undefined;
