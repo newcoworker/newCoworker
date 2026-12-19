@@ -1004,17 +1004,37 @@ export type PriorEmailLogRow = {
  * thread (both directions, so our own platform sends count) plus prior
  * correspondence from the same sender on other threads and our outbound
  * mail addressed to that sender (the relationship evidence, inbound and
- * outbound counted separately by the caller). The thread axis is a plain `.in()` query; the sender axis is
- * one `.or()` of escaped exact ilike patterns (case-insensitive in the
- * database, so stored provider casing matches any query casing), because an
- * interpolated OR predicate is one unescaped parenthesis away from a broken
- * query.
+ * outbound counted separately by the caller). The thread axis is a plain
+ * `.in()` query; the sender axis is escaped exact ilike patterns
+ * (case-insensitive in the database, so stored provider casing matches any
+ * query casing), because an interpolated OR predicate is one unescaped
+ * parenthesis away from a broken query.
  *
- * Best-effort by design, like threadsWeHaveRepliedOn: a read failure returns
- * no rows, which degrades the triage to the context-free behaviour it had
- * before, never a thrown poll. Bounded to recent rows (50 per axis, newest
- * first), so a long thread cannot grow the run context.
+ * The sender axis runs as two separately capped query sets, inbound
+ * (from_email) and outbound (recipient columns), each chunked into small
+ * sender batches. One combined filter for a whole poll (up to 100 distinct
+ * senders, 25 ilike predicates each) can exceed PostgREST/URL limits, and
+ * one shared newest-50 cap lets newer inbound volume evict the older
+ * outbound reply that proves the relationship. Chunking keeps every
+ * filter small, the separate outbound cap keeps inbound from evicting
+ * outbound evidence, and each query's failure is isolated: a failed chunk
+ * or axis degrades to no rows from that leg only, never discarding the
+ * other legs' results.
+ *
+ * Best-effort by design, like threadsWeHaveRepliedOn: a read failure
+ * degrades the triage to the context-free behaviour it had before, never
+ * a thrown poll. Bounded to recent rows (50 per query, newest first), so
+ * a long thread cannot grow the run context.
  */
+const PRIOR_EMAIL_LOG_LIMIT = 50;
+/** Senders per inbound chunk: one from_email predicate each. */
+const PRIOR_SENDER_INBOUND_CHUNK = 10;
+/**
+ * Senders per outbound chunk: 24 recipient predicates each (8 boundary
+ * patterns x to/cc/bcc), so 2 senders keep a filter at 48 predicates.
+ */
+const PRIOR_SENDER_OUTBOUND_CHUNK = 2;
+
 export async function listPriorEmailLogForThreadAndSender(
   businessId: string,
   threadIds: string[],
@@ -1029,88 +1049,9 @@ export async function listPriorEmailLogForThreadAndSender(
   if (threads.length === 0 && senders.length === 0) return [];
   const columns =
     "id, thread_id, direction, from_email, to_email, cc_email, bcc_email, subject, body_preview, provider_message_id, created_at";
+  let db: SupabaseClient;
   try {
-    const db = client ?? (await createSupabaseServiceClient());
-    const [byThread, bySender] = await Promise.all([
-      threads.length > 0
-        ? db
-            .from("email_log")
-            .select(columns)
-            .eq("business_id", businessId)
-            .in("thread_id", threads)
-            .order("created_at", { ascending: false })
-            .limit(50)
-        : Promise.resolve({ data: [], error: null }),
-      senders.length > 0
-        ? db
-            .from("email_log")
-            .select(columns)
-            .eq("business_id", businessId)
-            // Case-insensitive in the database: one escaped exact ilike
-            // per sender, the same two layers listEmailLogForAddress uses
-            // (LIKE metacharacters first, then the filter-grammar quote),
-            // so a row stored as "Luis@Agency.example.com" matches a query
-            // for "luis@agency.example.com" without rewriting the stored
-            // value. Postgres text `=` is case-sensitive, so the previous
-            // `.in("from_email", senders)` never matched across casing.
-            .or(
-              senders
-                .flatMap((s) => [
-                  `from_email.ilike.${quoteFilterLiteral(escapeLikeLiteral(s))}`,
-                  // Our outbound mail TO this sender, on any of the three
-                  // recipient columns, using the same boundary patterns as
-                  // mailboxAddressPatterns so a longer address that merely
-                  // ends with the sender never matches. The JS re-check
-                  // below still decides exact membership.
-                  ...["to_email", "cc_email", "bcc_email"].flatMap((column) =>
-                    mailboxAddressPatterns(s).map(
-                      (pattern) => `${column}.ilike.${quoteFilterLiteral(pattern)}`
-                    )
-                  )
-                ])
-                .join(",")
-            )
-            .order("created_at", { ascending: false })
-            .limit(50)
-        : Promise.resolve({ data: [], error: null })
-    ]);
-    if (byThread.error) throw new Error(byThread.error.message);
-    if (bySender.error) throw new Error(bySender.error.message);
-    // Belt-and-braces exact match (case-insensitive) on the sender axis
-    // only: the escaped ILIKE is already literal under the database's
-    // default backslash escape, but the relationship hint must never count
-    // someone else's mail if a server setting ever changes LIKE escape
-    // semantics, mirror listEmailLogForAddress's JS re-check. Thread-axis
-    // rows match on thread, any sender, so they pass through untouched.
-    const wantedSenders = new Set(senders.map((s) => s.toLowerCase()));
-    const recipientMatches = (field: string | null) =>
-      (field ?? "")
-        .split(",")
-        .map((entry) => {
-          const m = /<([^<>]+)>/.exec(entry);
-          return (m ? m[1] : entry).trim().toLowerCase();
-        })
-        .some((addr) => wantedSenders.has(addr));
-    const senderRows = ((bySender.data ?? []) as PriorEmailLogRow[]).filter(
-      (row) =>
-        (row.from_email != null && wantedSenders.has(row.from_email.toLowerCase())) ||
-        (row.direction === "outbound" &&
-          (recipientMatches(row.to_email) ||
-            recipientMatches(row.cc_email) ||
-            recipientMatches(row.bcc_email)))
-    );
-    const seen = new Set<string>();
-    const rows: PriorEmailLogRow[] = [];
-    for (const row of [
-      ...((byThread.data ?? []) as PriorEmailLogRow[]),
-      ...senderRows
-    ]) {
-      if (!row.id || seen.has(row.id)) continue;
-      seen.add(row.id);
-      rows.push(row);
-    }
-    rows.sort((a, b) => String(b.created_at ?? "").localeCompare(String(a.created_at ?? "")));
-    return rows.slice(0, 50);
+    db = client ?? (await createSupabaseServiceClient());
   } catch (e) {
     console.error(
       "listPriorEmailLogForThreadAndSender",
@@ -1118,6 +1059,151 @@ export async function listPriorEmailLogForThreadAndSender(
     );
     return [];
   }
+  const chunksOf = (values: string[], size: number): string[][] => {
+    const chunks: string[][] = [];
+    for (let i = 0; i < values.length; i += size) chunks.push(values.slice(i, i + size));
+    return chunks;
+  };
+  // One query leg, isolated: an error (or a thrown client) logs and yields
+  // no rows for this leg only.
+  const runLeg = async (
+    label: string,
+    build: () => PromiseLike<{ data: unknown; error: { message: string } | null }>
+  ): Promise<PriorEmailLogRow[]> => {
+    try {
+      const { data, error } = await build();
+      if (error) throw new Error(error.message);
+      return (data ?? []) as PriorEmailLogRow[];
+    } catch (e) {
+      console.error(
+        "listPriorEmailLogForThreadAndSender",
+        `${label}: ${e instanceof Error ? e.message : String(e)}`
+      );
+      return [];
+    }
+  };
+  const threadLeg: Promise<PriorEmailLogRow[]> =
+    threads.length > 0
+      ? runLeg("thread axis", () =>
+        db
+          .from("email_log")
+          .select(columns)
+          .eq("business_id", businessId)
+          .in("thread_id", threads)
+          .order("created_at", { ascending: false })
+          .limit(PRIOR_EMAIL_LOG_LIMIT)
+        )
+      : Promise.resolve([]);
+  const senderLegs: Array<Promise<PriorEmailLogRow[]>> = [];
+  // Case-insensitive in the database: one escaped exact ilike per sender,
+  // the same two layers listEmailLogForAddress uses (LIKE metacharacters
+  // first, then the filter-grammar quote), so a row stored as
+  // "Luis@Agency.example.com" matches a query for
+  // "luis@agency.example.com" without rewriting the stored value. Postgres
+  // text `=` is case-sensitive, so `.in("from_email", senders)` never
+  // matched across casing.
+  for (const chunk of chunksOf(senders, PRIOR_SENDER_INBOUND_CHUNK)) {
+    senderLegs.push(
+      runLeg("sender inbound axis", () =>
+        db
+          .from("email_log")
+          .select(columns)
+          .eq("business_id", businessId)
+          .or(
+            chunk
+              .map((s) => `from_email.ilike.${quoteFilterLiteral(escapeLikeLiteral(s))}`)
+              .join(",")
+          )
+          .order("created_at", { ascending: false })
+          .limit(PRIOR_EMAIL_LOG_LIMIT)
+      )
+    );
+  }
+  for (const chunk of chunksOf(senders, PRIOR_SENDER_OUTBOUND_CHUNK)) {
+    senderLegs.push(
+      runLeg("sender outbound axis", () =>
+        db
+          .from("email_log")
+          .select(columns)
+          .eq("business_id", businessId)
+          // Our outbound mail TO these senders, on any of the three
+          // recipient columns, using the same boundary patterns as
+          // mailboxAddressPatterns so a longer address that merely ends
+          // with the sender never matches. The direction arm keeps
+          // inbound mail that merely cc's a sender from consuming this
+          // leg's cap; the JS re-check below still decides exact
+          // membership.
+          .or(
+            `and(direction.eq.outbound,or(${chunk
+              .flatMap((s) =>
+                ["to_email", "cc_email", "bcc_email"].flatMap((column) =>
+                  mailboxAddressPatterns(s).map(
+                    (pattern) => `${column}.ilike.${quoteFilterLiteral(pattern)}`
+                  )
+                )
+              )
+              .join(",")}))`
+          )
+          .order("created_at", { ascending: false })
+          .limit(PRIOR_EMAIL_LOG_LIMIT)
+      )
+    );
+  }
+  const [threadRows, ...senderLegRows] = await Promise.all([threadLeg, ...senderLegs]);
+  // Belt-and-braces exact match (case-insensitive) on the sender axis
+  // only: the escaped ILIKE is already literal under the database's
+  // default backslash escape, but the relationship hint must never count
+  // someone else's mail if a server setting ever changes LIKE escape
+  // semantics, mirror listEmailLogForAddress's JS re-check. Thread-axis
+  // rows match on thread, any sender, so they pass through untouched.
+  const wantedSenders = new Set(senders.map((s) => s.toLowerCase()));
+  const recipientMatches = (field: string | null) =>
+    (field ?? "")
+      .split(",")
+      .map((entry) => {
+        const m = /<([^<>]+)>/.exec(entry);
+        return (m ? m[1] : entry).trim().toLowerCase();
+      })
+      .some((addr) => wantedSenders.has(addr));
+  const senderRows = senderLegRows.flat().filter(
+    (row) =>
+      (row.from_email != null && wantedSenders.has(row.from_email.toLowerCase())) ||
+      (row.direction === "outbound" &&
+        (recipientMatches(row.to_email) ||
+          recipientMatches(row.cc_email) ||
+          recipientMatches(row.bcc_email)))
+  );
+  const seen = new Set<string>();
+  const rows: PriorEmailLogRow[] = [];
+  for (const row of [...threadRows, ...senderRows]) {
+    if (!row.id || seen.has(row.id)) continue;
+    seen.add(row.id);
+    rows.push(row);
+  }
+  rows.sort((a, b) => String(b.created_at ?? "").localeCompare(String(a.created_at ?? "")));
+  // Cap the merged context, but never at the expense of outbound
+  // relationship evidence: rows past the cap that are outbound to a sender
+  // in hand are kept (newest first, up to one more cap's worth), so newer
+  // inbound volume cannot slice the older outbound reply back out.
+  const capped = rows.slice(0, PRIOR_EMAIL_LOG_LIMIT);
+  if (rows.length > PRIOR_EMAIL_LOG_LIMIT) {
+    const kept = new Set(capped.map((r) => r.id));
+    for (const row of rows.slice(PRIOR_EMAIL_LOG_LIMIT)) {
+      if (capped.length >= PRIOR_EMAIL_LOG_LIMIT * 2) break;
+      if (
+        row.direction === "outbound" &&
+        !kept.has(row.id) &&
+        (recipientMatches(row.to_email) ||
+          recipientMatches(row.cc_email) ||
+          recipientMatches(row.bcc_email))
+      ) {
+        capped.push(row);
+        kept.add(row.id);
+      }
+    }
+    capped.sort((a, b) => String(b.created_at ?? "").localeCompare(String(a.created_at ?? "")));
+  }
+  return capped;
 }
 
 export type RecordOutboundAssistantEmailInput = {
