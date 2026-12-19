@@ -98,6 +98,13 @@ export const EMAIL_POLL_MAX_MESSAGES = 100;
 export const EMAIL_POLL_MAX_LIST_PAGES =
   (EMAIL_POLL_LOOKBACK_MINUTES * EMAIL_POLL_MAX_MESSAGES) / EMAIL_POLL_PAGE_SIZE;
 
+/**
+ * Page cap on one message's Microsoft attachment listing ($top=100 per
+ * page). Bounds a looping @odata.nextLink chain; a message with more
+ * attachments than this still reports the first thousand.
+ */
+const MICROSOFT_ATTACHMENT_MAX_PAGES = 10;
+
 /** How long evaluation markers are kept (≫ lookback, so never re-read). */
 export const EMAIL_SEEN_RETENTION_MINUTES = 24 * 60;
 
@@ -139,6 +146,7 @@ export function parseFromAddress(raw: string): string {
 type GmailPart = {
   mimeType?: string;
   filename?: string;
+  headers?: Array<{ name?: string; value?: string }>;
   body?: { data?: string; size?: number; attachmentId?: string };
   parts?: GmailPart[];
 };
@@ -205,15 +213,28 @@ export function gmailBodyHtml(payload: GmailPart | undefined): string | undefine
 
 /**
  * Attachment metadata from a Gmail payload: every part with a non-empty
- * filename, nested parts included. Large parts carry body.attachmentId
+ * filename, nested parts included, minus inline parts. An image embedded
+ * in the HTML body carries a filename too, but it is body decoration, not
+ * something the sender attached: a Content-Disposition starting with
+ * "inline" marks it, and so does a Content-ID on an image part whose
+ * disposition is not "attachment". Large parts carry body.attachmentId
  * instead of inline data; the metadata is read either way and nothing
  * here throws on a part with no body at all.
  */
 export function gmailAttachments(
   payload: GmailPart | undefined
 ): NonNullable<InboundEmailMessage["attachments"]> {
+  const isInlinePart = (part: GmailPart): boolean => {
+    const disposition = gmailHeader(part.headers, "Content-Disposition").trim().toLowerCase();
+    if (disposition.startsWith("inline")) return true;
+    return (
+      (part.mimeType ?? "").toLowerCase().startsWith("image/") &&
+      gmailHeader(part.headers, "Content-ID").trim().length > 0 &&
+      !disposition.startsWith("attachment")
+    );
+  };
   return gmailParts(payload)
-    .filter((part) => (part.filename ?? "").trim().length > 0)
+    .filter((part) => (part.filename ?? "").trim().length > 0 && !isInlinePart(part))
     .map((part) => ({
       filename: part.filename!.trim(),
       mimeType: part.mimeType ?? "application/octet-stream",
@@ -472,18 +493,37 @@ async function fetchMicrosoftMessages(
     let attachments: InboundEmailMessage["attachments"];
     if (r.hasAttachments) {
       try {
-        const attRes = await workspaceProxyForBusiness(businessId, link, {
-          endpoint:
-            `/v1.0/me/messages/${encodeURIComponent(r.id)}/attachments` +
-            `?$select=name,contentType,size`,
-          method: "GET"
-        });
-        if (!attRes) throw new Error("email_not_connected");
-        const attData = attRes.data as {
-          value?: Array<{ name?: string; contentType?: string; size?: number }>;
-        };
-        attachments = (attData?.value ?? [])
-          .filter((a) => (a.name ?? "").trim().length > 0)
+        // Page the listing: Graph's default page can cut a many-attachment
+        // message short, losing filenames and attachment_count. Inline
+        // parts (images embedded in the body) are not attachments.
+        const listed: Array<{
+          name?: string;
+          contentType?: string;
+          size?: number;
+          isInline?: boolean;
+        }> = [];
+        let attEndpoint =
+          `/v1.0/me/messages/${encodeURIComponent(r.id)}/attachments` +
+          `?$select=name,contentType,size,isInline&$top=100`;
+        for (let page = 0; page < MICROSOFT_ATTACHMENT_MAX_PAGES; page++) {
+          const attRes = await workspaceProxyForBusiness(businessId, link, {
+            endpoint: attEndpoint,
+            method: "GET"
+          });
+          if (!attRes) throw new Error("email_not_connected");
+          const attData = attRes.data as {
+            value?: typeof listed;
+            "@odata.nextLink"?: string;
+          };
+          listed.push(...(attData?.value ?? []));
+          const next = attData?.["@odata.nextLink"];
+          if (!next) break;
+          // nextLink is an absolute Graph URL; the proxy wants path + query.
+          const u = new URL(next);
+          attEndpoint = u.pathname + u.search;
+        }
+        attachments = listed
+          .filter((a) => (a.name ?? "").trim().length > 0 && a.isInline !== true)
           .map((a) => ({
             filename: a.name!.trim(),
             mimeType: a.contentType ?? "application/octet-stream",

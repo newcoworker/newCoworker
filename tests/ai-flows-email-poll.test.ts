@@ -385,6 +385,63 @@ describe("gmailBodyHtml and gmailAttachments", () => {
     ]);
   });
 
+  it("does not count inline parts as attachments", () => {
+    // Inline images embedded in the HTML body carry filenames too; they
+    // are body decoration, not attachments the sender attached.
+    const payload = {
+      mimeType: "multipart/related",
+      parts: [
+        { mimeType: "text/html", body: { data: b64url("<p>Hi</p>") } },
+        {
+          mimeType: "image/png",
+          filename: "logo.png",
+          headers: [
+            { name: "Content-Disposition", value: "inline; filename=\"logo.png\"" },
+            { name: "Content-ID", value: "<logo@example.com>" }
+          ],
+          body: { size: 100, attachmentId: "att-inline" }
+        },
+        {
+          // No disposition, but a Content-ID on an image part: inline.
+          mimeType: "image/jpeg",
+          filename: "banner.jpg",
+          headers: [{ name: "content-id", value: "<banner@example.com>" }],
+          body: { size: 200, attachmentId: "att-banner" }
+        },
+        {
+          // A Content-ID alone does not make a real attachment inline.
+          mimeType: "application/pdf",
+          filename: "Invoice-1001.pdf",
+          headers: [
+            { name: "Content-Disposition", value: "attachment; filename=\"Invoice-1001.pdf\"" },
+            { name: "Content-ID", value: "<invoice@example.com>" }
+          ],
+          body: { size: 300, attachmentId: "att-pdf" }
+        },
+        {
+          mimeType: "image/png",
+          filename: "photo.png",
+          headers: [{ name: "Content-Disposition", value: "Attachment" }],
+          body: { size: 400, attachmentId: "att-photo" }
+        }
+      ]
+    };
+    expect(gmailAttachments(payload)).toEqual([
+      {
+        filename: "Invoice-1001.pdf",
+        mimeType: "application/pdf",
+        sizeBytes: 300,
+        attachmentId: "att-pdf"
+      },
+      {
+        filename: "photo.png",
+        mimeType: "image/png",
+        sizeBytes: 400,
+        attachmentId: "att-photo"
+      }
+    ]);
+  });
+
   it("returns undefined / empty when there is no html part or attachment", () => {
     expect(gmailBodyHtml(undefined)).toBeUndefined();
     expect(
@@ -3255,6 +3312,105 @@ describe("pollEmailTriggers: thread context and mailbox-sent replies", () => {
         storage_path: null
       }
     ]);
+  });
+
+  it("pages Microsoft attachments, skipping inline parts", async () => {
+    vi.mocked(getWorkspaceOAuthConnection).mockResolvedValue({
+      ...googleConn,
+      provider_config_key: "outlook"
+    } as never);
+    vi.mocked(workspaceProxyForBusiness)
+      .mockResolvedValueOnce({
+        data: {
+          value: [
+            {
+              id: "ms-att",
+              subject: "Your receipt",
+              from: { emailAddress: { address: "billing@example.com" } },
+              body: { contentType: "text", content: "Paid." },
+              hasAttachments: true,
+              receivedDateTime: "2026-12-01T10:00:00Z"
+            }
+          ]
+        }
+      } as never)
+      .mockResolvedValueOnce({
+        data: {
+          value: [
+            { name: "Invoice-1001.pdf", contentType: "application/pdf", size: 1234 },
+            {
+              name: "logo.png",
+              contentType: "image/png",
+              size: 100,
+              isInline: true
+            }
+          ],
+          "@odata.nextLink":
+            "https://graph.microsoft.com/v1.0/me/messages/ms-att/attachments?$skiptoken=page2"
+        }
+      } as never)
+      .mockResolvedValueOnce({
+        data: {
+          value: [{ name: "notes.txt", contentType: "text/plain", size: 10 }]
+        }
+      } as never);
+    const res = await pollEmailTriggers(dbWith([flowRow("f1", emailTrigger())]));
+    expect(res.enqueued).toBe(1);
+    const attEndpoint = vi.mocked(workspaceProxyForBusiness).mock.calls[1][2].endpoint;
+    expect(attEndpoint).toContain("$top=100");
+    expect(attEndpoint).toContain("isInline");
+    const page2Endpoint = vi.mocked(workspaceProxyForBusiness).mock.calls[2][2].endpoint;
+    expect(page2Endpoint).toContain("$skiptoken=page2");
+    const trigger = vi.mocked(enqueueAiFlowRun).mock.calls[0][0].trigger;
+    expect(String(trigger.windowText)).toContain(
+      "[inbound attachments] Invoice-1001.pdf, notes.txt"
+    );
+    expect(String(trigger.windowText)).not.toContain("logo.png");
+  });
+
+  it("caps Microsoft attachment paging so a looping nextLink cannot spin", async () => {
+    vi.mocked(getWorkspaceOAuthConnection).mockResolvedValue({
+      ...googleConn,
+      provider_config_key: "outlook"
+    } as never);
+    let calls = 0;
+    vi.mocked(workspaceProxyForBusiness).mockReset();
+    vi.mocked(workspaceProxyForBusiness).mockImplementation((async () => {
+      calls += 1;
+      if (calls === 1) {
+        return {
+          data: {
+            value: [
+              {
+                id: "ms-att",
+                subject: "Many files",
+                from: { emailAddress: { address: "billing@example.com" } },
+                body: { contentType: "text", content: "Files." },
+                hasAttachments: true,
+                receivedDateTime: "2026-12-01T10:00:00Z"
+              }
+            ]
+          }
+        };
+      }
+      return {
+        data: {
+          value: [{ name: `file-${calls}.txt`, contentType: "text/plain", size: 1 }],
+          "@odata.nextLink":
+            "https://graph.microsoft.com/v1.0/me/messages/ms-att/attachments?$skiptoken=more"
+        }
+      };
+    }) as never);
+    try {
+      const res = await pollEmailTriggers(dbWith([flowRow("f1", emailTrigger())]));
+      expect(res.enqueued).toBe(1);
+      // One message-list call plus the attachment page cap.
+      expect(calls).toBe(11);
+      const logged = vi.mocked(recordInboundTriggerEmail).mock.calls[0][0];
+      expect(logged.attachments).toHaveLength(10);
+    } finally {
+      vi.mocked(workspaceProxyForBusiness).mockReset();
+    }
   });
 
   it("still enqueues when the Microsoft attachment listing fails", async () => {
