@@ -29,6 +29,29 @@ export function replyInvitesImmediateJoin(text: string): boolean {
   return /https?:\/\/\S+/i.test(text) || /\b(?:zoom|meet|teams|meeting link|call link)\b/.test(body);
 }
 
+/**
+ * Whether the reply, in answer to a late-join ask, actually says yes to
+ * joining. A bare affirmation word is not enough: "No worries, let's
+ * reschedule" and "Sure, what time tomorrow?" decline or clarify, and
+ * rewriting those as a reschedule offer (plus a team alert) is its own
+ * harm. The affirmation must be the substance of the reply: a short
+ * affirmation, or a longer one that still points at the join, with no
+ * decline, reschedule, or clarifying markers anywhere in it.
+ */
+export function replyAffirmsLateJoin(text: string): boolean {
+  if (replyInvitesImmediateJoin(text)) return true;
+  const body = text.replace(/\s+/g, " ").trim().toLowerCase();
+  if (!body) return false;
+  const declines =
+    /\b(?:reschedule|another time|different time|new time|find a time|can't|cannot|can not|won't|not able|unable|instead|tomorrow|next week|what time|which|did you mean|when works|works for you|already ended|already finished|wrapped up|just ended|no longer|not anymore|missed it|book another|book a new)\b/.test(
+      body
+    );
+  if (declines) return false;
+  if (!/\b(?:no worries|yes|yep|sure|absolutely|of course)\b/.test(body)) return false;
+  if (body.split(" ").length <= 8) return true;
+  return /\b(?:join|jump|hop|link|zoom|meet|teams|call|meeting)\b/.test(body);
+}
+
 export function lateJoinNeedsCalendarCheck(args: {
   customerText: string;
   reply: string;

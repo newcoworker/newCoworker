@@ -2219,4 +2219,58 @@ describe("availability guard late-join gate", () => {
     expect(result.reason).toBe("late_join_calendar_unreadable");
     expect(result.reply).not.toContain("jump on in");
   });
+
+  it("leaves a decline that merely contains an affirmation alone", async () => {
+    const alerts: string[] = [];
+    const reply = "No worries, we already wrapped up. Let's reschedule for tomorrow.";
+    const result = await guardOutgoingTimeConfirmation(
+      {
+        businessId: BIZ,
+        reply,
+        customerText: ask,
+        now: lateNow,
+        timezone: "America/Phoenix",
+        customerPhone: "+15555550101"
+      },
+      {
+        lateJoinCalendar: async () => ({
+          readable: false,
+          contactMeetingActive: false
+        }),
+        notifyTeam: async (_id, reason) => {
+          alerts.push(reason);
+        }
+      }
+    );
+    expect(result.rewritten).toBe(false);
+    expect(result.reply).toBe(reply);
+    expect(alerts).toEqual([]);
+  });
+
+  it("still verifies a clock time confirmed alongside an allowed join", async () => {
+    const reply =
+      "Yes, jump on in: https://zoom.example.com/j/123. You are also confirmed for 12pm EDT tomorrow.";
+    const result = await guardOutgoingTimeConfirmation(
+      {
+        businessId: BIZ,
+        reply,
+        customerText: ask,
+        now: lateNow,
+        timezone: "America/New_York",
+        customerPhone: "+15555550101"
+      },
+      {
+        lateJoinCalendar: async () => ({
+          readable: true,
+          contactMeetingActive: true,
+          nextEventStartsAt: null
+        }),
+        findSlots: vi.fn(closedSlots()) as never,
+        findUpcomingBookings: vi.fn(async () => []) as never,
+        notifyTeam: async () => {}
+      }
+    );
+    expect(result.rewritten).toBe(true);
+    expect(result.reason).not.toBe("late_join_meeting_active");
+  });
 });

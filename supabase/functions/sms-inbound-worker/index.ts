@@ -107,7 +107,7 @@ import {
 import {
   lateJoinNeedsCalendarCheck,
   lateJoinRewriteReply,
-  replyInvitesImmediateJoin
+  replyAffirmsLateJoin
 } from "../_shared/late_join.ts";
 import {
   NO_EM_DASH_PROMPT_LINE,
@@ -497,8 +497,7 @@ function unverifiedSmsReply(
 ): string {
   if (
     lateJoinNeedsCalendarCheck({ customerText, reply }) &&
-    (replyInvitesImmediateJoin(reply) ||
-      /\b(?:no worries|yes|yep|sure|absolutely|of course)\b/i.test(reply))
+    replyAffirmsLateJoin(reply)
   ) {
     return lateJoinRewriteReply();
   }

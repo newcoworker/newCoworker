@@ -44,7 +44,7 @@ import {
   lateJoinDecision,
   lateJoinNeedsCalendarCheck,
   lateJoinRewriteReply,
-  replyInvitesImmediateJoin,
+  replyAffirmsLateJoin,
   type LateJoinCalendarEvidence
 } from "../../../supabase/functions/_shared/late_join";
 
@@ -880,8 +880,7 @@ export async function guardOutgoingTimeConfirmation(
   const lateJoin =
     args.audience !== "owner" &&
     lateJoinNeedsCalendarCheck({ customerText: currentTurn, reply: args.reply }) &&
-    (replyInvitesImmediateJoin(args.reply) ||
-      /\b(?:no worries|yes|yep|sure|absolutely|of course)\b/i.test(args.reply));
+    replyAffirmsLateJoin(args.reply);
   if (lateJoin) {
     const now = args.now ?? new Date();
     const identifiers = attendeeIdentifiers(args);
@@ -901,27 +900,33 @@ export async function guardOutgoingTimeConfirmation(
       }
     }
     const decision = lateJoinDecision({ evidence, now });
-    if (decision.allowed) {
+    if (decision.allowed && !needsCheck) {
       const result = { reply: args.reply, rewritten: false, reason: decision.reason };
       logDecision(result, "matched");
       return result;
     }
-    const result = {
-      reply: lateJoinRewriteReply(evidence.bookingLink),
-      rewritten: true,
-      reason: decision.reason
-    };
-    const notify = deps?.notifyTeam ?? notifyAvailabilityHandoff;
-    try {
-      await notify(args.businessId, decision.reason);
-    } catch (err) {
-      logger.warn("availability handoff notify failed", {
-        businessId: args.businessId,
-        error: err instanceof Error ? err.message : String(err)
-      });
+    if (decision.allowed) {
+      // The join is fine, but the reply also confirms a clock time. That
+      // time still owes the slot or booking verification below; an
+      // allowed join must not wave an unverified time through.
+    } else {
+      const result = {
+        reply: lateJoinRewriteReply(evidence.bookingLink),
+        rewritten: true,
+        reason: decision.reason
+      };
+      const notify = deps?.notifyTeam ?? notifyAvailabilityHandoff;
+      try {
+        await notify(args.businessId, decision.reason);
+      } catch (err) {
+        logger.warn("availability handoff notify failed", {
+          businessId: args.businessId,
+          error: err instanceof Error ? err.message : String(err)
+        });
+      }
+      logDecision(result, evidence.readable ? "matched" : "failed");
+      return result;
     }
-    logDecision(result, evidence.readable ? "matched" : "failed");
-    return result;
   }
   // The lead's own booking passes before the slot lookup runs, so a time
   // the business already confirmed is never denied by a slot read that

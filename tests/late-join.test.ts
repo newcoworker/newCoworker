@@ -4,6 +4,7 @@ import {
   lateJoinDecision,
   lateJoinNeedsCalendarCheck,
   lateJoinRewriteReply,
+  replyAffirmsLateJoin,
   replyInvitesImmediateJoin
 } from "../supabase/functions/_shared/late_join.ts";
 
@@ -37,6 +38,28 @@ describe("late-join detector", () => {
         reply: "Anytime."
       })
     ).toBe(false);
+  });
+});
+
+describe("replyAffirmsLateJoin", () => {
+  it.each([
+    "Yes!",
+    "Yes, absolutely, go ahead.",
+    "No worries at all, jump on in: https://zoom.example.com/j/123",
+    "Of course, the meeting is still going, come join us whenever you are ready"
+  ])("affirms %s", (text) => {
+    expect(replyAffirmsLateJoin(text)).toBe(true);
+  });
+
+  it.each([
+    "",
+    "No worries, let's reschedule for tomorrow.",
+    "Sure, what time tomorrow works for you?",
+    "Yes, we already wrapped up, but I can talk tomorrow.",
+    "Sorry, the call already ended. Yes, let's book another time.",
+    "Yes, that works for me, I will send the paperwork over this afternoon."
+  ])("does not affirm %s", (text) => {
+    expect(replyAffirmsLateJoin(text)).toBe(false);
   });
 });
 
