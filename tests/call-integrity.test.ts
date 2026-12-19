@@ -437,6 +437,54 @@ describe("detectCallIntegrity invented_contact_number", () => {
     );
     expect(findings[0]!.number).toBe("480-555-0114");
   });
+
+  it("allows a callback number the caller already spoke, even when it is not the caller ID", () => {
+    // 2026-12-18 call on Amy Laidlaw: the caller gave a callback number, ASR
+    // transcribed the first digit wrong, and the AI read that transcription
+    // back to confirm. The sweep allowlist holds caller_e164, not a number
+    // the caller themselves spoke, so invented_contact_number fired on a
+    // correct confirmation. Fake 555 values stand in for the live digits.
+    const findings = detectCallIntegrity(
+      [
+        t("caller", "333-555-0199"),
+        t(
+          "assistant",
+          "Got it, 333-555-0199. One moment while I get Gabrielle on the line..."
+        )
+      ],
+      { allowedNumbers: new Set(["602-555-0122", "833-555-0100"]) }
+    );
+    expect(findings.map((f) => f.kind)).not.toContain("invented_contact_number");
+  });
+
+  it("still flags an unowned number the assistant spoke before the caller echoed it", () => {
+    // Ordering is the whole point: a later caller echo must not launder a
+    // fabrication the AI already said. "Wait, 480-555-0112?" after the AI
+    // invented that number is still invented_contact_number.
+    const findings = detectCallIntegrity(
+      [
+        t("assistant", "If you're still interested, give us a call back at 480-555-0112."),
+        t("caller", "Wait, 480-555-0112?")
+      ],
+      { allowedNumbers: allowed }
+    );
+    const invented = findings.filter((f) => f.kind === "invented_contact_number");
+    expect(invented).toHaveLength(1);
+    expect(invented[0]!.number).toBe("480-555-0112");
+  });
+
+  it("still flags a different unowned number even after the caller spoke another", () => {
+    const findings = detectCallIntegrity(
+      [
+        t("caller", "You can reach me at 333-555-0199."),
+        t("assistant", "Got it, 333-555-0199. Or call us back at 480-555-0112.")
+      ],
+      { allowedNumbers: allowed }
+    );
+    const invented = findings.filter((f) => f.kind === "invented_contact_number");
+    expect(invented).toHaveLength(1);
+    expect(invented[0]!.number).toBe("480-555-0112");
+  });
 });
 
 describe("partitionBlockedFindings", () => {
