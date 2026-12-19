@@ -67,6 +67,10 @@ async function seedJob(
       business_id: biz,
       status: "pending",
       customer_e164: LEAD,
+      // Seeds bypass the webhook evaluation, so the decision is final by
+      // default; without the stamp the claim gate holds fresh jobs for
+      // the 60 second fallback.
+      reply_decision_final_at: new Date().toISOString(),
       payload: { data: { payload: { from: { phone_number: LEAD }, text } } },
       ...over
     })
@@ -209,6 +213,7 @@ describe("per-contact FIFO claim (PR #566 fix 4)", () => {
         .insert({
           business_id: biz,
           status: "pending",
+          reply_decision_final_at: new Date().toISOString(),
           customer_e164: "+14165550199",
           payload: {
             data: { payload: { from: { phone_number: "+14165550199" }, text: "from lead two" } }

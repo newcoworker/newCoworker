@@ -133,6 +133,9 @@ async function enqueueSmsJobWithTo(
     .insert({
       business_id: biz,
       status: "pending",
+      // Seeds bypass the webhook, so the reply decision is already final:
+      // without the stamp the claim gate holds the job for 60 seconds.
+      reply_decision_final_at: new Date().toISOString(),
       payload: {
         data: {
           payload: {

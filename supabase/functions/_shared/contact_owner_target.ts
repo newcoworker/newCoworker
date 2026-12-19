@@ -71,7 +71,10 @@ type AnyClient = any;
  */
 export const CONTACT_SCOPED_TASK_TYPES: ReadonlySet<string> = new Set([
   "sms_needs_human",
-  "sms_customer_reply"
+  "sms_customer_reply",
+  // A flow-suppressed text nobody handled is about that one contact, so it
+  // redirects to the contact's owner like the other two.
+  "sms_suppressed_unhandled"
 ]);
 
 /**

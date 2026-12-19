@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 
 vi.mock("@/lib/calendar-tools/handlers", () => ({
-  findCalendarSlots: vi.fn()
+  findCalendarSlots: vi.fn(),
+  getWorkspaceBusyBlocks: vi.fn()
 }));
 vi.mock("@/lib/booking-page/service", () => ({
   listSlotsForBusiness: vi.fn()
@@ -2061,5 +2062,215 @@ describe("availability guard booking-link rework (NCPO review, Nov 20 2026)", ()
     expect(result.rewritten).toBe(true);
     expect(result.reason).toBe("already_booked_link_removed");
     expect(result.reply).not.toContain("calendly.com");
+  });
+});
+
+describe("availability guard late-join gate", () => {
+  const lateNow = new Date("2026-12-18T18:29:00.000Z");
+  const ask = "is it too late to jump on now?";
+  const invite = "No worries at all, jump on in: https://zoom.example.com/j/123";
+
+  it("rewrites when the next event starts in 1 minute", async () => {
+    const alerts: string[] = [];
+    const result = await guardOutgoingTimeConfirmation(
+      {
+        businessId: BIZ,
+        reply: invite,
+        customerText: ask,
+        now: lateNow,
+        timezone: "America/Phoenix",
+        customerPhone: "+15555550101"
+      },
+      {
+        lateJoinCalendar: async () => ({
+          readable: true,
+          contactMeetingActive: true,
+          nextEventStartsAt: "2026-12-18T18:30:00.000Z",
+          bookingLink: "https://book.example.com/test"
+        }),
+        notifyTeam: async (_id, reason) => {
+          alerts.push(reason);
+        }
+      }
+    );
+    expect(result.rewritten).toBe(true);
+    expect(result.reason).toBe("late_join_next_event_soon");
+    expect(result.reply).toContain("https://book.example.com/test");
+    expect(result.reply).not.toContain("jump on in");
+    expect(alerts).toEqual(["late_join_next_event_soon"]);
+  });
+
+  it("allows the join when the meeting is active and nothing is upcoming", async () => {
+    const result = await guardOutgoingTimeConfirmation(
+      {
+        businessId: BIZ,
+        reply: invite,
+        customerText: ask,
+        now: lateNow,
+        timezone: "America/Phoenix",
+        customerPhone: "+15555550101"
+      },
+      {
+        lateJoinCalendar: async () => ({
+          readable: true,
+          contactMeetingActive: true,
+          nextEventStartsAt: null
+        }),
+        notifyTeam: async () => {}
+      }
+    );
+    expect(result).toEqual({
+      reply: invite,
+      rewritten: false,
+      reason: "late_join_meeting_active"
+    });
+  });
+
+  it.each([
+    ["an Error", new Error("notify down")],
+    ["a non-Error", "notify down"]
+  ])("still rewrites when the team notify throws %s", async (_label, thrown) => {
+    const result = await guardOutgoingTimeConfirmation(
+      {
+        businessId: BIZ,
+        reply: invite,
+        customerText: ask,
+        now: lateNow,
+        timezone: "America/Phoenix",
+        customerPhone: "+15555550101"
+      },
+      {
+        lateJoinCalendar: async () => ({
+          readable: true,
+          contactMeetingActive: true,
+          nextEventStartsAt: "2026-12-18T18:30:00.000Z",
+          bookingLink: "https://book.example.com/test"
+        }),
+        notifyTeam: async () => {
+          throw thrown;
+        }
+      }
+    );
+    expect(result.rewritten).toBe(true);
+    expect(result.reason).toBe("late_join_next_event_soon");
+    expect(result.reply).toContain("https://book.example.com/test");
+    expect(result.reply).not.toContain("jump on in");
+  });
+
+  it("fails closed on a bare affirmation with no identity and no clock", async () => {
+    const alerts: string[] = [];
+    const result = await guardOutgoingTimeConfirmation(
+      {
+        businessId: BIZ,
+        reply: "Yes, absolutely, go ahead.",
+        customerText: ask,
+        timezone: "America/Phoenix"
+      },
+      {
+        notifyTeam: async (_id, reason) => {
+          alerts.push(reason);
+        }
+      }
+    );
+    expect(result.rewritten).toBe(true);
+    expect(result.reason).toBe("late_join_calendar_unreadable");
+    expect(alerts).toEqual(["late_join_calendar_unreadable"]);
+  });
+
+  it("fails closed when the calendar throws a non-Error, default notify", async () => {
+    const result = await guardOutgoingTimeConfirmation(
+      {
+        businessId: BIZ,
+        reply: invite,
+        customerText: ask,
+        now: lateNow,
+        timezone: "America/Phoenix",
+        customerPhone: "+15555550101"
+      },
+      {
+        lateJoinCalendar: async () => {
+          throw "calendar down";
+        }
+      }
+    );
+    expect(result.rewritten).toBe(true);
+    expect(result.reason).toBe("late_join_calendar_unreadable");
+    expect(result.reply).not.toContain("jump on in");
+  });
+
+  it("fails closed when the calendar cannot be read", async () => {
+    const result = await guardOutgoingTimeConfirmation(
+      {
+        businessId: BIZ,
+        reply: invite,
+        customerText: ask,
+        now: lateNow,
+        timezone: "America/Phoenix",
+        customerPhone: "+15555550101"
+      },
+      {
+        lateJoinCalendar: async () => {
+          throw new Error("calendar down");
+        },
+        notifyTeam: async () => {}
+      }
+    );
+    expect(result.rewritten).toBe(true);
+    expect(result.reason).toBe("late_join_calendar_unreadable");
+    expect(result.reply).not.toContain("jump on in");
+  });
+
+  it("leaves a decline that merely contains an affirmation alone", async () => {
+    const alerts: string[] = [];
+    const reply = "No worries, we already wrapped up. Let's reschedule for tomorrow.";
+    const result = await guardOutgoingTimeConfirmation(
+      {
+        businessId: BIZ,
+        reply,
+        customerText: ask,
+        now: lateNow,
+        timezone: "America/Phoenix",
+        customerPhone: "+15555550101"
+      },
+      {
+        lateJoinCalendar: async () => ({
+          readable: false,
+          contactMeetingActive: false
+        }),
+        notifyTeam: async (_id, reason) => {
+          alerts.push(reason);
+        }
+      }
+    );
+    expect(result.rewritten).toBe(false);
+    expect(result.reply).toBe(reply);
+    expect(alerts).toEqual([]);
+  });
+
+  it("still verifies a clock time confirmed alongside an allowed join", async () => {
+    const reply =
+      "Yes, jump on in: https://zoom.example.com/j/123. You are also confirmed for 12pm EDT tomorrow.";
+    const result = await guardOutgoingTimeConfirmation(
+      {
+        businessId: BIZ,
+        reply,
+        customerText: ask,
+        now: lateNow,
+        timezone: "America/New_York",
+        customerPhone: "+15555550101"
+      },
+      {
+        lateJoinCalendar: async () => ({
+          readable: true,
+          contactMeetingActive: true,
+          nextEventStartsAt: null
+        }),
+        findSlots: vi.fn(closedSlots()) as never,
+        findUpcomingBookings: vi.fn(async () => []) as never,
+        notifyTeam: async () => {}
+      }
+    );
+    expect(result.rewritten).toBe(true);
+    expect(result.reason).not.toBe("late_join_meeting_active");
   });
 });

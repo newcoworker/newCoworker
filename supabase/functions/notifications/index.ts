@@ -589,6 +589,8 @@ serve(async (req: Request) => {
                 ? truncateAtWord(aiflowOwnerSummary, 320)
                 : record.task_type === "sms_customer_reply"
                   ? truncateAtWord(`${replyLabel} texted back${replyPreview ? `: "${replyPreview}"` : ""}. Reply from Messages on your dashboard.`, 320)
+                  : record.task_type === "sms_suppressed_unhandled"
+                    ? truncateAtWord(`${replyLabel} texted${replyPreview ? `: "${replyPreview}"` : ""}. The automation handling it did not reply or alert the team, so please reply from Messages on your dashboard.`, 320)
                   : record.task_type === "owner_notify_fallback"
                     ? truncateAtWord(fallbackMessage || "Your AI coworker has an update for you.", 320)
                     : `URGENT ${record.task_type}`
@@ -646,7 +648,9 @@ serve(async (req: Request) => {
     // their per-contact dedupe/coalesce lookups (payload->>contactE164) can
     // find prior pages, see _shared/needs_human.ts and
     // _shared/customer_reply_alert.ts.
-    ...((record.task_type === "sms_needs_human" || record.task_type === "sms_customer_reply") &&
+    ...((record.task_type === "sms_needs_human" ||
+      record.task_type === "sms_customer_reply" ||
+      record.task_type === "sms_suppressed_unhandled") &&
     record.log_payload?.contact_e164
       ? { contactE164: String(record.log_payload.contact_e164) }
       : {}),
@@ -671,6 +675,17 @@ serve(async (req: Request) => {
     // _shared/customer_reply_alert.ts.
     ...(record.task_type === "sms_customer_reply" && record.log_payload?.job_id
       ? { jobId: String(record.log_payload.job_id) }
+      : {}),
+    // Suppressed-reply backstop alerts stamp the job and owning runs so the
+    // sweep's evidence check finds a prior delivered alert for this exact
+    // text (payload->>jobId) and never pages twice for it.
+    ...(record.task_type === "sms_suppressed_unhandled" && record.log_payload?.job_id
+      ? {
+          jobId: String(record.log_payload.job_id),
+          runIds: Array.isArray(record.log_payload.run_ids)
+            ? record.log_payload.run_ids.map((id: unknown) => String(id))
+            : []
+        }
       : {}),
     // Owner-notify fallbacks stamp run + step so the module's per-step
     // dedupe (payload->>runId + payload->>stepIndex) can find prior

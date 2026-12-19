@@ -32,7 +32,21 @@ import {
 } from "../../../supabase/functions/_shared/availability_confirmation";
 import { inboundAsksToChangeBooking } from "../../../supabase/functions/_shared/knowledge_precedence";
 import { notifyAvailabilityHandoff } from "./availability-handoff";
-import { findCalendarSlots, type CalendarToolResult, type FindSlotsArgs } from "./handlers";
+import {
+  findCalendarSlots,
+  getWorkspaceBusyBlocks,
+  type CalendarToolResult,
+  type FindSlotsArgs
+} from "./handlers";
+import { searchWorkspaceCalendars } from "./event-search";
+import { resolveCalendarConnection } from "@/lib/voice-tools/connections";
+import {
+  lateJoinDecision,
+  lateJoinNeedsCalendarCheck,
+  lateJoinRewriteReply,
+  replyAffirmsLateJoin,
+  type LateJoinCalendarEvidence
+} from "../../../supabase/functions/_shared/late_join";
 
 const DURATION_MINUTES = 30;
 // After the requested instant misses, look forward this far for the next
@@ -58,6 +72,11 @@ type AvailabilityGuardDeps = {
     businessId: string,
     ids: AttendeeIdentifiers
   ) => Promise<UpcomingAttendeeBooking[]>;
+  lateJoinCalendar?: (
+    businessId: string,
+    ids: AttendeeIdentifiers,
+    now: Date
+  ) => Promise<LateJoinCalendarEvidence>;
 };
 
 /** Alert reason when the lead's own booking lookup fails outright. */
@@ -741,6 +760,68 @@ async function checkAssertedBooking(
   return { result, bookingLookup: "none" };
 }
 
+
+/**
+ * Calendar evidence for a late-join invitation. The contact search proves
+ * whether their meeting is the active event; workspace busy blocks prove
+ * whether another event starts in the next 15 minutes. Any incomplete read
+ * is unreadable, so the caller fails closed instead of confirming a join.
+ */
+async function readLateJoinCalendarEvidence(
+  businessId: string,
+  ids: AttendeeIdentifiers,
+  now: Date
+): Promise<LateJoinCalendarEvidence> {
+  const windowStart = new Date(now.getTime() - 3 * 60 * 60 * 1000);
+  const search = await searchWorkspaceCalendars(businessId, {
+    email: ids.email,
+    phone: ids.phones,
+    days: 1,
+    now: windowStart
+  });
+  if (search.incomplete || search.unreadable) {
+    return { readable: false, contactMeetingActive: false };
+  }
+  const activeStarts: number[] = [];
+  let contactMeetingActive = false;
+  for (const event of search.events) {
+    if (event.allDay || !event.start) continue;
+    const startMs = Date.parse(event.start);
+    if (!Number.isFinite(startMs) || startMs > now.getTime()) continue;
+    const endMs = event.end ? Date.parse(event.end) : startMs + 60 * 60 * 1000;
+    if (Number.isFinite(endMs) && endMs > now.getTime()) {
+      contactMeetingActive = true;
+      activeStarts.push(startMs);
+    }
+  }
+  const conn = await resolveCalendarConnection(businessId);
+  if (!conn || conn.needsReauth || (conn.provider !== "google" && conn.provider !== "microsoft")) {
+    return { readable: false, contactMeetingActive };
+  }
+  const busy = await getWorkspaceBusyBlocks(
+    businessId,
+    conn,
+    windowStart,
+    new Date(now.getTime() + 15 * 60 * 1000)
+  );
+  if (!busy || !busy.complete) return { readable: false, contactMeetingActive };
+  const next = busy.busy
+    .map((block) => block.start.getTime())
+    .filter(
+      (startMs) =>
+        Number.isFinite(startMs) &&
+        startMs > now.getTime() &&
+        startMs <= now.getTime() + 15 * 60 * 1000 &&
+        !activeStarts.some((activeMs) => Math.abs(activeMs - startMs) <= MATCH_MS)
+    )
+    .sort((a, b) => a - b)[0];
+  return {
+    readable: true,
+    contactMeetingActive,
+    nextEventStartsAt: next ? new Date(next).toISOString() : null
+  };
+}
+
 export async function guardOutgoingTimeConfirmation(
   args: {
     businessId: string;
@@ -796,6 +877,57 @@ export async function guardOutgoingTimeConfirmation(
       bookingLookup
     });
   };
+  const lateJoin =
+    args.audience !== "owner" &&
+    lateJoinNeedsCalendarCheck({ customerText: currentTurn, reply: args.reply }) &&
+    replyAffirmsLateJoin(args.reply);
+  if (lateJoin) {
+    const now = args.now ?? new Date();
+    const identifiers = attendeeIdentifiers(args);
+    let evidence: LateJoinCalendarEvidence = {
+      readable: false,
+      contactMeetingActive: false
+    };
+    if (identifiers) {
+      try {
+        const read = deps?.lateJoinCalendar ?? readLateJoinCalendarEvidence;
+        evidence = await read(args.businessId, identifiers, now);
+      } catch (err) {
+        logger.warn("availability guard late-join calendar lookup failed", {
+          businessId: args.businessId,
+          error: err instanceof Error ? err.message : String(err)
+        });
+      }
+    }
+    const decision = lateJoinDecision({ evidence, now });
+    if (decision.allowed && !needsCheck) {
+      const result = { reply: args.reply, rewritten: false, reason: decision.reason };
+      logDecision(result, "matched");
+      return result;
+    }
+    if (decision.allowed) {
+      // The join is fine, but the reply also confirms a clock time. That
+      // time still owes the slot or booking verification below; an
+      // allowed join must not wave an unverified time through.
+    } else {
+      const result = {
+        reply: lateJoinRewriteReply(evidence.bookingLink),
+        rewritten: true,
+        reason: decision.reason
+      };
+      const notify = deps?.notifyTeam ?? notifyAvailabilityHandoff;
+      try {
+        await notify(args.businessId, decision.reason);
+      } catch (err) {
+        logger.warn("availability handoff notify failed", {
+          businessId: args.businessId,
+          error: err instanceof Error ? err.message : String(err)
+        });
+      }
+      logDecision(result, evidence.readable ? "matched" : "failed");
+      return result;
+    }
+  }
   // The lead's own booking passes before the slot lookup runs, so a time
   // the business already confirmed is never denied by a slot read that
   // cannot see it (a Zoom add-on booking, a calendar that needs a

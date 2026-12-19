@@ -303,8 +303,28 @@ function candidateEmail(c: FollowUpCandidate): string {
 }
 
 function nameTokens(value: string): string[] {
-  const n = normalizeLeadName(value);
+  // An intra-word apostrophe folds into the word: "O'Brien" is the
+  // single surname token "obrien", never "o" + "brien". Split, the
+  // 1-letter particle reads as an initial and matches different
+  // people ("Sean Oscar Brien", bare "O", "D'Angelo" treated as an
+  // abbreviation of "David Angelo"). The particle-stripped surname
+  // ("brien") stays findable through surnameWithoutParticle below.
+  const n = normalizeLeadName(value.replace(/(\p{L})['’](?=\p{L})/gu, "$1"));
   return n ? n.split(" ") : [];
+}
+
+/**
+ * The surname without its apostrophe particle: "brien" for
+ * "Sean O'Brien", "angelo" for "D'Angelo". Null when the last word
+ * carries no single-letter apostrophe particle, or what follows it
+ * is not one plain word ("O'B", "O'Brien-Smith").
+ */
+function surnameWithoutParticle(value: string): string | null {
+  const last = value.trim().split(/\s+/).pop()!;
+  const m = /^\p{L}['’](.+)$/u.exec(last);
+  if (!m) return null;
+  const stripped = normalizeLeadName(m[1]!);
+  return stripped.length > 1 && !stripped.includes(" ") ? stripped : null;
 }
 
 function isInitial(token: string): boolean {
@@ -324,7 +344,48 @@ function leadNamesMatch(typed: string, stored: string): boolean {
   const full = nameTokens(stored);
   if (needle.length === 0 || full.length === 0) return false;
   if (needle.join(" ") === full.join(" ")) return true;
+  // Punctuation glued to a name part splits or joins tokens without
+  // changing the person: "J.Smith" vs "JSmith", "Mary-Jane" vs
+  // "MaryJane", "Sean OBrien" vs "Sean O'Brien". Same letters with the
+  // token breaks removed is the same full name, unless either side
+  // ends in a surname initial: "John S." glued is "Johns" and
+  // "Eric A." glued is "Erica", both different people.
+  const joined = needle.join("");
+  const surnameIsWord =
+    !isInitial(needle[needle.length - 1]!) && !isInitial(full[full.length - 1]!);
+  if (surnameIsWord && joined === full.join("")) return true;
   if (needle.length === 1 && full.some((part) => part === needle[0])) return true;
+  // A glued surname typed on its own matches the stored surname tokens
+  // joined: "OBrien" or "O'Brien" for "Sean O'Brien", "JaneWatson" for
+  // "Mary Jane Watson". Single token only: a multi-word "Jane Watson"
+  // is an exact name, not the surname tail of "Mary Jane Watson".
+  // The surname-initial guard above applies here too, so "Johns"
+  // never matches the surname of "Mary John S.".
+  if (needle.length === 1 && surnameIsWord && joined === full.slice(1).join("")) {
+    return true;
+  }
+  // A teammate may drop or add the apostrophe particle on the
+  // surname: "Brien" or "Sean Brien" for "Sean O'Brien", and the
+  // reverse. The particle is never a token of its own, so bare "O"
+  // matches nobody and "Sean Oscar Brien" stays a different person.
+  const storedSurname = surnameWithoutParticle(stored);
+  if (
+    storedSurname &&
+    needle[needle.length - 1] === storedSurname &&
+    (needle.length === 1 ||
+      needle.slice(0, -1).join(" ") === full.slice(0, -1).join(" "))
+  ) {
+    return true;
+  }
+  const typedSurname = surnameWithoutParticle(typed);
+  if (
+    typedSurname &&
+    full[full.length - 1] === typedSurname &&
+    (needle.length === 1 ||
+      needle.slice(0, -1).join(" ") === full.slice(0, -1).join(" "))
+  ) {
+    return true;
+  }
   return initialsAlign(needle, full);
 }
 

@@ -214,6 +214,38 @@ describe("guardLeadOutboundSms", () => {
     expect(out).toEqual({ ok: true, text: `See you tomorrow. ${STOP_SUFFIX}` });
   });
 
+  it("omits the footer in an active conversation with no earlier footer", async () => {
+    const explicit = await guardLeadOutboundSms(db({}), {
+      businessId: biz,
+      toE164: "+15555550101",
+      body: "No problem, see you in 5 minutes.",
+      conversationActive: true
+    });
+    expect(explicit).toEqual({ ok: true, text: "No problem, see you in 5 minutes." });
+
+    const fromThread = await guardLeadOutboundSms(
+      db({ sms_inbound_jobs: { data: [{ id: "job-1" }], error: null } }),
+      {
+        businessId: biz,
+        toE164: "+15555550101",
+        body: "No problem, see you in 5 minutes."
+      }
+    );
+    expect(fromThread).toEqual({ ok: true, text: "No problem, see you in 5 minutes." });
+
+    const spanish = await guardLeadOutboundSms(db({}), {
+      businessId: biz,
+      toE164: "+15555550101",
+      body: "No hay problema, nos vemos en 5 minutos.",
+      locale: "es",
+      conversationActive: true
+    });
+    expect(spanish).toEqual({
+      ok: true,
+      text: "No hay problema, nos vemos en 5 minutos."
+    });
+  });
+
   it("strips the footer when an earlier text already carried it", async () => {
     const out = await guardLeadOutboundSms(
       db({
@@ -261,6 +293,88 @@ describe("guardLeadOutboundSms", () => {
       { businessId: biz, toE164: "+15551212000", body: "See you tomorrow." }
     );
     expect(erred).toEqual({ ok: true, text: "See you tomorrow." });
+  });
+
+  it("leaves the body unchanged when the inbound conversation read throws", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const inboundThrow = (thrown: unknown) => ({
+        from(table: string) {
+          if (table === "sms_inbound_jobs") {
+            return {
+              select(columns: string) {
+                if (columns === "id") throw thrown;
+                return chain({ data: [], error: null });
+              }
+            };
+          }
+          return chain({ data: [], error: null });
+        }
+      });
+      const errored = await guardLeadOutboundSms(inboundThrow(new Error("inbound store down")), {
+        businessId: "biz-inbound-throw",
+        toE164: "+15555550101",
+        body: "See you tomorrow."
+      });
+      expect(errored).toEqual({ ok: true, text: "See you tomorrow." });
+      expect(warn).toHaveBeenCalledWith(
+        "opt-out footer conversation state: sms_inbound_jobs read failed",
+        "inbound store down"
+      );
+      const stringThrown = await guardLeadOutboundSms(inboundThrow("boom"), {
+        businessId: "biz-inbound-throw-string",
+        toE164: "+15555550101",
+        body: "See you tomorrow."
+      });
+      expect(stringThrown).toEqual({ ok: true, text: "See you tomorrow." });
+      expect(warn).toHaveBeenCalledWith(
+        "opt-out footer conversation state: sms_inbound_jobs read failed",
+        "boom"
+      );
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("leaves the body unchanged when the business id is blank", async () => {
+    const out = await guardLeadOutboundSms(db({}), {
+      businessId: "  ",
+      toE164: "+15555550101",
+      body: "See you tomorrow."
+    });
+    expect(out).toEqual({ ok: true, text: "See you tomorrow." });
+  });
+
+  it("reads inbound state from a bare thenable query with no is/limit/maybeSingle", async () => {
+    const bare = {
+      from(table: string) {
+        if (table === "sms_inbound_jobs") {
+          return {
+            select(columns: string) {
+              if (columns === "id") {
+                const rows = {
+                  then(onFulfilled: (value: ReadResult) => unknown) {
+                    return Promise.resolve({
+                      data: [{ id: "job-1" }],
+                      error: null
+                    }).then(onFulfilled);
+                  }
+                };
+                return { eq: () => ({ eq: () => ({ is: () => rows }) }) };
+              }
+              return chain({ data: [], error: null });
+            }
+          };
+        }
+        return chain({ data: [], error: null });
+      }
+    };
+    const out = await guardLeadOutboundSms(bare, {
+      businessId: "biz-inbound-bare",
+      toE164: "+15555550101",
+      body: "No problem, see you in 5 minutes."
+    });
+    expect(out).toEqual({ ok: true, text: "No problem, see you in 5 minutes." });
   });
 
   it("returns the trimmed body when there is no recipient", async () => {

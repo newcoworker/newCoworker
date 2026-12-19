@@ -1035,6 +1035,9 @@ describe("referralDisplayNameUpgrade and fullerLeadName", () => {
     expect(referralDisplayNameUpgrade("Ann B.", "Ann")).toBeNull();
     expect(referralDisplayNameUpgrade(null, "First Last")).toBeNull();
     expect(referralDisplayNameUpgrade("First L.", undefined)).toBeNull();
+    // An apostrophe particle is not an abbreviation initial, so an
+    // apostrophe surname is never "upgraded" to a different name.
+    expect(referralDisplayNameUpgrade("D'Angelo", "David Angelo")).toBeNull();
   });
 
   it("prefers whichever side is the fuller name of the same person", () => {

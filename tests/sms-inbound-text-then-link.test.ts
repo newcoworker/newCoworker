@@ -57,7 +57,9 @@ describe("persist inbound before AiFlow trigger eval", () => {
 
   it("skips enqueue when an active run already carries this trigger URL", () => {
     expect(webhook).toContain('from "../_shared/ai_flows/trigger_url_dedupe.ts"');
-    expect(webhook).toContain("findActiveRunWithTriggerUrl(supabase, { businessId, flowId: m.id, url: m.url })");
+    expect(webhook).toContain("findActiveRunWithTriggerUrl(supabase, {");
+    expect(webhook).toContain("flowId: m.id,");
+    expect(webhook).toContain("url: m.url");
   });
 
   it("Safe Mode also persists before evaluate so a forwarded lead can still correlate", () => {
@@ -97,7 +99,7 @@ describe("persist inbound before AiFlow trigger eval", () => {
     expect(smEval).toBeGreaterThan(smPauseCall);
   });
 
-  it("inserts pending jobs with suppress_reply true, then un-suppresses only when no flow owns the turn", () => {
+  it("inserts pending jobs suppressed and non-final, then stamps the decision either way", () => {
     const persistComment = webhook.indexOf(
       "Persist the inbound job BEFORE wait-resume / trigger evaluation"
     );
@@ -106,10 +108,16 @@ describe("persist inbound before AiFlow trigger eval", () => {
       webhook.indexOf("await evaluateAndEnqueueAiFlows", persistComment)
     );
     expect(pendingBlock).toContain("suppress_reply: true");
-    expect(webhook).toContain("if (!(suppressingRunQueued || waitOwnsCoworker))");
+    expect(pendingBlock).toContain("reply_decision_final_at: null");
+    expect(pendingBlock).toContain("suppressing_run_ids: null");
+    // Suppressing: stamp final and record the owning runs.
+    expect(webhook).toContain("if (suppressingRunQueued || waitOwnsCoworker)");
+    expect(webhook).toContain("suppressing_run_ids: ownerRunIds");
+    expect(webhook).toContain("waitResume.suppressingResumedIds");
+    expect(webhook).toContain("evalOutcome.suppressingRunIds");
+    // Unsuppressing: the RPC flips, stamps, reopens, and slides atomically.
     expect(webhook).toContain("unsuppress_and_slide_sms_reply");
-    expect(webhook).toContain(".update({ suppress_reply: false })");
-    expect(webhook).toContain('.eq("status", "pending")');
+    expect(webhook).toContain('.eq("last_error", "suppressed_by_ai_flow")');
   });
 
   it("treats 23505 on run insert as queued so the unique URL index closes the sibling race", () => {

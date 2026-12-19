@@ -848,6 +848,41 @@ export async function leadThreadHasOptOutFooter(
   return [...outbound, ...replies].some(bodyHasOptOutInstruction);
 }
 
+/**
+ * Whether this contact has ever sent a non-staff inbound SMS. That makes the
+ * thread a two-way conversation, so a reply inside it is not cold outreach
+ * and must not gain an opt-out footer merely because earlier sends used a
+ * path that did not log one. Null means the thread state could not be read.
+ */
+async function leadThreadHasInboundSms(
+  db: Db,
+  businessId: string,
+  toE164: string
+): Promise<boolean | null> {
+  const phone = toE164.trim();
+  if (!businessId.trim() || !phone) return null;
+  try {
+    let query = db.from("sms_inbound_jobs").select("id").eq("business_id", businessId);
+    if (typeof query.eq === "function") query = query.eq("customer_e164", phone);
+    if (typeof query.is === "function") {
+      query = query.is("staff_kind", null);
+      if (typeof query.is === "function") query = query.is("deleted_at", null);
+    }
+    if (typeof query.limit === "function") query = query.limit(1);
+    else if (typeof query.maybeSingle === "function") query = query.maybeSingle();
+    const result = (await query) as ReadResult;
+    if (!result || result.error) return null;
+    if (result.data == null) return false;
+    return Array.isArray(result.data) ? result.data.length > 0 : true;
+  } catch (err) {
+    console.warn(
+      "opt-out footer conversation state: sms_inbound_jobs read failed",
+      err instanceof Error ? err.message : String(err)
+    );
+    return null;
+  }
+}
+
 export type GuardedLeadSms = { ok: true; text: string } | { ok: false; reason: string };
 
 /**
@@ -910,6 +945,13 @@ export async function guardLeadOutboundSms(
      * Undefined leaves flow templates alone.
      */
     emailSentThisTurn?: boolean;
+    /**
+     * True when this send answers an inbound message from the recipient.
+     * Active conversations omit the cold-outreach footer even when no
+     * earlier outbound carried one. When absent, the guard reads thread
+     * state itself.
+     */
+    conversationActive?: boolean;
   }
 ): Promise<GuardedLeadSms> {
   if (args.emailSentThisTurn === false) {
@@ -952,9 +994,19 @@ export async function guardLeadOutboundSms(
     );
     if (backed.some((value) => value === false)) return { ok: false, reason: callClaim };
   }
-  const flags = await Promise.all(
-    recipients.map((to) => leadThreadHasOptOutFooter(db, args.businessId, to))
-  );
+  const [footerFlags, conversationFlags] = await Promise.all([
+    Promise.all(recipients.map((to) => leadThreadHasOptOutFooter(db, args.businessId, to))),
+    args.conversationActive === true
+      ? Promise.resolve(recipients.map(() => true))
+      : Promise.all(
+          recipients.map((to) => leadThreadHasInboundSms(db, args.businessId, to))
+        )
+  ]);
+  const flags = recipients.map((_, index) => {
+    if (footerFlags[index] === true || conversationFlags[index] === true) return true;
+    if (footerFlags[index] === null || conversationFlags[index] === null) return null;
+    return false;
+  });
   if (flags.some((flag) => flag === null)) return { ok: true, text: args.body.trim() };
   const passed = args.locale === "es" || args.locale === "en" ? args.locale : null;
   const locale =
