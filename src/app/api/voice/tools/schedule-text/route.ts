@@ -9,6 +9,10 @@ import {
 import { scheduleTextTool } from "@/lib/sms/schedule-text";
 import { normalizeContactNumber } from "@/lib/telnyx/format";
 import { smsReachability } from "@/lib/phone/deliverability";
+import {
+  resolveCallBrandScope,
+  swapVoiceToolBookingLink
+} from "@/lib/voice-tools/call-brand";
 
 /**
  * `schedule_text`, the phone coworker's path to a FUTURE text (the same
@@ -84,11 +88,22 @@ export async function POST(request: Request) {
     });
   }
 
+  // Booking-link brand swap, same as send_follow_up_sms. A cancel
+  // carries no text and skips the scope read entirely.
+  let text = args.text;
+  if (text && args.action !== "cancel") {
+    const brandScope = await resolveCallBrandScope({
+      businessId: envelope.businessId,
+      callControlId: envelope.callControlId ?? null,
+      callerE164: envelope.callerE164 ?? null
+    });
+    text = await swapVoiceToolBookingLink(envelope.businessId, text, brandScope);
+  }
   const result = await scheduleTextTool(envelope.businessId, {
     phone: normalized.value,
     action: args.action ?? "schedule",
     sendAtIso: args.sendAtIso,
-    text: args.text,
+    text,
     confirmed: args.confirmed
   });
   return voiceToolResponse(result);

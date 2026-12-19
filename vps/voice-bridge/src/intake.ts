@@ -2702,6 +2702,12 @@ export function composeIntakeLeadSms(input: {
    * the plain Phone line is left out, so the number shows exactly once.
    */
   phoneIsCallback?: boolean;
+  /**
+   * Resolved brand display name (per-conversation brand separation).
+   * Owner-facing summaries carry a "Brand: <name>" line under the
+   * title when set; absent keeps the summary byte-identical.
+   */
+  brandDisplayName?: string;
 }): string {
   const outbound = input.callDirection === "outbound";
   // A person who says they are with Clever or HomeLight is partner staff,
@@ -2739,6 +2745,9 @@ export function composeIntakeLeadSms(input: {
           ? `${input.businessName}: Live-transfer referral (AI intake), the client's line went to voicemail, so there was nobody to capture.`
           : `${input.businessName}: New live-transfer lead (AI intake), the team missed the warm handoff, so I captured this on the call.`
   ];
+  if (input.brandDisplayName?.trim()) {
+    lines.push(`Brand: ${input.brandDisplayName.trim()}`);
+  }
   if (claim) {
     lines.push(claimConfirmationLine(claim.confirmed));
   }

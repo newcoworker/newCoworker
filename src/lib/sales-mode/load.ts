@@ -16,6 +16,11 @@ import {
 import { resolveSalesPlaybook, salesPlaybookIsCustom } from "@/lib/sales-mode/playbook";
 import { calendarBookingEnabled, composeSalesModePrompt } from "@/lib/sales-mode/prompt";
 import type { SalesModeFacts, SalesModeSurface, SalesModeToolOverride } from "@/lib/sales-mode/types";
+import type { BrandIdentity } from "@/lib/brand-sections";
+import {
+  brandBookingPage,
+  type BrandBookingPage
+} from "@/lib/voice-tools/call-brand";
 
 type Db = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
 
@@ -67,6 +72,36 @@ function warmTransfer(row: Row): boolean {
   return row.transfer_enabled !== false;
 }
 
+/**
+ * The booking page a brand-scoped prompt links to: the brand's own
+ * page when it has one (booking_pages.brand_name matching the brand),
+ * else the primary page. Rows are the raw booking_pages read; a row
+ * that is not an object is skipped, like every other row mapper here.
+ */
+function brandScopedBookingPage(
+  rows: unknown,
+  identity: BrandIdentity
+): SalesBookingPageRef | null {
+  const pages: BrandBookingPage[] = [];
+  if (Array.isArray(rows)) {
+    for (const item of rows) {
+      if (!item || typeof item !== "object") continue;
+      const row = item as Record<string, unknown>;
+      pages.push({
+        enabled: row.enabled === true,
+        slug: typeof row.slug === "string" ? row.slug : null,
+        token: typeof row.token === "string" ? row.token : null,
+        brandName: typeof row.brand_name === "string" ? row.brand_name : null,
+        isPrimary: row.is_primary === true
+      });
+    }
+  }
+  const brandPage = brandBookingPage(pages, identity);
+  if (brandPage) return brandPage;
+  const primary = pages.find((page) => page.isPrimary);
+  return primary ?? null;
+}
+
 type SalesModeState = {
   enabled: boolean;
   /** Owner text, or null when they have not customized the suggestion. */
@@ -79,8 +114,18 @@ type SalesModeState = {
 
 export async function loadSalesModeState(
   businessId: string,
-  client?: Db
+  client?: Db,
+  opts: {
+    /**
+     * Per-conversation brand (voice calls). When set, the booking
+     * link comes from the brand's own booking page instead of the
+     * primary one and the prompt names the brand. Absent keeps the
+     * primary-page prompt byte-identical.
+     */
+    brandIdentity?: BrandIdentity | null;
+  } = {}
 ): Promise<SalesModeState> {
+  const brandIdentity = opts.brandIdentity ?? null;
   const db = client ?? (await createSupabaseServiceClient());
   // Table names stay literals. A helper that did `.from(table)` is invisible
   // to the residency scan, which has to know exactly which tables are read.
@@ -95,12 +140,18 @@ export async function loadSalesModeState(
       .select("name, business_type, website_url")
       .eq("id", businessId)
       .maybeSingle(),
-    db
-      .from("booking_pages")
-      .select("enabled, slug, token")
-      .eq("business_id", businessId)
-      .eq("is_primary", true)
-      .maybeSingle(),
+    brandIdentity
+      ? db
+          .from("booking_pages")
+          .select("enabled, slug, token, brand_name, is_primary")
+          .eq("business_id", businessId)
+          .limit(20)
+      : db
+          .from("booking_pages")
+          .select("enabled, slug, token")
+          .eq("business_id", businessId)
+          .eq("is_primary", true)
+          .maybeSingle(),
     // The cap on booking_meeting_types is 10. Read them all.
     db
       .from("booking_meeting_types")
@@ -118,7 +169,12 @@ export async function loadSalesModeState(
   ]);
   const config = rowFrom("business_configs", configRes.data, configRes.error);
   const business = rowFrom("businesses", businessRes.data, businessRes.error);
-  const page = rowFrom("booking_pages", pageRes.data, pageRes.error);
+  if (brandIdentity && pageRes.error) {
+    throw new Error(`sales-mode booking_pages: ${pageRes.error.message}`);
+  }
+  const page = brandIdentity
+    ? brandScopedBookingPage(pageRes.data, brandIdentity)
+    : bookingPageRef(rowFrom("booking_pages", pageRes.data, pageRes.error));
   if (meetingsRes.error) {
     throw new Error(`sales-mode booking_meeting_types: ${meetingsRes.error.message}`);
   }
@@ -127,8 +183,9 @@ export async function loadSalesModeState(
   const storedRaw = config && typeof config.sales_playbook === "string" ? config.sales_playbook : null;
   const facts: SalesModeFacts = {
     businessId,
-    businessName:
-      business && typeof business.name === "string" && business.name.trim()
+    businessName: brandIdentity
+      ? brandIdentity.displayName
+      : business && typeof business.name === "string" && business.name.trim()
         ? business.name.trim()
         : "this business",
     businessType:
@@ -143,7 +200,7 @@ export async function loadSalesModeState(
     voiceBooks: calendarBookingEnabled(tools, "voice"),
     smsBooks: calendarBookingEnabled(tools, "sms"),
     bookingUrl: salesBookingUrl(
-      bookingPageRef(page),
+      page,
       salesBookingMeetingsFromRows(meetingsRes.data)
     ),
     warmTransfer: warmTransfer(telnyx)
@@ -166,9 +223,10 @@ export async function loadSalesModeState(
 export async function loadSalesModePrompt(
   businessId: string,
   surface: SalesModeSurface,
-  client?: Db
+  client?: Db,
+  opts: { brandIdentity?: BrandIdentity | null } = {}
 ): Promise<string | null> {
-  const state = await loadSalesModeState(businessId, client);
+  const state = await loadSalesModeState(businessId, client, opts);
   return composeSalesModePrompt({
     enabled: state.enabled,
     playbook: state.playbook,
