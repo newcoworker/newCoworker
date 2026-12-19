@@ -58,3 +58,44 @@ export function createCallerSilenceFlush(opts: {
     }
   };
 }
+
+/**
+ * In-flight suppressed-turn latch for the screener hold exit.
+ *
+ * The caller-silence flush exits SCREENER_HOLD and cues a fresh
+ * reply. If Gemini is still streaming a model turn whose earlier
+ * chunks were dropped by the hold, the remaining chunks of that
+ * turn are no longer suppressed once the hold exits: they leak out
+ * and overlap the cued answer. The bridge notes every chunk the
+ * hold drops; when the hold exits, this latch says whether the
+ * in-flight turn had suppressed audio, so the bridge can keep that
+ * turn muted (suppressTurnAudio) until its turnComplete. A turn
+ * that already completed never mutes the fresh reply.
+ */
+export type SuppressedTurnLatch = {
+  /** A model audio chunk was dropped by the screener hold. */
+  noteScreenerSuppressedAudio(): void;
+  /**
+   * The screener hold just exited. True when the in-flight model
+   * turn had suppressed audio and must stay muted until
+   * turnComplete.
+   */
+  holdExitedBeforeTurnComplete(): boolean;
+  /** The model turn ended; the next turn starts unlatched. */
+  noteModelTurnComplete(): void;
+};
+
+export function createSuppressedTurnLatch(): SuppressedTurnLatch {
+  let suppressedThisTurn = false;
+  return {
+    noteScreenerSuppressedAudio(): void {
+      suppressedThisTurn = true;
+    },
+    holdExitedBeforeTurnComplete(): boolean {
+      return suppressedThisTurn;
+    },
+    noteModelTurnComplete(): void {
+      suppressedThisTurn = false;
+    }
+  };
+}

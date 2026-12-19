@@ -3,7 +3,8 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   CALLER_SILENCE_FLUSH_MS,
-  createCallerSilenceFlush
+  createCallerSilenceFlush,
+  createSuppressedTurnLatch
 } from "../vps/voice-bridge/src/caller-silence-flush";
 
 /**
@@ -88,5 +89,61 @@ describe("caller silence flush", () => {
     expect(start).toBeGreaterThan(-1);
     const block = bridge.slice(start, start + 1200);
     expect(block).not.toContain("noteCallerTurnComplete");
+  });
+});
+
+/**
+ * Bugbot on PR #2543: the caller-silence flush exits SCREENER_HOLD
+ * and cues a fresh reply, but if Gemini is still streaming a model
+ * turn whose earlier chunks were suppressed by the hold, the rest of
+ * that in-flight turn is no longer suppressed and leaks over the new
+ * answer. The latch keeps an already-suppressed in-flight turn muted
+ * until its turnComplete.
+ */
+describe("suppressed turn latch", () => {
+  it("hold exit mid-turn keeps the suppressed in-flight turn muted", () => {
+    const latch = createSuppressedTurnLatch();
+    latch.noteScreenerSuppressedAudio();
+    expect(latch.holdExitedBeforeTurnComplete()).toBe(true);
+  });
+
+  it("hold exit with no suppressed audio this turn does not mute", () => {
+    const latch = createSuppressedTurnLatch();
+    expect(latch.holdExitedBeforeTurnComplete()).toBe(false);
+  });
+
+  it("suppressed turn that already completed does not mute the fresh reply", () => {
+    const latch = createSuppressedTurnLatch();
+    latch.noteScreenerSuppressedAudio();
+    latch.noteModelTurnComplete();
+    expect(latch.holdExitedBeforeTurnComplete()).toBe(false);
+  });
+
+  it("suppression in a later turn latches again", () => {
+    const latch = createSuppressedTurnLatch();
+    latch.noteScreenerSuppressedAudio();
+    latch.noteModelTurnComplete();
+    latch.noteScreenerSuppressedAudio();
+    expect(latch.holdExitedBeforeTurnComplete()).toBe(true);
+    latch.noteModelTurnComplete();
+    expect(latch.holdExitedBeforeTurnComplete()).toBe(false);
+  });
+
+  it("bridge wires the latch into the flush, audio path, and turnComplete", () => {
+    const bridge = readFileSync(
+      join(process.cwd(), "vps/voice-bridge/src/gemini-telnyx-bridge.ts"),
+      "utf8"
+    );
+    expect(bridge).toContain("createSuppressedTurnLatch");
+    expect(bridge).toContain("noteScreenerSuppressedAudio()");
+    expect(bridge).toContain("holdExitedBeforeTurnComplete()");
+    expect(bridge).toContain("noteModelTurnComplete()");
+    // The flush must latch suppressTurnAudio when the hold exits
+    // mid-turn, before cueing the fresh reply.
+    const flushStart = bridge.indexOf("const callerSilenceFlush");
+    expect(flushStart).toBeGreaterThan(-1);
+    const flushBlock = bridge.slice(flushStart, flushStart + 1600);
+    expect(flushBlock).toContain("holdExitedBeforeTurnComplete()");
+    expect(flushBlock).toContain("suppressTurnAudio = true");
   });
 });

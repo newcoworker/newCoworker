@@ -112,7 +112,10 @@ import {
   sellerPitchSuppressedCue,
   type VoiceLeadType
 } from "./outbound-call-guards.js";
-import { createCallerSilenceFlush } from "./caller-silence-flush.js";
+import {
+  createCallerSilenceFlush,
+  createSuppressedTurnLatch
+} from "./caller-silence-flush.js";
 import {
   callerIsLive,
   VOICEMAIL_REFUSAL_AFTER_FAILED_TRANSFER
@@ -1096,6 +1099,11 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
   // CURRENT model turn after a violation and resets at turnComplete.
   let modelAudioMuted = opts.listenOnly === true;
   let suppressTurnAudio = false;
+  // Tracks whether the in-flight model turn had chunks dropped by
+  // the screener hold, so a hold exit mid-turn can keep that turn
+  // muted until turnComplete instead of leaking its remainder over
+  // the fresh reply the exit cues.
+  const suppressedTurnLatch = createSuppressedTurnLatch();
   let guardCuesSent = 0;
   // Set once a warm transfer succeeds so we detach the AI exactly once (a
   // duplicate transfer tool-call can't schedule two teardowns).
@@ -1912,6 +1920,18 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
         const wasSuppressed = screenerHold.suppressAssistantAudio();
         if (screenerHold.noteCallerTurnComplete()) {
           emitDiag("voice_bridge_screener_hold_exited_turn_end", {});
+          // If the hold was still suppressing at exit and the
+          // in-flight model turn already had chunks dropped by it,
+          // keep the rest of that turn muted until its turnComplete;
+          // otherwise the remainder leaks out over the fresh reply
+          // cued below. (If identification already lifted suppression
+          // mid-turn, audio is legitimately flowing; do not clip it.)
+          if (
+            wasSuppressed &&
+            suppressedTurnLatch.holdExitedBeforeTurnComplete()
+          ) {
+            suppressTurnAudio = true;
+          }
           if (wasSuppressed && !modelAudioMuted) {
             try {
               session.sendRealtimeInput({
@@ -2862,6 +2882,14 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
           }
         }
         const audioChunks = extractModelAudioParts(message);
+        // Note screener-dropped chunks on the latch even when another
+        // mute reason also applies: if the hold exits mid-turn, the
+        // rest of this turn must stay muted until turnComplete.
+        const screenerSuppressesAudio =
+          outboundGuardsArmed && screenerHold.suppressAssistantAudio();
+        if (audioChunks.length > 0 && screenerSuppressesAudio) {
+          suppressedTurnLatch.noteScreenerSuppressedAudio();
+        }
         // Withheld audio is COUNTED, never silently vanished: mutedChunks in
         // the teardown diag is how a "the AI went quiet" report is told apart
         // from a session that generated nothing.
@@ -2869,7 +2897,7 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
           audioChunks.length > 0 &&
           (modelAudioMuted ||
             suppressTurnAudio ||
-            (outboundGuardsArmed && screenerHold.suppressAssistantAudio()) ||
+            screenerSuppressesAudio ||
             (ivrGate != null && partnerIntake.suppressAssistantAudio()))
         ) {
           diag.mutedChunks += audioChunks.length;
@@ -2917,6 +2945,7 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
         // releases an unfinished caller fragment.
         if (transcriptFrame.turnComplete) {
           suppressTurnAudio = false;
+          suppressedTurnLatch.noteModelTurnComplete();
           sellerPitchGuard.endTurn();
         }
       },
