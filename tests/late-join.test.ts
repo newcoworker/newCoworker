@@ -49,7 +49,12 @@ describe("replyAffirmsLateJoin", () => {
     "Of course, the meeting is still going, come join us whenever you are ready",
     "Yes, come on in, everyone is still waiting for you",
     "Yes, we are still on, come in whenever you are ready to go",
-    "Come on in, everyone is still waiting for you right now"
+    "Come on in, everyone is still waiting for you right now",
+    "The meeting is still going strong right now",
+    // Inviting the lead in now wins over a callback mention later in the
+    // same reply: the calendar check must still run.
+    "Come on in, we are still here. I will call you later about the paperwork.",
+    "Yes, come in now and I will ring you later about the forms"
   ])("affirms %s", (text) => {
     expect(replyAffirmsLateJoin(text)).toBe(true);
   });
@@ -65,6 +70,9 @@ describe("replyAffirmsLateJoin", () => {
     "Yes, I will call you back about the meeting notes from today",
     "Sure, let me call you later today about that paperwork",
     "Yes, I will call you back",
+    // Ongoing-future wording is not a join approval.
+    "We are still going to review the contract this afternoon.",
+    "Yes, we are still going to send the paperwork this afternoon.",
     "The meeting moved to the big room upstairs for today."
   ])("does not affirm %s", (text) => {
     expect(replyAffirmsLateJoin(text)).toBe(false);
