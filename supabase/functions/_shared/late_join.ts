@@ -47,6 +47,25 @@ export function replyAffirmsLateJoin(text: string): boolean {
       body
     );
   if (declines) return false;
+  // A callback or follow-up-later offer is not a late-join approval, even
+  // though it contains "call" or "meeting": "Yes, I will call you in a
+  // few minutes about the paperwork" promises a later outbound call, it
+  // does not invite the lead into the meeting that is running now.
+  const callbackOffer =
+    /\b(?:call|ring|phone) you (?:back|later|shortly|soon)\b/.test(body) ||
+    /\b(?:i'?ll|i will|let me|we'?ll|we will) (?:call|ring|phone)\b/.test(body) ||
+    /\b(?:call|ring|phone|talk|speak|chat)\b[^.!?]{0,40}\b(?:in a few minutes|in a bit|later)\b/.test(
+      body
+    ) ||
+    /\b(?:get back to you|follow up later|talk later|chat later)\b/.test(body);
+  if (callbackOffer) return false;
+  // A plain invitation to come in now is its own affirmation, with or
+  // without a yes word: "Come on in, everyone is still waiting for you".
+  const invitesIn =
+    /\b(?:come on in|come in|still waiting|waiting for you|still on|still going|still here)\b/.test(
+      body
+    );
+  if (invitesIn) return true;
   if (!/\b(?:no worries|yes|yep|sure|absolutely|of course)\b/.test(body)) return false;
   if (body.split(" ").length <= 8) return true;
   return /\b(?:join|jump|hop|link|zoom|meet|teams|call|meeting)\b/.test(body);

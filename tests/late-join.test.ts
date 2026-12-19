@@ -46,7 +46,10 @@ describe("replyAffirmsLateJoin", () => {
     "Yes!",
     "Yes, absolutely, go ahead.",
     "No worries at all, jump on in: https://zoom.example.com/j/123",
-    "Of course, the meeting is still going, come join us whenever you are ready"
+    "Of course, the meeting is still going, come join us whenever you are ready",
+    "Yes, come on in, everyone is still waiting for you",
+    "Yes, we are still on, come in whenever you are ready to go",
+    "Come on in, everyone is still waiting for you right now"
   ])("affirms %s", (text) => {
     expect(replyAffirmsLateJoin(text)).toBe(true);
   });
@@ -58,6 +61,10 @@ describe("replyAffirmsLateJoin", () => {
     "Yes, we already wrapped up, but I can talk tomorrow.",
     "Sorry, the call already ended. Yes, let's book another time.",
     "Yes, that works for me, I will send the paperwork over this afternoon.",
+    "Yes, I will call you in a few minutes about the paperwork",
+    "Yes, I will call you back about the meeting notes from today",
+    "Sure, let me call you later today about that paperwork",
+    "Yes, I will call you back",
     "The meeting moved to the big room upstairs for today."
   ])("does not affirm %s", (text) => {
     expect(replyAffirmsLateJoin(text)).toBe(false);
