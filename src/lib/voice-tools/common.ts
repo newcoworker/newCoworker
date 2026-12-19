@@ -31,6 +31,14 @@ export const voiceToolEnvelopeSchema = z.object({
    * on an older bridge, which falls back to the session context.
    */
   businessNumberE164: z.string().optional(),
+  /**
+   * Call direction as the bridge knows it, bridge-supplied like
+   * callerE164. Brand re-resolution uses it so an outbound from DID
+   * is never treated as the called number when the session row is
+   * missing; absent on an older bridge, which falls back to the
+   * session context.
+   */
+  direction: z.enum(["inbound", "outbound"]).optional(),
   args: z.record(z.string(), z.unknown()).default({}),
   /**
    * Voice-bridge call log for the booking guard. Absent on an older bridge,

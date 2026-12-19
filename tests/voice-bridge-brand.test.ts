@@ -141,7 +141,7 @@ describe("resolveVoiceBrandForCall", () => {
   });
 
   it("outbound explicit brand wins; the DID is ignored", async () => {
-    const { db } = makeDb({
+    const { db, rpcCalls } = makeDb({
       contacts: [noContact],
       sms_rowboat_threads: [emptyList],
       voice_handoff_sessions: [emptyList]
@@ -155,6 +155,12 @@ describe("resolveVoiceBrandForCall", () => {
       })
     );
     expect(state.brandKey).toBe("brandy");
+    // The outbound from DID is never stamped as the called number, so
+    // a later re-resolution cannot treat it as one.
+    expect(rpcCalls[0].args).toEqual({
+      p_call_control_id: "call-1",
+      p_patch: { brand: "brandy", business_number_e164: null }
+    });
   });
 
   it("alias-aware stored SMS brand, then prior call brand", async () => {
@@ -505,9 +511,26 @@ describe("bridge contact memory brand scoping wiring", () => {
     expect(src).toContain("scopeBrandText(recentInteractionsNote)");
     expect(src).toContain("scopeBrandText(bookingStatusNote)");
     expect(src).toContain("scopeBrandText(flowContextNote)");
-    // The tool envelope and the warm-transfer leg carry the dialed
-    // business number so unstamped calls still resolve by called DID.
-    expect(src).toContain("businessNumberE164: toE164");
+    // The warm-transfer leg carries the dialed business number so
+    // unstamped calls still resolve by called DID.
     expect(src).toContain(":bridge:bn:${fromDid}");
+    // Only the bridge-side resolution passes toE164 unconditionally,
+    // and it carries the explicit direction with it. The tool
+    // envelope and the sales-mode fetch pass the business number
+    // only on inbound calls: on outbound toE164 is the from DID
+    // originate dialed from, which must never pick the brand, and
+    // the envelope carries the direction so server re-resolution
+    // never guesses it from a missing session row.
+    expect(src.split("businessNumberE164: toE164").length - 1).toBe(1);
+    expect(
+      src.split('businessNumberE164: brandDirection === "inbound" ? toE164 : undefined')
+        .length - 1
+    ).toBe(2);
+    expect(src).toContain("direction: brandDirection");
+    const bridgeSrc = await fs.readFile(
+      join(process.cwd(), "vps/voice-bridge/src/gemini-telnyx-bridge.ts"),
+      "utf8"
+    );
+    expect(bridgeSrc).toContain("direction: cfg.direction");
   });
 });

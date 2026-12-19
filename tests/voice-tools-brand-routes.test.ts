@@ -128,6 +128,7 @@ function req(path: string, args: Record<string, unknown>) {
       callControlId: "call-1",
       callerE164: CALLER,
       businessNumberE164: "+15550001002",
+      direction: "outbound",
       args
     })
   });
@@ -148,7 +149,8 @@ describe("voice knowledge route brand scope", () => {
       businessId: BIZ,
       callControlId: "call-1",
       callerE164: CALLER,
-      businessNumberE164: "+15550001002"
+      businessNumberE164: "+15550001002",
+      direction: "outbound"
     });
     expect(lookupBusinessKnowledge).toHaveBeenCalledWith(BIZ, "trial length?", {
       callerE164: CALLER,
@@ -180,6 +182,9 @@ describe("voice document-share route brand scope", () => {
       req("/api/voice/tools/document-share", { document: "price sheet", brand: "brandx" })
     );
     expect(res.status).toBe(200);
+    expect(resolveCallBrandScope).toHaveBeenCalledWith(
+      expect.objectContaining({ direction: "outbound" })
+    );
     expect(shareDocumentTool).toHaveBeenCalledWith(
       BIZ,
       { documentRef: "price sheet", phone: CALLER },
@@ -215,7 +220,8 @@ describe("voice sms route booking link swap", () => {
       businessId: BIZ,
       callControlId: "call-1",
       callerE164: CALLER,
-      businessNumberE164: "+15550001002"
+      businessNumberE164: "+15550001002",
+      direction: "outbound"
     });
     expect(sendTelnyxSms).toHaveBeenCalledWith(
       expect.anything(),
@@ -248,6 +254,9 @@ describe("voice schedule-text route booking link swap", () => {
       })
     );
     expect(res.status).toBe(200);
+    expect(resolveCallBrandScope).toHaveBeenCalledWith(
+      expect.objectContaining({ direction: "outbound" })
+    );
     expect(scheduleTextTool).toHaveBeenCalledWith(
       BIZ,
       expect.objectContaining({
@@ -277,6 +286,9 @@ describe("voice email route booking link swap", () => {
       })
     );
     expect(res.status).toBe(200);
+    expect(resolveCallBrandScope).toHaveBeenCalledWith(
+      expect.objectContaining({ direction: "outbound" })
+    );
     expect(sendCoworkerEmail).toHaveBeenCalledWith(
       BIZ,
       expect.objectContaining({

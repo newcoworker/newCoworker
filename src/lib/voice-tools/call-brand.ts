@@ -14,7 +14,10 @@
  * number comes from the caller when it knows it (the tool envelope,
  * the sales-mode fetch) and otherwise from the session context: the
  * bridge stamps business_number_e164 next to the brand, and handoff
- * sessions carry the called DID as context.to_e164.
+ * sessions carry the called DID as context.to_e164. A caller-supplied
+ * number only counts when the call is known to be inbound (explicit
+ * direction, or a session row with no outbound flag): with direction
+ * unknown it may be an outbound from DID, which never picks a brand.
  *
  * Activation gate: brand handling runs only when the business has a
  * parseable brand_config with at least one brand. Inactive scope is
@@ -153,6 +156,18 @@ export async function resolveCallBrandScope(
 
   const direction =
     args.direction ?? (context?.outbound === true ? "outbound" : "inbound");
+  // The called number only counts on a call known to be inbound.
+  // When neither the caller nor a session row says the direction, a
+  // supplied business number may be an outbound from DID (an older
+  // bridge sent it on every call), so it is dropped rather than
+  // treated as the number the customer dialed. A session row with
+  // no outbound flag is inbound evidence on its own: outbound
+  // sessions are written with outbound: true by originate.
+  const directionKnown = args.direction != null || context !== null;
+  const calledNumber =
+    direction === "inbound" && directionKnown
+      ? (args.businessNumberE164 ?? null)
+      : null;
   const sessionBusinessNumber =
     [context?.business_number_e164, context?.to_e164].find(
       (v): v is string => typeof v === "string" && E164_RE.test(v)
@@ -254,7 +269,8 @@ export async function resolveCallBrandScope(
   const key = resolveVoiceCallBrand({
     config,
     direction,
-    businessNumber: args.businessNumberE164 ?? sessionBusinessNumber,
+    businessNumber:
+      direction === "inbound" ? (calledNumber ?? sessionBusinessNumber) : null,
     explicitBrand: stamped,
     contactTags,
     contactLeadSource,

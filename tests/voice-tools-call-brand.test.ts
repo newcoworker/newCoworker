@@ -258,6 +258,73 @@ describe("resolveCallBrandScope re-resolution evidence", () => {
     expect(scope.brandKey).toBe("brandx");
   });
 
+  it("drops a supplied business number when direction is unknown and no session row proves it", async () => {
+    // Regression (Bugbot PRRT_kwDOOKLE_c7GjzNU): an older bridge sent
+    // businessNumberE164 on every call, so on an outbound call with a
+    // missing or unreadable session row the from DID was treated as
+    // the called number and picked the wrong brand. With no explicit
+    // direction and no session context, the supplied number must not
+    // count; contact evidence decides instead.
+    for (const sessionResult of [noRow, { data: null, error: { message: "boom" } }]) {
+      const { db } = makeDb({
+        businesses: [bizActive],
+        voice_handoff_sessions: [sessionResult, { data: [], error: null }],
+        contacts: [
+          {
+            data: {
+              tags: ["brandx-lead"],
+              lead_source: null,
+              customer_e164: CALLER,
+              alias_e164s: []
+            },
+            error: null
+          }
+        ],
+        sms_rowboat_threads: [{ data: [], error: null }]
+      });
+      const scope = await resolveCallBrandScope(
+        {
+          businessId: BIZ,
+          callControlId: "call-1",
+          callerE164: CALLER,
+          businessNumberE164: "+15550001002"
+        },
+        db as never
+      );
+      expect(scope.brandKey).toBe("brandx");
+    }
+  });
+
+  it("explicit outbound direction drops the from DID even with no session row", async () => {
+    const { db } = makeDb({
+      businesses: [bizActive],
+      voice_handoff_sessions: [noRow, { data: [], error: null }],
+      contacts: [
+        {
+          data: {
+            tags: ["brandx-lead"],
+            lead_source: null,
+            customer_e164: CALLER,
+            alias_e164s: []
+          },
+          error: null
+        }
+      ],
+      sms_rowboat_threads: [{ data: [], error: null }]
+    });
+    const scope = await resolveCallBrandScope(
+      {
+        businessId: BIZ,
+        callControlId: "call-1",
+        callerE164: CALLER,
+        businessNumberE164: "+15550001002",
+        direction: "outbound"
+      },
+      db as never
+    );
+    expect(scope.brandKey).toBe("brandx");
+  });
+
   it("falls back to the session from_e164 and the prior call brand", async () => {
     const { db } = makeDb({
       businesses: [bizActive],

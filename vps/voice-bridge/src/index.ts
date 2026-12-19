@@ -1805,10 +1805,16 @@ async function bootGeminiCall(args: {
   // below stays byte-identical. Staff keep the business name and the
   // unfiltered vault; the resolution still persists so tools scope
   // the same way. Resolution never throws into call setup.
+  // Effective direction for brand purposes: a plain outbound session
+  // (not ai_intake) leaves callDirection at "inbound", so the session
+  // context flag decides. Everything brand-scoped below (resolution,
+  // tool envelope, sales-mode fetch) uses this one value.
+  const brandDirection: "inbound" | "outbound" =
+    sessionContext?.outbound === true ? "outbound" : callDirection;
   const voiceBrand = await resolveVoiceBrandForCall(supabase, {
     businessId,
     callControlId,
-    direction: sessionContext?.outbound === true ? "outbound" : callDirection,
+    direction: brandDirection,
     businessNumberE164: toE164,
     otherPartyE164: trustedFromE164,
     explicitBrand:
@@ -2600,7 +2606,12 @@ async function bootGeminiCall(args: {
               // Trusted number only: voice tools (and the interaction
               // write-through they feed) must not act on a spoofed v1 caller.
               callerE164: trustedFromE164,
-              businessNumberE164: toE164
+              // The called DID only: on outbound toE164 is the from
+              // DID originate dialed from, which must never pick the
+              // brand. Direction rides along so tool re-resolution
+              // never guesses it from a missing session row.
+              businessNumberE164: brandDirection === "inbound" ? toE164 : undefined,
+              direction: brandDirection
             }
           : undefined;
 
@@ -2806,7 +2817,9 @@ async function bootGeminiCall(args: {
                 brandCacheKey: voiceBrand.identity?.key ?? null,
                 callControlId,
                 callerE164: trustedFromE164,
-                businessNumberE164: toE164
+                // Called DID only, same rule as the tool envelope:
+                // an outbound from DID never picks the brand.
+                businessNumberE164: brandDirection === "inbound" ? toE164 : undefined
               }
             : {})
         });

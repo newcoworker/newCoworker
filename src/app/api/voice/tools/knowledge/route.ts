@@ -58,7 +58,8 @@ export async function POST(request: Request) {
       businessId: envelope.businessId,
       callControlId: envelope.callControlId ?? null,
       callerE164: envelope.callerE164 ?? null,
-      businessNumberE164: envelope.businessNumberE164 ?? null
+      businessNumberE164: envelope.businessNumberE164 ?? null,
+      direction: envelope.direction ?? null
     });
     const result = await lookupBusinessKnowledge(envelope.businessId, parsed.data.question, {
       ...(envelope.callerE164 ? { callerE164: envelope.callerE164 } : {}),
