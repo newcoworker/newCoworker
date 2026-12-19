@@ -100,17 +100,17 @@ function documentMarkedBrandKeys(
 
 /**
  * True when this document may be shared with, or quoted to, a call in
- * this brand scope. Inactive tenants share everything, exactly as
- * before. On an active tenant, an unmarked document shares, a document
- * marked only for the call's brand shares, and anything marked for
- * another brand (or for any brand when the call resolved to none)
- * does not.
+ * this brand scope. Only called for active tenants (the caller returns
+ * the list untouched when inactive, so inactive tenants share
+ * everything, exactly as before). An unmarked document shares, a
+ * document marked only for the call's brand shares, and anything
+ * marked for another brand (or for any brand when the call resolved to
+ * none) does not.
  */
 function isDocumentShareableForBrand(
   doc: BrandMarkableDocument,
   scope: BrandDocumentScope
 ): boolean {
-  if (!scope.active) return true;
   const marked = documentMarkedBrandKeys(doc, scope.config);
   if (marked.length === 0) return true;
   if (!scope.identity) return false;
