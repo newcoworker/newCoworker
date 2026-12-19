@@ -314,6 +314,15 @@ describe("sweepSuppressedSmsBackstop", () => {
     expect(
       suppressedSmsBackstopRecheckAtMs(old, { action: "wait", reason: "run_active" }, NOW)
     ).toBe(NOW + 60_000);
+    // No decision stamp: grace anchors on insert.
+    const fallback = candidate({
+      suppressingRunIds: null,
+      replyDecisionFinalAt: null,
+      createdAt: new Date(NOW - 60_000).toISOString()
+    });
+    expect(
+      suppressedSmsBackstopRecheckAtMs(fallback, { action: "wait", reason: "grace" }, NOW)
+    ).toBe(NOW - 60_000 + SMS_SUPPRESSED_BACKSTOP_GRACE_MS);
     const { deps } = makeDeps({
       listCandidates: async () => [
         candidate({

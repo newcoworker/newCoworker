@@ -57,7 +57,8 @@ describe("replyAffirmsLateJoin", () => {
     "Sure, what time tomorrow works for you?",
     "Yes, we already wrapped up, but I can talk tomorrow.",
     "Sorry, the call already ended. Yes, let's book another time.",
-    "Yes, that works for me, I will send the paperwork over this afternoon."
+    "Yes, that works for me, I will send the paperwork over this afternoon.",
+    "The meeting moved to the big room upstairs for today."
   ])("does not affirm %s", (text) => {
     expect(replyAffirmsLateJoin(text)).toBe(false);
   });
@@ -88,6 +89,15 @@ describe("late-join decision", () => {
           contactMeetingActive: true,
           nextEventStartsAt: "2026-12-18T19:30:00.000Z"
         }
+      })
+    ).toEqual({ allowed: true, reason: "late_join_meeting_active" });
+  });
+
+  it("allows when no next event is reported at all", () => {
+    expect(
+      lateJoinDecision({
+        now,
+        evidence: { readable: true, contactMeetingActive: true }
       })
     ).toEqual({ allowed: true, reason: "late_join_meeting_active" });
   });
