@@ -58,6 +58,28 @@ describe("detectToolMarkup", () => {
     expect(spans).toHaveLength(1);
     expect(spans[0]!.text).toContain("nested:{x:1}");
   });
+
+  it("an apostrophe in an unquoted value does not swallow the rest of the turn", () => {
+    const spans = detectToolMarkup(
+      "One moment. capture_lead{name:O'Brien, notes:don't call} Thanks for waiting, we'll follow up."
+    );
+    expect(spans).toHaveLength(1);
+    expect(spans[0]!.text).toBe("capture_lead{name:O'Brien, notes:don't call}");
+    const out = stripToolMarkup(
+      "One moment. capture_lead{name:O'Brien} Thanks for waiting."
+    );
+    expect(out.text).toContain("Thanks for waiting.");
+  });
+
+  it("an apostrophe inside a single-quoted value is not the closing quote", () => {
+    const spans = detectToolMarkup(
+      "capture_lead{name:'O'Brien', notes:'don't call after 5'} done"
+    );
+    expect(spans).toHaveLength(1);
+    expect(spans[0]!.text).toBe(
+      "capture_lead{name:'O'Brien', notes:'don't call after 5'}"
+    );
+  });
 });
 
 describe("firewall integration", () => {

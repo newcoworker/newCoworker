@@ -65,6 +65,34 @@ export type ToolMarkupSpan = {
 };
 
 /**
+ * A quote only opens a quoted string where a value or key can start:
+ * right after a `:`, `,`, `{`, `(`, `[`, or `=` (ignoring spaces). An
+ * apostrophe inside an unquoted pseudo-JSON value ("name:O'Brien",
+ * "notes:don't call") follows a letter, so it never opens a string and
+ * the span still ends at its closing brace instead of swallowing the
+ * rest of the turn.
+ */
+function opensQuotedValue(text: string, index: number): boolean {
+  for (let i = index - 1; i >= 0; i--) {
+    const ch = text[i]!;
+    if (ch === " " || ch === "\t") continue;
+    return ch === ":" || ch === "," || ch === "{" || ch === "(" || ch === "[" || ch === "=";
+  }
+  return false;
+}
+
+/**
+ * A single quote between two letters is an apostrophe inside a quoted
+ * value ("'O'Brien'", "'don't call'"), not the closing delimiter.
+ */
+function isApostrophe(text: string, index: number): boolean {
+  if (text[index] !== "'") return false;
+  const prev = text[index - 1] ?? "";
+  const next = text[index + 1] ?? "";
+  return /[a-z]/i.test(prev) && /[a-z]/i.test(next);
+}
+
+/**
  * Scan forward from an opening brace/paren to its matching close, honoring
  * nesting and quoted strings. Returns the index just past the close, or
  * the end of the text when the span is unterminated (a fragment stream can
@@ -79,10 +107,10 @@ function scanBalanced(text: string, openIndex: number): number {
     const ch = text[i]!;
     if (quote) {
       if (ch === "\\") i++;
-      else if (ch === quote) quote = null;
+      else if (ch === quote && !isApostrophe(text, i)) quote = null;
       continue;
     }
-    if (ch === '"' || ch === "'") quote = ch;
+    if ((ch === '"' || ch === "'") && opensQuotedValue(text, i)) quote = ch;
     else if (ch === open) depth++;
     else if (ch === close) {
       depth--;
