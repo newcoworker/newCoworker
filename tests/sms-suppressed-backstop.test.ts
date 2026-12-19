@@ -4,7 +4,9 @@ import {
   isSuppressedBackstopCandidate,
   SMS_SUPPRESSED_BACKSTOP_GRACE_MS,
   SMS_SUPPRESSED_BACKSTOP_MAX_WAIT_MS,
+  SMS_SUPPRESSED_BACKSTOP_RECHECK_MS,
   SMS_SUPPRESSED_BACKSTOP_TELEMETRY,
+  suppressedSmsBackstopRecheckAtMs,
   sweepSuppressedSmsBackstop,
   type SuppressedSmsBackstopDeps,
   type SuppressedSmsCandidate,
@@ -31,6 +33,7 @@ function candidate(over: Partial<SuppressedSmsCandidate> = {}): SuppressedSmsCan
     suppressingRunIds: [RUN_ID],
     status: "done",
     lastError: "suppressed_by_ai_flow",
+    suppressReply: true,
     ...over
   };
 }
@@ -62,6 +65,27 @@ describe("isSuppressedBackstopCandidate", () => {
     expect(
       isSuppressedBackstopCandidate(
         candidate({ status: "pending", lastError: null, suppressingRunIds: null })
+      )
+    ).toBe(false);
+  });
+
+  it("accepts unsuppress-race residue: closed suppressed after an unsuppress decision", () => {
+    // Final decision, no owner, but suppress_reply false: the webhook said
+    // reply and the worker still closed it suppressed. Nobody owns it.
+    expect(
+      isSuppressedBackstopCandidate(
+        candidate({ suppressingRunIds: null, suppressReply: false })
+      )
+    ).toBe(true);
+    // A pending unsuppressed row is on the normal reply path, not residue.
+    expect(
+      isSuppressedBackstopCandidate(
+        candidate({
+          status: "pending",
+          lastError: null,
+          suppressingRunIds: null,
+          suppressReply: false
+        })
       )
     ).toBe(false);
   });
@@ -181,6 +205,7 @@ function makeDeps(over: Partial<SuppressedSmsBackstopDeps> = {}) {
   const calls = {
     claimed: [] as string[],
     released: [] as string[],
+    waiting: [] as Array<{ id: string; recheckAtIso: string }>,
     alerts: [] as string[],
     telemetry: [] as Array<{ event: string; payload: Record<string, unknown> }>
   };
@@ -194,6 +219,9 @@ function makeDeps(over: Partial<SuppressedSmsBackstopDeps> = {}) {
     },
     releaseMarker: async (c) => {
       calls.released.push(c.id);
+    },
+    markWaiting: async (c, recheckAtIso) => {
+      calls.waiting.push({ id: c.id, recheckAtIso });
     },
     sendTeamAlert: async (c) => {
       calls.alerts.push(c.id);
@@ -262,6 +290,57 @@ describe("sweepSuppressedSmsBackstop", () => {
     expect(summary.waiting).toBe(2);
     expect(calls.claimed).toHaveLength(0);
     expect(calls.alerts).toHaveLength(0);
+    // Waiting rows leave the candidate window until their recheck time:
+    // grace ends 15 minutes after the decision, an active run polls.
+    expect(calls.waiting).toEqual([
+      {
+        id: "fresh",
+        recheckAtIso: new Date(NOW - 60_000 + SMS_SUPPRESSED_BACKSTOP_GRACE_MS).toISOString()
+      },
+      {
+        id: "active",
+        recheckAtIso: new Date(NOW + SMS_SUPPRESSED_BACKSTOP_RECHECK_MS).toISOString()
+      }
+    ]);
+  });
+
+  it("caps the active-run recheck at the max wait and survives a stamp failure", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    const old = candidate({
+      replyDecisionFinalAt: new Date(
+        NOW - SMS_SUPPRESSED_BACKSTOP_MAX_WAIT_MS + 60_000
+      ).toISOString()
+    });
+    expect(
+      suppressedSmsBackstopRecheckAtMs(old, { action: "wait", reason: "run_active" }, NOW)
+    ).toBe(NOW + 60_000);
+    const { deps } = makeDeps({
+      listCandidates: async () => [
+        candidate({
+          replyDecisionFinalAt: new Date(NOW - 60_000).toISOString()
+        })
+      ],
+      markWaiting: async () => {
+        throw new Error("db down");
+      }
+    });
+    const summary = await sweepSuppressedSmsBackstop(deps);
+    expect(summary.waiting).toBe(1);
+    expect(summary.failed).toBe(1);
+    expect(log).toHaveBeenCalled();
+    log.mockRestore();
+  });
+
+  it("alerts unsuppress-race residue with no owner recorded", async () => {
+    const { deps, calls } = makeDeps({
+      listCandidates: async () => [
+        candidate({ suppressingRunIds: null, suppressReply: false })
+      ],
+      loadEvidence: async () => evidence({ runStatuses: [] })
+    });
+    const summary = await sweepSuppressedSmsBackstop(deps);
+    expect(summary.alerted).toBe(1);
+    expect(calls.telemetry[0].payload.reason).toBe("no_owner_recorded");
   });
 
   it("skips ineligible rows and rows another sweep claimed", async () => {

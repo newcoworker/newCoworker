@@ -743,4 +743,127 @@ describe("reply decision gate and suppressed backstop", () => {
     expect(await backstopAlerts(biz)).toHaveLength(0);
     expect((await fullJob(jobId)).suppressed_backstop_at).toBeNull();
   });
+
+  it("unsuppress reopens race residue closed suppressed after the decision went final", async () => {
+    const biz = await seedBusiness(db, "IT sms unsuppress residue");
+    // The webhook stamped the unsuppress decision final, then the worker
+    // still closed the row suppressed. No owner array: nobody owns it.
+    const jobId = await seedJob(biz, "Can we talk Tuesday?", {
+      status: "done",
+      suppress_reply: false,
+      last_error: "suppressed_by_ai_flow",
+      suppressing_run_ids: null,
+      telnyx_event_id: `evt-residue-${biz}`,
+      created_at: new Date(Date.now() - 61_000).toISOString(),
+      reply_decision_final_at: new Date(Date.now() - 30_000).toISOString()
+    });
+
+    const { error } = await db.rpc("unsuppress_and_slide_sms_reply", {
+      p_business_id: biz,
+      p_telnyx_event_id: `evt-residue-${biz}`,
+      p_customer_e164: TOM
+    });
+    if (error) throw new Error(error.message);
+    const row = await fullJob(jobId);
+    expect(row.status).toBe("pending");
+    expect(row.suppress_reply).toBe(false);
+    expect(row.last_error).toBeNull();
+  });
+
+  it("unsuppress never reopens a deliberate final suppression with no owner", async () => {
+    const biz = await seedBusiness(db, "IT sms unsuppress deliberate");
+    const jobId = await seedJob(biz, "Yes Tuesday", {
+      status: "done",
+      suppress_reply: true,
+      last_error: "suppressed_by_ai_flow",
+      suppressing_run_ids: null,
+      telnyx_event_id: `evt-deliberate-${biz}`,
+      created_at: new Date(Date.now() - 20 * 60_000).toISOString(),
+      reply_decision_final_at: new Date(Date.now() - 20 * 60_000).toISOString()
+    });
+
+    const { error } = await db.rpc("unsuppress_and_slide_sms_reply", {
+      p_business_id: biz,
+      p_telnyx_event_id: `evt-deliberate-${biz}`,
+      p_customer_e164: TOM
+    });
+    if (error) throw new Error(error.message);
+    const row = await fullJob(jobId);
+    expect(row.status).toBe("done");
+    expect(row.suppress_reply).toBe(true);
+    expect(row.last_error).toBe("suppressed_by_ai_flow");
+  });
+
+  it("backstop pages the team for unsuppress-race residue nobody reopened", async () => {
+    const biz = await seedBusiness(db, "IT sms backstop residue");
+    const jobId = await seedJob(biz, "Can we talk Tuesday?", {
+      status: "done",
+      suppress_reply: false,
+      last_error: "suppressed_by_ai_flow",
+      suppressing_run_ids: null,
+      created_at: new Date(Date.now() - 20 * 60_000).toISOString(),
+      reply_decision_final_at: new Date(Date.now() - 20 * 60_000).toISOString()
+    });
+
+    await tickSmsWorker();
+    const alerts = await backstopAlerts(biz);
+    const dashboard = alerts.find((r) => r.delivery_channel === "dashboard");
+    expect(dashboard?.status).toBe("sent");
+    expect(dashboard?.payload.jobId).toBe(jobId);
+    expect((await fullJob(jobId)).suppressed_backstop_at).not.toBeNull();
+  });
+
+  it("backstop ignores a notification stamped only with the owning run id", async () => {
+    const biz = await seedBusiness(db, "IT sms backstop run notify");
+    const flowId = await createFlow(db, biz, {
+      version: 1,
+      trigger: { channel: "sms", conditions: [] },
+      steps: [],
+      options: { suppressDefaultReply: true }
+    });
+    const runId = await enqueueRun(db, flowId, biz, { from: TOM }, {}, { status: "failed" });
+    const jobId = await seedSuppressedJob(biz, runId);
+    // A reused run notifying about other work after this text arrived is
+    // not proof this lead was answered or routed.
+    const { error: notifyErr } = await db.from("notifications").insert({
+      id: crypto.randomUUID(),
+      business_id: biz,
+      delivery_channel: "dashboard",
+      status: "sent",
+      kind: "ai_flow_run_failed",
+      summary: "A flow run failed on unrelated work",
+      payload: { runId }
+    });
+    if (notifyErr) throw new Error(notifyErr.message);
+
+    await tickSmsWorker();
+    const alerts = await backstopAlerts(biz);
+    expect(alerts.length).toBeGreaterThan(0);
+    expect((await fullJob(jobId)).suppressed_backstop_at).not.toBeNull();
+  });
+
+  it("backstop stamps a recheck time on waiting rows", async () => {
+    const biz = await seedBusiness(db, "IT sms backstop recheck");
+    const flowId = await createFlow(db, biz, {
+      version: 1,
+      trigger: { channel: "sms", conditions: [] },
+      steps: [],
+      options: { suppressDefaultReply: true }
+    });
+    const runId = await enqueueRun(db, flowId, biz, { from: TOM }, {}, { status: "queued" });
+    const jobId = await seedSuppressedJob(biz, runId);
+
+    await tickSmsWorker();
+    const { data, error } = await db
+      .from("sms_inbound_jobs")
+      .select("suppressed_backstop_at, suppressed_backstop_recheck_at")
+      .eq("id", jobId)
+      .single();
+    if (error) throw new Error(error.message);
+    expect(data.suppressed_backstop_at).toBeNull();
+    expect(data.suppressed_backstop_recheck_at).not.toBeNull();
+    expect(Date.parse(data.suppressed_backstop_recheck_at as string)).toBeGreaterThan(
+      Date.now()
+    );
+  });
 });

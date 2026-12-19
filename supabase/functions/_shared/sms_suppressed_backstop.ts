@@ -14,15 +14,20 @@
  *   - an sms_outbound_log row from an owning run to the lead (lead replied);
  *   - an sms_outbound_log row from an owning run to anyone else, an agent
  *     offer or owner notify (team routed);
- *   - a delivered notifications row stamped with an owning run id, or with
- *     this job id (team alerted, including a prior backstop alert).
+ *   - a delivered notifications row stamped with this job id (team
+ *     alerted, including a prior backstop alert). A notification stamped
+ *     only with an owning run id does not count: a reused run can notify
+ *     about other work after this text arrived.
  *
  * Evidence means handled: stamp suppressed_backstop_at and move on, an
  * intentional suppression that already replied or alerted is unaffected.
  * No evidence while an owning run is still nonterminal means wait, up to
- * the max wait: a queued or parked run may still act. No evidence after
- * that (terminal, missing, or timed-out runs, or no owner recorded at all
- * on a fallback-closed row) means alert the team with the lead's message.
+ * the max wait: a queued or parked run may still act. A waiting row is
+ * stamped with a recheck time and leaves the candidate window until then,
+ * so the oldest waiting rows cannot starve newer suppressed texts out of
+ * the bounded sweep. No evidence after that (terminal, missing, or
+ * timed-out runs, or no owner recorded at all on a fallback-closed row)
+ * means alert the team with the lead's message.
  * A team alert is chosen over releasing a default coworker reply: a late
  * automated reply can double-text if the flow acts after all, while a
  * human with the lead's exact words can always decide.
@@ -41,6 +46,9 @@ export const SMS_SUPPRESSED_BACKSTOP_GRACE_MS = 15 * 60_000;
 
 /** Longest a nonterminal owning run can hold off the team alert. */
 export const SMS_SUPPRESSED_BACKSTOP_MAX_WAIT_MS = 60 * 60_000;
+
+/** How often a row waiting on an active owning run is re-examined. */
+export const SMS_SUPPRESSED_BACKSTOP_RECHECK_MS = 5 * 60_000;
 
 /** coworker_logs-shaped task_type routed through the notifications function. */
 export const SMS_SUPPRESSED_BACKSTOP_TASK_TYPE = "sms_suppressed_unhandled";
@@ -74,6 +82,12 @@ export type SuppressedSmsCandidate = {
   suppressingRunIds: string[] | null;
   status: string;
   lastError: string | null;
+  /**
+   * False on a row closed suppressed after the webhook had already
+   * unsuppressed it (the decision said reply, the close said suppressed).
+   * That residue is a candidate even with a final decision and no owner.
+   */
+  suppressReply: boolean;
 };
 
 export type SuppressedSmsEvidence = {
@@ -102,13 +116,37 @@ export type SuppressedSmsBackstopDecision = {
  * worker closed (done, suppressed_by_ai_flow) or has not claimed yet
  * (pending), where either a flow decision recorded its owners or the
  * decision never went final. Terminal-by-design suppressions (Safe Mode,
- * duplicate, explicit stop: final decision, no owner array) are excluded.
+ * duplicate, explicit stop: final decision, no owner array, suppress_reply
+ * still true) are excluded. A closed row whose suppress_reply is false is
+ * unsuppress-race residue (the webhook decided reply, the worker still
+ * closed it suppressed) and is always a candidate: nobody owns that text.
  */
 export function isSuppressedBackstopCandidate(candidate: SuppressedSmsCandidate): boolean {
   const closedSuppressed =
     candidate.status === "done" && candidate.lastError === "suppressed_by_ai_flow";
   if (!closedSuppressed && candidate.status !== "pending") return false;
+  if (closedSuppressed && !candidate.suppressReply) return true;
   return candidate.suppressingRunIds !== null || candidate.replyDecisionFinalAt === null;
+}
+
+/**
+ * When a waiting row should re-enter the candidate window. Grace waits
+ * recheck the moment grace ends; active-run waits poll on the recheck
+ * interval, capped at the max wait so the timeout alert is never delayed
+ * past it. Only called for wait decisions, whose anchor always parses
+ * (an unparseable anchor ages as infinity and alerts instead).
+ */
+export function suppressedSmsBackstopRecheckAtMs(
+  candidate: SuppressedSmsCandidate,
+  decision: SuppressedSmsBackstopDecision,
+  nowMs: number
+): number {
+  const anchorMs = Date.parse(candidate.replyDecisionFinalAt ?? candidate.createdAt);
+  if (decision.reason === "grace") return anchorMs + SMS_SUPPRESSED_BACKSTOP_GRACE_MS;
+  return Math.min(
+    nowMs + SMS_SUPPRESSED_BACKSTOP_RECHECK_MS,
+    anchorMs + SMS_SUPPRESSED_BACKSTOP_MAX_WAIT_MS
+  );
 }
 
 /**
@@ -152,6 +190,11 @@ export type SuppressedSmsBackstopDeps = {
   claimMarker: (candidate: SuppressedSmsCandidate, claimedAtIso: string) => Promise<boolean>;
   /** Undo a marker claim after a failed alert, so the next sweep retries. */
   releaseMarker: (candidate: SuppressedSmsCandidate, claimedAtIso: string) => Promise<void>;
+  /**
+   * Stamp the recheck time on a waiting row so it leaves the bounded
+   * candidate window until then and cannot starve newer rows.
+   */
+  markWaiting: (candidate: SuppressedSmsCandidate, recheckAtIso: string) => Promise<void>;
   /** Page the team with the lead's message. True only when delivered. */
   sendTeamAlert: (
     candidate: SuppressedSmsCandidate,
@@ -218,6 +261,17 @@ export async function sweepSuppressedSmsBackstop(
     const decision = decideSuppressedSmsBackstop(candidate, evidence, nowMs);
     if (decision.action === "wait") {
       summary.waiting += 1;
+      try {
+        await deps.markWaiting(
+          candidate,
+          new Date(suppressedSmsBackstopRecheckAtMs(candidate, decision, nowMs)).toISOString()
+        );
+      } catch (e) {
+        // The row stays in the window and is re-examined next sweep, the
+        // pre-recheck behavior. Counted, never fatal to the rows behind it.
+        console.error("sms suppressed backstop recheck stamp", candidate.id, e);
+        summary.failed += 1;
+      }
       continue;
     }
 

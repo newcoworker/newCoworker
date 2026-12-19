@@ -1317,29 +1317,56 @@ async function runSuppressedSmsBackstopSweep(
   const cutoffIso = new Date(nowMs - SMS_SUPPRESSED_BACKSTOP_GRACE_MS).toISOString();
 
   const listCandidates = async (): Promise<SuppressedSmsCandidate[]> => {
+    const nowIso = new Date(nowMs).toISOString();
     const baseQuery = () =>
       supabase
         .from("sms_inbound_jobs")
         .select(
-          "id, business_id, customer_e164, payload, created_at, reply_decision_final_at, suppressing_run_ids, status, last_error"
+          "id, business_id, customer_e164, payload, created_at, reply_decision_final_at, suppressing_run_ids, status, last_error, suppress_reply"
         )
-        .eq("suppress_reply", true)
         .is("staff_kind", null)
         .is("suppressed_backstop_at", null)
         .is("deleted_at", null)
         .lte("created_at", cutoffIso)
-        .or("suppressing_run_ids.not.is.null,reply_decision_final_at.is.null")
+        // Waiting rows carry a recheck stamp and stay out of this bounded
+        // window until due, so the oldest waiters cannot starve newer
+        // suppressed texts that already need the team alert.
+        .or(
+          `suppressed_backstop_recheck_at.is.null,suppressed_backstop_recheck_at.lte.${nowIso}`
+        )
         .order("created_at", { ascending: true })
         .limit(25);
-    const [doneRes, pendingRes] = await Promise.all([
-      baseQuery().eq("status", "done").eq("last_error", "suppressed_by_ai_flow"),
-      baseQuery().eq("status", "pending")
+    const [doneRes, pendingRes, residueRes] = await Promise.all([
+      baseQuery()
+        .eq("suppress_reply", true)
+        .or("suppressing_run_ids.not.is.null,reply_decision_final_at.is.null")
+        .eq("status", "done")
+        .eq("last_error", "suppressed_by_ai_flow"),
+      baseQuery()
+        .eq("suppress_reply", true)
+        .or("suppressing_run_ids.not.is.null,reply_decision_final_at.is.null")
+        .eq("status", "pending"),
+      // Unsuppress-race residue: the webhook decided reply
+      // (suppress_reply false, decision final, no owner) and the row was
+      // still closed suppressed. Nobody owns that text.
+      baseQuery()
+        .eq("suppress_reply", false)
+        .is("suppressing_run_ids", null)
+        .eq("status", "done")
+        .eq("last_error", "suppressed_by_ai_flow")
     ]);
     if (doneRes.error) throw new Error(`backstop candidates done: ${doneRes.error.message}`);
     if (pendingRes.error) {
       throw new Error(`backstop candidates pending: ${pendingRes.error.message}`);
     }
-    const rows = [...(doneRes.data ?? []), ...(pendingRes.data ?? [])] as Array<{
+    if (residueRes.error) {
+      throw new Error(`backstop candidates residue: ${residueRes.error.message}`);
+    }
+    const rows = [
+      ...(doneRes.data ?? []),
+      ...(pendingRes.data ?? []),
+      ...(residueRes.data ?? [])
+    ] as Array<{
       id: string;
       business_id: string;
       customer_e164: string | null;
@@ -1349,6 +1376,7 @@ async function runSuppressedSmsBackstopSweep(
       suppressing_run_ids: string[] | null;
       status: string;
       last_error: string | null;
+      suppress_reply: boolean;
     }>;
     const seen = new Set<string>();
     const candidates: SuppressedSmsCandidate[] = [];
@@ -1367,7 +1395,8 @@ async function runSuppressedSmsBackstopSweep(
         replyDecisionFinalAt: row.reply_decision_final_at,
         suppressingRunIds: row.suppressing_run_ids,
         status: row.status,
-        lastError: row.last_error
+        lastError: row.last_error,
+        suppressReply: row.suppress_reply === true
       });
     }
     return candidates;
@@ -1438,11 +1467,16 @@ async function runSuppressedSmsBackstopSweep(
       }
     }
 
-    // Delivered team alerts stamped with an owning run (AiFlow failure,
-    // owner-notify fallback) or with this job (customer-reply alert, a
-    // prior backstop alert). notifications is residency-moved too; the box
-    // grammar has no JSON-path filter, so that arm reads the window and
-    // matches payloads here.
+    // Delivered team alerts stamped with this job (customer-reply alert,
+    // a prior backstop alert). An alert stamped only with an owning run
+    // does NOT count: a reused suppressing run can notify about other
+    // work after this text arrived, and treating that as handled marks
+    // the job done while this lead was neither answered nor routed. A
+    // run-failure alert for the owning run still leaves the run terminal,
+    // so the sweep sends its own alert with the lead's words; a possible
+    // second page beats silence. notifications is residency-moved too;
+    // the box grammar has no JSON-path filter, so that arm reads the
+    // window and matches payloads here.
     if (await edgeIsVpsReadMode(supabase, candidate.businessId)) {
       const rows = await edgeReadMovedRowsOrNull<{ payload?: unknown }>(
         supabase,
@@ -1467,9 +1501,6 @@ async function runSuppressedSmsBackstopSweep(
             ? (row.payload as Record<string, unknown>)
             : {};
         if (payload.jobId === candidate.id) teamAlerted = true;
-        if (typeof payload.runId === "string" && runIds.includes(payload.runId)) {
-          teamAlerted = true;
-        }
       }
     } else {
       const { data: byJob, error: byJobErr } = await supabase
@@ -1482,18 +1513,6 @@ async function runSuppressedSmsBackstopSweep(
         .limit(1);
       if (byJobErr) throw new Error(`backstop notifications lookup: ${byJobErr.message}`);
       if (((byJob ?? []) as unknown[]).length > 0) teamAlerted = true;
-      if (runIds.length > 0) {
-        const { data: byRun, error: byRunErr } = await supabase
-          .from("notifications")
-          .select("id")
-          .eq("business_id", candidate.businessId)
-          .eq("status", "sent")
-          .in("payload->>runId", runIds)
-          .gte("created_at", candidate.createdAt)
-          .limit(1);
-        if (byRunErr) throw new Error(`backstop notifications lookup: ${byRunErr.message}`);
-        if (((byRun ?? []) as unknown[]).length > 0) teamAlerted = true;
-      }
     }
 
     return { leadReplied, teamAlerted, runStatuses };
@@ -1512,6 +1531,17 @@ async function runSuppressedSmsBackstopSweep(
         .select("id");
       if (error) throw new Error(`backstop marker claim: ${error.message}`);
       return Array.isArray(data) && data.length > 0;
+    },
+    markWaiting: async (candidate, recheckAtIso) => {
+      const { error } = await supabase
+        .from("sms_inbound_jobs")
+        .update({
+          suppressed_backstop_recheck_at: recheckAtIso,
+          updated_at: new Date().toISOString()
+        })
+        .eq("id", candidate.id)
+        .is("suppressed_backstop_at", null);
+      if (error) throw new Error(`backstop recheck stamp: ${error.message}`);
     },
     releaseMarker: async (candidate, claimedAtIso) => {
       const { error } = await supabase
@@ -2581,6 +2611,27 @@ serve(async (req: Request) => {
     // the AI auto-reply is suppressed. The job is marked done for the audit
     // trail; the AiFlow run was enqueued separately by the webhook.
     if (job.suppress_reply) {
+      // Hand an unsuppressed row back to pending for a normal reply.
+      const requeueUnsuppressed = async (): Promise<void> => {
+        const { error: requeueErr } = await supabase
+          .from("sms_inbound_jobs")
+          .update({
+            status: "pending",
+            suppress_reply: false,
+            last_error: null,
+            processing_started_at: null,
+            reply_not_before: null,
+            attempt_count: Math.max(0, job.attempt_count - 1),
+            updated_at: new Date().toISOString()
+          })
+          .eq("id", job.id)
+          .eq("status", "processing");
+        if (requeueErr) console.error("suppressed job requeue", requeueErr);
+        await telemetryRecord(supabase, "sms_worker_suppressed_reopened", {
+          job_id: job.id,
+          business_id: job.business_id
+        });
+      };
       // A fallback claim can beat the webhook decision: if the webhook has
       // since unsuppressed this row (no flow owns the turn), hand it back
       // to pending for a normal reply instead of closing it suppressed.
@@ -2600,34 +2651,41 @@ serve(async (req: Request) => {
         (freshRow as { suppress_reply?: unknown }).suppress_reply === false &&
         (freshRow as { suppressing_run_ids?: unknown }).suppressing_run_ids === null
       ) {
-        const { error: requeueErr } = await supabase
-          .from("sms_inbound_jobs")
-          .update({
-            status: "pending",
-            suppress_reply: false,
-            last_error: null,
-            processing_started_at: null,
-            reply_not_before: null,
-            attempt_count: Math.max(0, job.attempt_count - 1),
-            updated_at: new Date().toISOString()
-          })
-          .eq("id", job.id)
-          .eq("status", "processing");
-        if (requeueErr) console.error("suppressed job requeue", requeueErr);
-        await telemetryRecord(supabase, "sms_worker_suppressed_reopened", {
-          job_id: job.id,
-          business_id: job.business_id
-        });
+        await requeueUnsuppressed();
         processed += 1;
         continue;
       }
-      await supabase.rpc("complete_sms_inbound_job", {
-        p_job_id: job.id,
-        p_status: "done",
-        p_telnyx_outbound_message_id: null,
-        p_rowboat_conversation_id: null,
-        p_last_error: "suppressed_by_ai_flow"
-      });
+      // Close atomically, only while the row is still suppressed. The
+      // re-read above and an unconditional close are not atomic: the
+      // webhook can unsuppress (stamping the decision final) between
+      // them, and closing then leaves a final, ownerless suppressed row
+      // that neither the reopen path nor the backstop would touch. The
+      // predicate makes the close itself the check. Zero rows updated
+      // means the decision flipped under us: hand the row back for a
+      // normal reply instead. A close error leaves the row processing;
+      // the stale reclaim requeues it and the decision is re-read then,
+      // so the text is delayed, never swallowed.
+      const { data: closedRows, error: closeErr } = await supabase
+        .from("sms_inbound_jobs")
+        .update({
+          status: "done",
+          last_error: "suppressed_by_ai_flow",
+          updated_at: new Date().toISOString()
+        })
+        .eq("id", job.id)
+        .eq("status", "processing")
+        .eq("suppress_reply", true)
+        .select("id");
+      if (closeErr) {
+        console.error("suppressed job close", closeErr);
+        processed += 1;
+        continue;
+      }
+      if (!Array.isArray(closedRows) || closedRows.length === 0) {
+        await requeueUnsuppressed();
+        processed += 1;
+        continue;
+      }
       await clearJobReplyCache(supabase, job.id);
       // The AiFlow owns the reply, but this is still a real inbound from a
       // contact. The normal reply path below denormalizes the sender and bumps

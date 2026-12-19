@@ -7726,7 +7726,10 @@ serve(async (req: Request) => {
           .eq("telnyx_event_id", eventId)
           .eq("status", "done")
           .eq("last_error", "suppressed_by_ai_flow")
-          .is("reply_decision_final_at", null)
+          // Same widening as the RPC: a final stamp with suppress_reply
+          // false is the unsuppress decision itself, not a deliberate
+          // suppression, so that residue reopens too.
+          .or("reply_decision_final_at.is.null,suppress_reply.eq.false")
           .is("suppressing_run_ids", null);
         if (reopenErr) console.error("sms unsuppress reopen", reopenErr);
       }
