@@ -120,7 +120,9 @@ describe("worker backstop wiring", () => {
     expect(worker).toContain('.from("sms_outbound_log")');
     expect(worker).toContain('.in("run_id", runIds)');
     expect(worker).toContain('.eq("payload->>jobId", candidate.id)');
-    expect(worker).toContain('.in("payload->>runId", runIds)');
+    // An alert stamped only with a runId must not count as handling a
+    // different inbound job, so notifications match on jobId alone.
+    expect(worker).not.toContain('.in("payload->>runId", runIds)');
     expect(worker).toContain('table: "sms_outbound_log"');
     expect(worker).toContain('table: "notifications"');
   });
