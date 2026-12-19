@@ -796,10 +796,21 @@ const browseUrlSchema = z
   .max(2000)
   .refine(
     (url) => {
-      if (!/^https?:\/\//i.test(url)) return false;
-      if (url.includes("{{")) return true;
+      const scheme = /^https?:\/\//i.exec(url);
+      if (!scheme) return false;
+      // The authority (host, optional port/userinfo) is everything up to the
+      // first path/query/fragment delimiter, and it must be literal: a
+      // template there would let a var pick the origin this step's stored
+      // credentials are sent to. Templates may only fill what follows.
+      const rest = url.slice(scheme[0].length);
+      const authorityEnd = rest.search(/[/?#]/);
+      const authority = authorityEnd === -1 ? rest : rest.slice(0, authorityEnd);
+      if (!authority || authority.includes("{{")) return false;
       try {
-        new URL(url);
+        // Parse with path/query/fragment templates stubbed out, so a broken
+        // literal origin (bad host, out-of-range port) is rejected at author
+        // time exactly like a template-free url.
+        new URL(url.replace(/\{\{[^}]*\}\}/g, "x"));
         return true;
       } catch {
         return false;

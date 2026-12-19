@@ -577,6 +577,43 @@ describe("validateDefinitionSemantics", () => {
     ).not.toThrow();
   });
 
+  it("rejects a fixed browse url whose origin is templated", () => {
+    const trigger = { channel: "schedule", time: "08:00", timezone: "America/Phoenix" };
+    // Templates may fill the path/query/fragment only; the scheme + authority
+    // (host, port, userinfo) must be literal, or a var could pick the origin
+    // the step's credentials are sent to. That is what urlVar is for.
+    for (const url of [
+      "https://{{vars.host}}/today",
+      "https://{{vars.sub}}.example.com/today",
+      "https://example.{{vars.tld}}/today",
+      "https://example.com:{{vars.port}}/today",
+      "https://user:{{vars.pass}}@example.com/today",
+      "https:///today",
+      "https:///{{vars.lead_id}}",
+      "https://example.com:99999/today",
+      "https://example.com:99999/{{vars.lead_id}}"
+    ]) {
+      const step = { id: "b", type: "browse_extract", url, fields: [{ name: "x" }] };
+      expect(
+        aiFlowDefinitionSchema.safeParse({ version: 1, trigger, steps: [step] }).success,
+        url
+      ).toBe(false);
+    }
+    // A literal origin (port included) with a templated path/query/fragment
+    // stays accepted, as does a bare literal origin with no path at all.
+    for (const url of [
+      "https://example.com",
+      "https://example.com:8443/leads/{{vars.lead_id}}",
+      "https://example.com/today#{{vars.anchor}}"
+    ]) {
+      const step = { id: "b", type: "browse_extract", url, fields: [{ name: "x" }] };
+      expect(
+        aiFlowDefinitionSchema.safeParse({ version: 1, trigger, steps: [step] }).success,
+        url
+      ).toBe(true);
+    }
+  });
+
   it("a url-only browse step needs no earlier URL producer, even on a schedule trigger", () => {
     const def = parseAiFlowDefinition({
       version: 1,
