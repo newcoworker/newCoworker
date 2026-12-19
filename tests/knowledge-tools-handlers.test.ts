@@ -622,6 +622,49 @@ describe("lookupBusinessKnowledge brand scope", () => {
     expect(text).toContain(BRAND_POLICY_GUARD_LINE);
   });
 
+  it("the guard line survives a vault that fills the whole context budget", async () => {
+    vi.mocked(getBusiness).mockResolvedValue({ name: "Example Co" } as never);
+    vi.mocked(getBusinessConfig).mockResolvedValue({
+      ...BRANDED_VAULT,
+      identity_md: `Shared identity. ${"filler ".repeat(3000)}`
+    } as never);
+    vi.mocked(listBusinessDocuments).mockResolvedValue([
+      documentRow({
+        id: "d-s",
+        title: "Price sheet",
+        content_md: `Shared prices ${"more ".repeat(3000)}`
+      })
+    ]);
+    gemini.mockResolvedValue(geminiOk("answer", null));
+    const result = await lookupBusinessKnowledge(BIZ, "what are the prices?", {
+      brandScope: { active: true, config: CONFIG, identity: null }
+    });
+    expect(result.ok).toBe(true);
+    const text = gemini.mock.calls[0][0].userText as string;
+    expect(text).toContain(BRAND_POLICY_GUARD_LINE);
+    expect(text).toContain(`${BRAND_POLICY_GUARD_LINE}\n\nCaller question:`);
+  });
+
+  it("the guard line alone still answers when the vault is empty", async () => {
+    vi.mocked(getBusiness).mockResolvedValue({ name: null } as never);
+    vi.mocked(getBusinessConfig).mockResolvedValue({
+      identity_md: "",
+      soul_md: "",
+      website_md: "",
+      profile_md: "",
+      memory_md: "",
+      memory_archive_md: ""
+    } as never);
+    vi.mocked(listBusinessDocuments).mockResolvedValue([]);
+    gemini.mockResolvedValue(geminiOk("answer", null));
+    const result = await lookupBusinessKnowledge(BIZ, "what are the prices?", {
+      brandScope: { active: true, config: CONFIG, identity: null }
+    });
+    expect(result.ok).toBe(true);
+    const text = gemini.mock.calls[0][0].userText as string;
+    expect(text).toContain(`Business knowledge:\n${BRAND_POLICY_GUARD_LINE}\n\nCaller question:`);
+  });
+
   it("inactive scope is byte-identical to no scope", async () => {
     vi.mocked(getBusinessConfig).mockResolvedValue(BRANDED_VAULT as never);
     gemini.mockResolvedValue(geminiOk("answer", null));

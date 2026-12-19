@@ -312,20 +312,31 @@ export async function lookupBusinessKnowledge(
   // full contents into whatever budget the vault left over; mention the
   // rest by title+summary. Expired and wrong-audience docs are excluded by
   // selectDocumentsForQuestion.
+  // Active tenant, no brand resolved: every brand section above was
+  // dropped, and the guard line tells the answering model to hand
+  // policy questions to the owner instead of stating them from memory.
+  // Its space is reserved up front (document budget and final slice)
+  // so a full vault can never truncate it off the end.
+  const guardLine = brandActive && !brandIdentity ? BRAND_POLICY_GUARD_LINE : null;
+  const guardReserve = guardLine ? guardLine.length + 2 : 0;
   const vaultContext = parts.join("\n\n");
-  const docBudget = Math.max(0, PROMPT_MAX_CONTEXT_CHARS - vaultContext.length);
+  const docBudget = Math.max(
+    0,
+    PROMPT_MAX_CONTEXT_CHARS - vaultContext.length - guardReserve
+  );
   const scopedDocuments = brandActive
     ? filterDocumentsForBrand(documents, brandScope)
     : documents;
   const selection = selectDocumentsForQuestion(scopedDocuments, question, audience, docBudget);
   const documentsContext = renderDocumentsContext(selection);
   if (documentsContext) parts.push(documentsContext);
-  // Active tenant, no brand resolved: every brand section above was
-  // dropped, and the guard line tells the answering model to hand
-  // policy questions to the owner instead of stating them from memory.
-  if (brandActive && !brandIdentity) parts.push(BRAND_POLICY_GUARD_LINE);
 
-  const context = parts.join("\n\n").slice(0, PROMPT_MAX_CONTEXT_CHARS);
+  const body = parts.join("\n\n");
+  const context = guardLine
+    ? [body.slice(0, PROMPT_MAX_CONTEXT_CHARS - guardReserve), guardLine]
+        .filter(Boolean)
+        .join("\n\n")
+    : body.slice(0, PROMPT_MAX_CONTEXT_CHARS);
   if (!context.trim()) {
     return { ok: false, detail: "knowledge_empty" };
   }
