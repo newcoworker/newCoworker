@@ -2274,7 +2274,7 @@ async function bootGeminiCall(args: {
           // machine verdict; the :bridge marker tells it to leave the leg up
           // instead of hanging it up.
           answeringMachineDetection: "premium",
-          clientState: `wt:${businessId}:${notifyCaller}:${flowTransfer.toE164}:bridge`
+          clientState: `wt:${businessId}:${notifyCaller}:${flowTransfer.toE164}:bridge:bn:${fromDid}`
         });
         if (!result.ok) {
           console.error(
