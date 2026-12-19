@@ -48,22 +48,98 @@ const CONNECTING_PHRASES = [
 
 const SAY_HI_AT_BEEP_PHRASES = ["say hi at the beep", "say hello at the beep"] as const;
 
-const VOICEMAIL_PHRASES = [
+/**
+ * Mailbox-only phrasing: a recording says these, a live seller does not.
+ * Counts in CONNECTING and SELLER_LIVE (a leg can answer live, then
+ * forward into a mailbox greeting).
+ */
+const VOICEMAIL_STRONG_PHRASES = [
   "at the tone",
   "after the tone",
+  "after the beep",
   "record your message",
+  "please record",
+  "leave your message after the beep",
+  "leave your message",
+  "forwarded to voicemail",
+  "your call has been forwarded",
+  "has been forwarded to",
+  "automated voicemail",
+  "voicemail system",
+  "voice messaging system",
+  "finished recording",
+  "voicemail box",
+  "the mailbox",
+  "mailbox for",
+  "mailbox is full",
+  "not accepting calls"
+] as const;
+
+/**
+ * Broad unavailability phrasing a live person also says ("I'm not
+ * available right now, call me tomorrow"). Counts only in CONNECTING,
+ * before anyone live has spoken, where it is the carrier recording;
+ * it never flips a SELLER_LIVE leg into voicemail.
+ */
+const VOICEMAIL_WEAK_PHRASES = [
   "leave a message",
   "is not available",
   "not available right now",
-  "voicemail box",
-  "mailbox is full",
-  "please record"
+  "is unavailable"
+] as const;
+
+/**
+ * Partner menu / IVR mechanics. Lingering menu transcription after the
+ * accept press is not the seller answering: it must not enter
+ * SELLER_LIVE or enable a transfer.
+ */
+const MENU_PHRASES = [
+  "press 1",
+  "press one",
+  "press 2",
+  "press two",
+  "press 0",
+  "press zero",
+  "press pound",
+  "press star",
+  "to agree",
+  "to accept",
+  "to decline",
+  "referral fee",
+  "do not hang up"
 ] as const;
 
 function containsPhrase(text: string, phrases: readonly string[]): boolean {
   const lowered = text.toLowerCase();
   return phrases.some((phrase) => lowered.includes(phrase));
 }
+
+/**
+ * True when the buffer ends with the start of a known phrase (at a word
+ * boundary, at least 4 chars): the phrase is still arriving across
+ * transcription fragments ("press" then "1 to agree"), so the caller
+ * must not be judged live on the fragment alone.
+ */
+function endsWithPartialPhrase(text: string, phrases: readonly string[]): boolean {
+  const buf = text.toLowerCase().trim();
+  for (const phrase of phrases) {
+    const maxLen = Math.min(phrase.length - 1, buf.length);
+    for (let len = maxLen; len >= 4; len--) {
+      if (!buf.endsWith(phrase.slice(0, len))) continue;
+      const before = buf[buf.length - len - 1];
+      if (before === undefined || before === " ") return true;
+    }
+  }
+  return false;
+}
+
+const ALL_KNOWN_PHRASES = [
+  ...CONNECTING_PHRASES,
+  ...SAY_HI_AT_BEEP_PHRASES,
+  ...VOICEMAIL_STRONG_PHRASES,
+  ...VOICEMAIL_WEAK_PHRASES,
+  ...MENU_PHRASES
+] as const;
 
 export type PartnerIntakeMachine = {
   state(): PartnerIntakeState;
@@ -116,7 +192,9 @@ export function createPartnerIntakeMachine(): PartnerIntakeMachine {
       return false;
     },
     transferAllowed(): boolean {
-      return state === "SELLER_LIVE";
+      // The say-hi-at-the-beep wait means the seller has not joined yet,
+      // even if an earlier fragment already flipped the leg live.
+      return state === "SELLER_LIVE" && !awaitingBeepGreeting;
     },
     noteAcceptPressed(): void {
       if (state === "PARTNER_MENU") state = "CONNECTING";
@@ -145,8 +223,15 @@ export function createPartnerIntakeMachine(): PartnerIntakeMachine {
       if (state === "SELLER_VOICEMAIL") return "none";
 
       // CONNECTING or SELLER_LIVE: a mailbox greeting after connect is
-      // the seller's voicemail, never a transfer target.
-      if (containsPhrase(buf, VOICEMAIL_PHRASES)) {
+      // the seller's voicemail, never a transfer target. Only mailbox-
+      // only phrasing counts once the seller is live; broad
+      // unavailability phrasing ("I'm not available right now") is a
+      // live person talking and never flips a live leg.
+      if (containsPhrase(buf, VOICEMAIL_STRONG_PHRASES)) {
+        callerBuf = "";
+        return enterVoicemail(nowMs);
+      }
+      if (state === "CONNECTING" && containsPhrase(buf, VOICEMAIL_WEAK_PHRASES)) {
         callerBuf = "";
         return enterVoicemail(nowMs);
       }
@@ -158,6 +243,19 @@ export function createPartnerIntakeMachine(): PartnerIntakeMachine {
       if (state === "CONNECTING") {
         if (containsPhrase(buf, CONNECTING_PHRASES)) {
           callerBuf = "";
+          return "none";
+        }
+        // Lingering partner menu transcription after the press is not
+        // the seller answering; stay connecting and drop the consumed
+        // menu text so the seller's first words judge clean.
+        if (containsPhrase(buf, MENU_PHRASES)) {
+          callerBuf = "";
+          return "none";
+        }
+        // A known phrase split across fragments ("press" then "1 to
+        // agree", "at th" then "e tone") must not read as live speech
+        // on its first piece; wait for the next fragment.
+        if (endsWithPartialPhrase(buf, ALL_KNOWN_PHRASES)) {
           return "none";
         }
         // Hold music and ringback do not transcribe as speech; a real
