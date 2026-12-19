@@ -112,6 +112,7 @@ import {
   sellerPitchSuppressedCue,
   type VoiceLeadType
 } from "./outbound-call-guards.js";
+import { createCallerSilenceFlush } from "./caller-silence-flush.js";
 import {
   callerIsLive,
   VOICEMAIL_REFUSAL_AFTER_FAILED_TRANSFER
@@ -1894,6 +1895,47 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
     }
   };
 
+  /**
+   * Caller-turn-end recheck for the partial-phrase holds: a live reply
+   * that ends with the start of a known phrase ("who's calling
+   * please") is held while fragments may still arrive, and nothing
+   * else rechecks it when no later fragment comes. The boundary is
+   * caller silence, never Gemini's model turnComplete: that is the
+   * MODEL's turn ending and can land while the caller is still
+   * mid-phrase, which released unfinished screener/menu fragments as
+   * live speech. Every caller fragment restarts the silence window.
+   */
+  const callerSilenceFlush = createCallerSilenceFlush({
+    onFlush: () => {
+      if (ended) return;
+      if (outboundGuardsArmed) {
+        const wasSuppressed = screenerHold.suppressAssistantAudio();
+        if (screenerHold.noteCallerTurnComplete()) {
+          emitDiag("voice_bridge_screener_hold_exited_turn_end", {});
+          if (wasSuppressed && !modelAudioMuted) {
+            try {
+              session.sendRealtimeInput({
+                text:
+                  "[Coordinator, speak aloud now] The person is on the line and " +
+                  "just spoke, but your reply was held back. Answer what they " +
+                  "just said now, once, and continue the conversation. Do not " +
+                  "mention the hold."
+              });
+            } catch (err) {
+              console.error("gemini-bridge: screener hold exit cue failed", err);
+            }
+          }
+        }
+      }
+      if (ivrGate) {
+        handlePartnerIntakeAction(
+          partnerIntake.noteCallerTurnComplete(Date.now()),
+          "caller_turn"
+        );
+      }
+    }
+  });
+
   /** Arm the hard voicemail ceiling once the mailbox greeting is heard. */
   const armPartnerVoicemailCeiling = (): void => {
     if (partnerVoicemailTimer) return;
@@ -2124,6 +2166,7 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
         clearTimeout(silenceTimer);
         silenceTimer = null;
       }
+      callerSilenceFlush.cancel();
       try {
         session.sendRealtimeInput({ audioStreamEnd: true });
       } catch {
@@ -2688,6 +2731,11 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
           }
           handlePartnerIntakeAction(partnerAction);
         }
+        if (transcriptFrame.callerText && (outboundGuardsArmed || ivrGate)) {
+          // Caller still speaking: restart the silence window so the
+          // partial-phrase flush can only fire at a real caller pause.
+          callerSilenceFlush.noteCallerText();
+        }
         if (transcriptFrame.turnComplete) {
           callerBeepBuf = "";
           if (outboundGuardsArmed) screenerHold.noteAssistantTurnComplete();
@@ -2863,41 +2911,13 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
         // Clear only after this message's audio. A violating transcript and
         // its audio often arrive together, and turnComplete is on that same
         // message. Resetting first would speak the unchecked time.
+        // NOTE: no partial-phrase flush here. turnComplete is the MODEL's
+        // turn ending; the caller-turn-end recheck runs on caller silence
+        // (callerSilenceFlush), so a mid-phrase model turnComplete never
+        // releases an unfinished caller fragment.
         if (transcriptFrame.turnComplete) {
           suppressTurnAudio = false;
           sellerPitchGuard.endTurn();
-          // Caller-turn-end recheck for the partial-phrase holds: a live
-          // reply that ends with the start of a known phrase ("who's
-          // calling please") is held while fragments may still arrive,
-          // and nothing else rechecks it when no later fragment comes.
-          // Runs after this message's audio so the muted turn stays
-          // muted whole; the screener flush then cues one fresh answer
-          // to the reply that was suppressed.
-          if (outboundGuardsArmed) {
-            const wasSuppressed = screenerHold.suppressAssistantAudio();
-            if (screenerHold.noteCallerTurnComplete()) {
-              emitDiag("voice_bridge_screener_hold_exited_turn_end", {});
-              if (wasSuppressed && !modelAudioMuted) {
-                try {
-                  session.sendRealtimeInput({
-                    text:
-                      "[Coordinator, speak aloud now] The person is on the line and " +
-                      "just spoke, but your reply was held back. Answer what they " +
-                      "just said now, once, and continue the conversation. Do not " +
-                      "mention the hold."
-                  });
-                } catch (err) {
-                  console.error("gemini-bridge: screener hold exit cue failed", err);
-                }
-              }
-            }
-          }
-          if (ivrGate) {
-            handlePartnerIntakeAction(
-              partnerIntake.noteCallerTurnComplete(Date.now()),
-              "caller_turn"
-            );
-          }
         }
       },
       onerror: (e: ErrorEvent) => {
@@ -2947,6 +2967,7 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
         }
         abortTransfer();
         clearTimers();
+        callerSilenceFlush.cancel();
         // Kick the recorder finalize as soon as the Live session closes.
         // `teardown` (called from ws.on("close")) will do the same, both paths
         // hit the recorder's internal `finalized` guard so whichever fires
