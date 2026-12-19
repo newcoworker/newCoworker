@@ -322,11 +322,15 @@ describe("handleFollowUpStopReply name variants", () => {
     ["Sean OBrien", "Sean O'Brien"],
     ["OBrien", "Sean O'Brien"],
     ["O'Brien", "Sean OBrien"],
-    // The apostrophe is a token break, so the surname part stays
-    // findable on its own and aligns with the unapostrophized spelling.
+    ["O'Brien", "Sean O'Brien"],
+    // The apostrophe particle folds into the surname token, and the
+    // particle-stripped surname stays findable on its own and aligns
+    // with the unapostrophized spelling, in both directions.
     ["Brien", "Sean O'Brien"],
     ["Sean Brien", "Sean O'Brien"],
     ["Sean O'Brien", "Sean Brien"],
+    ["O'Brien", "Sean Brien"],
+    ["Angelo", "David D'Angelo"],
     // A glued surname matches the stored multi-token surname.
     ["JaneWatson", "Mary Jane Watson"],
     ["J.Smith", "JSmith"],
@@ -358,7 +362,23 @@ describe("handleFollowUpStopReply name variants", () => {
     // Same guard on the glued-surname path: an initial at the end of
     // either side never glues into a surname.
     ["John S", "Mary Johns"],
-    ["Johns", "Mary John S."]
+    ["Johns", "Mary John S."],
+    // An apostrophe particle is not an initial: it never aligns with
+    // a middle name, and the bare particle matches nobody.
+    ["Sean O'Brien", "Sean Oscar Brien"],
+    ["Sean Oscar Brien", "Sean O'Brien"],
+    ["O", "Sean O'Brien"],
+    ["B", "Sean O'B"],
+    // The particle-stripped surname still needs the rest of the name
+    // to agree, and a hyphenated surname does not strip-match.
+    ["Sean Smith", "Sean O'Brien"],
+    ["Sean O'Brien", "Sean Smith"],
+    ["Mary O'Brien", "Sean Brien"],
+    ["Brien", "Sean O'Brien-Smith"],
+    // A multi-word typed name never matches the stored surname tail:
+    // an exact "Jane Watson" is not "Mary Jane Watson". Only a single
+    // glued token ("JaneWatson", above) matches the tail.
+    ["Jane Watson", "Mary Jane Watson"]
   ])("typed %s does not stop stored %s", async (typed, stored) => {
     const fx = effects();
     const outcome = await handleFollowUpStopReply({
