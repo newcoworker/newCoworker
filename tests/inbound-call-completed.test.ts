@@ -29,6 +29,7 @@ function makeDb(results: Result[]) {
   const gte: string[] = [];
   const ors: string[] = [];
   const ranges: string[] = [];
+  const inserts: Array<{ table: string; values: Record<string, unknown> }> = [];
   let i = 0;
   const next = () => {
     const row = results[i++] ?? { data: null, error: null };
@@ -37,8 +38,11 @@ function makeDb(results: Result[]) {
   const from = (table: string) => {
     calls.push(table);
     const builder: Record<string, unknown> = {};
+    builder.insert = (values: Record<string, unknown>) => {
+      inserts.push({ table, values });
+      return builder;
+    };
     for (const m of [
-      "insert",
       "update",
       "eq",
       "neq",
@@ -91,6 +95,7 @@ function makeDb(results: Result[]) {
     gte,
     ors,
     ranges,
+    inserts,
     taken: () => i
   };
 }
@@ -1192,5 +1197,96 @@ describe("handleInboundCallCompleted", () => {
         })
       ).reason
     ).toBe("reenroll_window");
+  });
+});
+
+describe("handleInboundCallCompleted brand separation", () => {
+  const BRAND_CONFIG = {
+    brands: [
+      { key: "brandx", displayName: "Brand X", numbers: ["+15550001001"] },
+      { key: "brandy", displayName: "Brand Y", numbers: ["+15550001002"] }
+    ]
+  };
+  const brandedBiz = {
+    data: { phone: null, brand_config: BRAND_CONFIG },
+    error: null
+  };
+
+  it("resolved brand names the follow-up scope and links its booking page", async () => {
+    const script = makeDb([
+      transcript({ call_control_id: "call-1" }),
+      turns(),
+      ...exclusions({
+        biz: brandedBiz,
+        contact: contact({ display_name: "Ada", email: "ada@example.com" })
+      }),
+      contact({ display_name: "Ada", email: "ada@example.com", tags: [] }),
+      ok,
+      // Brand scope: config read, session stamp, booking pages, meetings.
+      { data: { brand_config: BRAND_CONFIG }, error: null },
+      { data: { context: { brand: "brandy" }, from_e164: PHONE }, error: null },
+      {
+        data: [
+          { enabled: true, slug: "example", token: null, brand_name: null, is_primary: true },
+          { enabled: true, slug: "brand-y", token: null, brand_name: "Brand Y", is_primary: false }
+        ],
+        error: null
+      },
+      { data: [], error: null },
+      { data: [flow()], error: null },
+      { data: [], error: null },
+      ok
+    ]);
+    const result = await handleInboundCallCompleted(script.db, {
+      businessId: BIZ,
+      transcriptId: TRANSCRIPT,
+      nowMs: NOW
+    });
+    expect(result).toEqual({ action: "enrolled", reason: "enrolled", enqueued: 1 });
+    const run = script.inserts.find((i) => i.table === "ai_flow_runs");
+    const scope = (run?.values.context as { trigger: Record<string, unknown> }).trigger;
+    expect(scope.brand).toBe("brandy");
+    expect(scope.brand_name).toBe("Brand Y");
+    expect(scope.business_name).toBe("Brand Y");
+    expect(String(scope.booking_url)).toContain("/book/brand-y");
+    expect(String(scope.windowText)).toContain("brand: Brand Y");
+    expect(String(scope.windowText)).toContain("business_name: Brand Y");
+    expect(String(scope.windowText)).toContain("booking_url: ");
+  });
+
+  it("unresolved brand on an active tenant leaves the scope unchanged", async () => {
+    const script = makeDb([
+      transcript({ call_control_id: "call-1" }),
+      turns(),
+      ...exclusions({
+        biz: brandedBiz,
+        contact: contact({ display_name: "Ada", email: "ada@example.com" })
+      }),
+      contact({ display_name: "Ada", email: "ada@example.com", tags: [] }),
+      ok,
+      // Brand scope: config read, no stamp, no contact evidence, no
+      // stored SMS brand, no prior call brand.
+      { data: { brand_config: BRAND_CONFIG }, error: null },
+      { data: { context: {}, from_e164: PHONE }, error: null },
+      { data: null, error: null },
+      { data: [], error: null },
+      { data: [], error: null },
+      { data: [flow()], error: null },
+      { data: [], error: null },
+      ok
+    ]);
+    const result = await handleInboundCallCompleted(script.db, {
+      businessId: BIZ,
+      transcriptId: TRANSCRIPT,
+      nowMs: NOW
+    });
+    expect(result).toEqual({ action: "enrolled", reason: "enrolled", enqueued: 1 });
+    const run = script.inserts.find((i) => i.table === "ai_flow_runs");
+    const scope = (run?.values.context as { trigger: Record<string, unknown> }).trigger;
+    expect(scope.brand).toBeUndefined();
+    expect(scope.brand_name).toBeUndefined();
+    expect(scope.business_name).toBeUndefined();
+    expect(scope.booking_url).toBeUndefined();
+    expect(String(scope.windowText)).not.toContain("brand:");
   });
 });

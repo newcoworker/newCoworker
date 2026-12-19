@@ -14,6 +14,8 @@ function makeSupabase(overrides: {
   channelSettings?: RpcResult;
   telnyxSettings?: RpcResult;
   contacts?: RpcResult;
+  /** Queued results per table, consumed in call order (brand reads). */
+  tables?: Record<string, RpcResult[]>;
   rpc?: (fn: string, args: Record<string, unknown>) => RpcResult;
 }) {
   const updateEq = vi.fn().mockResolvedValue({ data: null, error: null });
@@ -30,45 +32,49 @@ function makeSupabase(overrides: {
     }
     return { data: null, error: null };
   });
-  const from = vi.fn((table: string) => ({
-    select: vi.fn().mockReturnValue({
-      eq: vi.fn().mockReturnValue({
-        maybeSingle: vi.fn(async () => {
-          if (table === "businesses") {
-            return overrides.business ?? { data: { tier: "standard", name: "Sunrise Realty" }, error: null };
-          }
-          if (table === "business_channel_settings") {
-            return overrides.channelSettings ?? { data: null, error: null };
-          }
-          if (table === "business_telnyx_settings") {
-            return (
-              overrides.telnyxSettings ?? {
-                data: {
-                  telnyx_messaging_profile_id: "prof_biz",
-                  telnyx_sms_from_e164: "+15550001111"
-                },
-                error: null
-              }
-            );
-          }
-          return { data: null, error: null };
-        }),
-        // The DNC guard reads contacts with .or(...).limit(...); the fake
-        // answers no tags by default so the guard lets the send through.
-        or: vi.fn().mockReturnValue({
-          limit: vi.fn(async () => {
-            if (table === "contacts") {
-              return overrides.contacts ?? { data: [], error: null };
-            }
-            return { data: [], error: null };
-          })
-        })
-      })
-    }),
-    update,
-    delete: deleteFn,
-    insert
-  }));
+  const queues = new Map(
+    Object.entries(overrides.tables ?? {}).map(([k, v]) => [k, [...v]])
+  );
+  const nextResult = (table: string, list: boolean): RpcResult => {
+    const queued = queues.get(table)?.shift();
+    if (queued) return queued;
+    if (table === "businesses") {
+      return overrides.business ?? { data: { tier: "standard", name: "Sunrise Realty" }, error: null };
+    }
+    if (table === "business_channel_settings") {
+      return overrides.channelSettings ?? { data: null, error: null };
+    }
+    if (table === "business_telnyx_settings") {
+      return (
+        overrides.telnyxSettings ?? {
+          data: {
+            telnyx_messaging_profile_id: "prof_biz",
+            telnyx_sms_from_e164: "+15550001111"
+          },
+          error: null
+        }
+      );
+    }
+    if (table === "contacts" && list) {
+      return overrides.contacts ?? { data: [], error: null };
+    }
+    return { data: list ? [] : null, error: null };
+  };
+  const from = vi.fn((table: string) => {
+    const builder: Record<string, unknown> = {};
+    for (const m of ["select", "eq", "neq", "in", "or", "order", "limit"]) {
+      builder[m] = vi.fn(() => builder);
+    }
+    builder.maybeSingle = vi.fn(async () => nextResult(table, false));
+    builder.then = (
+      resolve: (v: RpcResult) => unknown,
+      reject?: (e: unknown) => unknown
+    ) => Promise.resolve(nextResult(table, true)).then(resolve, reject);
+    builder.update = update;
+    builder.delete = deleteFn;
+    builder.insert = insert;
+    return builder;
+  });
   return {
     supabase: { from, rpc } as unknown as AutotextSupabase,
     from,
@@ -583,5 +589,125 @@ describe("missed-call auto-text helper", () => {
 
     const outcome = await sendMissedCallAutotext(supabase, baseOpts);
     expect(outcome).toEqual({ status: "failed", reason: "string boom" });
+  });
+});
+
+describe("missed-call autotext brand separation", () => {
+  const BRAND_CONFIG = {
+    brands: [
+      { key: "brandx", displayName: "Brand X", numbers: ["+15550001001"] },
+      { key: "brandy", displayName: "Brand Y", numbers: ["+15550001002"] }
+    ]
+  };
+  const brandedBusiness = {
+    data: { tier: "standard", name: "Example Co", brand_config: BRAND_CONFIG },
+    error: null
+  };
+
+  it("buildMissedCallAutotextMessage appends the booking link only when given", () => {
+    expect(
+      buildMissedCallAutotextMessage("Brand Y", "https://www.example.com/book/brand-y")
+    ).toBe(
+      "Sorry we missed your call! This is Brand Y. Reply here and we'll help you by text, or book here: https://www.example.com/book/brand-y"
+    );
+    expect(buildMissedCallAutotextMessage("Brand Y", "  ")).toBe(
+      "Sorry we missed your call! This is Brand Y. Reply here and we'll help you by text."
+    );
+  });
+
+  it("texts as the called brand with its booking link", async () => {
+    const { supabase, insert } = makeSupabase({
+      business: brandedBusiness,
+      tables: {
+        // DNC guard list read, then the brand contact read.
+        contacts: [
+          { data: [], error: null },
+          { data: null, error: null }
+        ],
+        sms_rowboat_threads: [{ data: [], error: null }],
+        voice_handoff_sessions: [{ data: [], error: null }],
+        booking_pages: [
+          {
+            data: [
+              { enabled: true, slug: "example", token: null, brand_name: null, is_primary: true },
+              { enabled: true, slug: "brand-y", token: null, brand_name: "Brand Y", is_primary: false }
+            ],
+            error: null
+          }
+        ]
+      }
+    });
+    const fetchFn = okFetch("msg_brand");
+    const outcome = await sendMissedCallAutotext(supabase, {
+      ...baseOpts,
+      businessNumberE164: "+15550001002",
+      callControlId: null,
+      appOrigin: "https://www.example.com",
+      fetchFn
+    });
+    expect(outcome.status).toBe("sent");
+    const body = JSON.parse(
+      ((fetchFn as ReturnType<typeof vi.fn>).mock.calls[0][1] as { body: string }).body
+    );
+    expect(body.text).toBe(
+      "Sorry we missed your call! This is Brand Y. Reply here and we'll help you by text, or book here: https://www.example.com/book/brand-y"
+    );
+    expect(insert).toHaveBeenCalledWith(
+      expect.objectContaining({ body: body.text, source: "missed_call_autotext" })
+    );
+  });
+
+  it("the session stamp names the brand when no DID is available", async () => {
+    const { supabase } = makeSupabase({
+      business: brandedBusiness,
+      tables: {
+        voice_handoff_sessions: [
+          { data: { context: { brand: "brandx" } }, error: null }
+        ],
+        booking_pages: [{ data: [], error: null }]
+      }
+    });
+    const fetchFn = okFetch();
+    const outcome = await sendMissedCallAutotext(supabase, {
+      ...baseOpts,
+      callControlId: "call-1",
+      appOrigin: "https://www.example.com",
+      fetchFn
+    });
+    expect(outcome.status).toBe("sent");
+    const body = JSON.parse(
+      ((fetchFn as ReturnType<typeof vi.fn>).mock.calls[0][1] as { body: string }).body
+    );
+    expect(body.text).toBe(
+      "Sorry we missed your call! This is Brand X. Reply here and we'll help you by text."
+    );
+  });
+
+  it("unresolved brand on an active tenant keeps the business copy", async () => {
+    const { supabase } = makeSupabase({
+      business: brandedBusiness,
+      tables: {
+        contacts: [
+          { data: [], error: null },
+          { data: null, error: null }
+        ],
+        sms_rowboat_threads: [{ data: [], error: null }],
+        voice_handoff_sessions: [{ data: [], error: null }]
+      }
+    });
+    const fetchFn = okFetch();
+    const outcome = await sendMissedCallAutotext(supabase, {
+      ...baseOpts,
+      businessNumberE164: "+15550009999",
+      appOrigin: "https://www.example.com",
+      fetchFn
+    });
+    expect(outcome.status).toBe("sent");
+    const body = JSON.parse(
+      ((fetchFn as ReturnType<typeof vi.fn>).mock.calls[0][1] as { body: string }).body
+    );
+    expect(body.text).toBe(
+      "Sorry we missed your call! This is Example Co. Reply here and we'll help you by text."
+    );
   });
 });
