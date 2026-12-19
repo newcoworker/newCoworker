@@ -65,6 +65,7 @@ import { checkDoNotContactByEmail, checkDoNotContactByPhone } from "@/lib/do-not
 import { sendFromOwnerMailbox } from "@/lib/email/owner-mailbox";
 import { recordOutboundAssistantEmail } from "@/lib/db/email-log";
 import { syncVaultToVpsAndLog } from "@/lib/vps/sync-vault";
+import { parseBrandConfig } from "@/lib/brand-config";
 
 const BIZ = "11111111-1111-4111-8111-111111111111";
 const PHONE = "+15551230000";
@@ -750,5 +751,110 @@ describe("setDocumentExpirationTool", () => {
       "dashboard"
     );
     expect(res2.ok).toBe(true);
+  });
+});
+
+describe("shareDocumentTool brand scope", () => {
+  const CONFIG = parseBrandConfig({
+    brands: [
+      { key: "brandx", displayName: "Brand X" },
+      { key: "brandy", displayName: "Brand Y" }
+    ]
+  })!;
+  const scopeY = {
+    active: true,
+    config: CONFIG,
+    identity: { key: "brandy", displayName: "Brand Y" }
+  };
+  const scopeNone = { active: true, config: CONFIG, identity: null };
+
+  beforeEach(() => {
+    list.mockResolvedValue([
+      doc({ id: "d-x", title: "Brand X price sheet" }),
+      doc({ id: "d-y", title: "Brand Y price sheet" }),
+      doc({ id: "d-s", title: "Shared price sheet" })
+    ]);
+  });
+
+  it("another brand's document reads as not on file", async () => {
+    const res = await shareDocumentTool(
+      BIZ,
+      { documentRef: "Brand X price", phone: PHONE },
+      "voice",
+      { brandScope: scopeY }
+    );
+    expect(res).toMatchObject({ ok: false, detail: "document_not_found" });
+    expect(mint).not.toHaveBeenCalled();
+    expect(smsSend).not.toHaveBeenCalled();
+  });
+
+  it("own-brand and unmarked documents share with the brand sender name", async () => {
+    const own = await shareDocumentTool(
+      BIZ,
+      { documentRef: "Brand Y price", phone: PHONE },
+      "voice",
+      { brandScope: scopeY }
+    );
+    expect(own.ok).toBe(true);
+    expect(smsSend).toHaveBeenCalledWith(
+      expect.anything(),
+      PHONE,
+      `Here is "Brand Y price sheet" from Brand Y: ${MINTED.url}`,
+      expect.anything()
+    );
+
+    const shared = await shareDocumentTool(
+      BIZ,
+      { documentRef: "Shared price", email: "lead@example.com" },
+      "voice",
+      { brandScope: scopeY }
+    );
+    expect(shared.ok).toBe(true);
+    expect(emailSend).toHaveBeenCalledWith(
+      BIZ,
+      expect.objectContaining({
+        bodyText: expect.stringContaining('Here is "Shared price sheet" from Brand Y.')
+      })
+    );
+  });
+
+  it("unresolved brand shares only unmarked documents, business sender name", async () => {
+    const marked = await shareDocumentTool(
+      BIZ,
+      { documentRef: "Brand Y price", phone: PHONE },
+      "voice",
+      { brandScope: scopeNone }
+    );
+    expect(marked).toMatchObject({ ok: false, detail: "document_not_found" });
+
+    const shared = await shareDocumentTool(
+      BIZ,
+      { documentRef: "Shared price", phone: PHONE },
+      "voice",
+      { brandScope: scopeNone }
+    );
+    expect(shared.ok).toBe(true);
+    expect(smsSend).toHaveBeenCalledWith(
+      expect.anything(),
+      PHONE,
+      `Here is "Shared price sheet" from Clip Joint: ${MINTED.url}`,
+      expect.anything()
+    );
+  });
+
+  it("inactive scope shares everything with the business sender name", async () => {
+    const res = await shareDocumentTool(
+      BIZ,
+      { documentRef: "Brand X price", phone: PHONE },
+      "voice",
+      { brandScope: { active: false, config: null, identity: null } }
+    );
+    expect(res.ok).toBe(true);
+    expect(smsSend).toHaveBeenCalledWith(
+      expect.anything(),
+      PHONE,
+      `Here is "Brand X price sheet" from Clip Joint: ${MINTED.url}`,
+      expect.anything()
+    );
   });
 });

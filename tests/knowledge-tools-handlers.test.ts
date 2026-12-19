@@ -44,6 +44,8 @@ import { getBusiness } from "@/lib/db/businesses";
 import { listBusinessDocuments, type BusinessDocumentRow } from "@/lib/documents/db";
 import { GeminiEmptyError, geminiGenerateTextDetailed } from "@/lib/gemini-generate-content";
 import { meterGeminiSpendForBusiness } from "@/lib/billing/ai-spend-meter";
+import { parseBrandConfig } from "@/lib/brand-config";
+import { BRAND_POLICY_GUARD_LINE } from "@/lib/brand-sections";
 
 const BIZ = "11111111-1111-4111-8111-111111111111";
 
@@ -535,5 +537,100 @@ describe("lookupBusinessKnowledge", () => {
     const result = await lookupBusinessKnowledge(BIZ, "hours?");
     expect(result).toEqual({ ok: false, detail: "upstream_error" });
     expect(gemini).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("lookupBusinessKnowledge brand scope", () => {
+  const CONFIG = parseBrandConfig({
+    brands: [
+      { key: "brandx", displayName: "Brand X" },
+      { key: "brandy", displayName: "Brand Y" }
+    ]
+  })!;
+  const BRANDED_VAULT = {
+    identity_md:
+      "Shared identity.\n\n## Second business: Brand X\n\nBrand X is month-to-month.\n\n## Second business: Brand Y\n\nBrand Y requires a twelve month term.",
+    soul_md: "Be warm.\n\n## Second business: Brand X\n\nXena answers for Brand X.",
+    website_md: "Shared site.\n\n## Second business: Brand X\n\nBrand X site copy.",
+    profile_md: "## Business profile\n- Monday: 9 to 5\n\n## Second business: Brand X\n\nBrand X hours differ.",
+    memory_md:
+      "---\n\n### Owner chat (2026-07-01)\n\n- Brand Y trial lasts fourteen days\n\n## Second business: Brand X\n\n- Brand X trial lasts three days",
+    memory_archive_md:
+      "---\n\n### Owner chat (2026-01-01)\n\n- Archived shared note\n\n## Second business: Brand X\n\n- Archived Brand X note",
+    memory_graph_mode: "active"
+  };
+
+  it("resolved brand: only its sections, documents, and name reach the context", async () => {
+    vi.mocked(getBusiness).mockResolvedValue({ name: "Example Co" } as never);
+    vi.mocked(getBusinessConfig).mockResolvedValue(BRANDED_VAULT as never);
+    vi.mocked(listBusinessDocuments).mockResolvedValue([
+      documentRow({ id: "d-x", title: "Brand X price sheet", content_md: "Brand X prices" }),
+      documentRow({ id: "d-y", title: "Brand Y price sheet", content_md: "Brand Y prices" })
+    ]);
+    vi.mocked(retrieveGraphContext).mockResolvedValue({
+      context: "- unmarked graph fact",
+      matchedEntities: 1,
+      facts: 1
+    });
+    gemini.mockResolvedValue(geminiOk("answer", null));
+    const result = await lookupBusinessKnowledge(BIZ, "how long is the trial?", {
+      brandScope: {
+        active: true,
+        config: CONFIG,
+        identity: { key: "brandy", displayName: "Brand Y" }
+      }
+    });
+    expect(result.ok).toBe(true);
+    const text = gemini.mock.calls[0][0].userText;
+    expect(text).toContain("Business name: Brand Y");
+    expect(text).not.toContain("Business name: Example Co");
+    expect(text).toContain("talking to Brand Y");
+    expect(text).toContain("Brand Y requires a twelve month term.");
+    expect(text).not.toContain("month-to-month");
+    expect(text).not.toContain("Xena");
+    expect(text).not.toContain("Brand X site copy");
+    expect(text).not.toContain("Brand X hours differ");
+    expect(text).not.toContain("three days");
+    expect(text).not.toContain("Archived Brand X note");
+    expect(text).not.toContain("Brand X price sheet");
+    expect(text).not.toContain("Brand X prices");
+    // Graph facts are unmarked: skipped entirely on an active scope.
+    expect(retrieveGraphContext).not.toHaveBeenCalled();
+    expect(recordKgRetrievalEvent).not.toHaveBeenCalled();
+    expect(text).not.toContain("unmarked graph fact");
+    expect(text).not.toContain(BRAND_POLICY_GUARD_LINE);
+  });
+
+  it("unresolved brand on an active tenant fails closed with the guard line", async () => {
+    vi.mocked(getBusiness).mockResolvedValue({ name: "Example Co" } as never);
+    vi.mocked(getBusinessConfig).mockResolvedValue(BRANDED_VAULT as never);
+    vi.mocked(listBusinessDocuments).mockResolvedValue([
+      documentRow({ id: "d-y", title: "Brand Y price sheet", content_md: "Brand Y prices" }),
+      documentRow({ id: "d-s", title: "Price sheet", content_md: "Shared prices" })
+    ]);
+    gemini.mockResolvedValue(geminiOk("answer", null));
+    const result = await lookupBusinessKnowledge(BIZ, "what are the prices?", {
+      brandScope: { active: true, config: CONFIG, identity: null }
+    });
+    expect(result.ok).toBe(true);
+    const text = gemini.mock.calls[0][0].userText;
+    expect(text).toContain("Business name: Example Co");
+    expect(text).toContain("Shared identity.");
+    expect(text).not.toContain("month-to-month");
+    expect(text).not.toContain("twelve month term");
+    expect(text).not.toContain("Brand Y price sheet");
+    expect(text).toContain(BRAND_POLICY_GUARD_LINE);
+  });
+
+  it("inactive scope is byte-identical to no scope", async () => {
+    vi.mocked(getBusinessConfig).mockResolvedValue(BRANDED_VAULT as never);
+    gemini.mockResolvedValue(geminiOk("answer", null));
+    await lookupBusinessKnowledge(BIZ, "trial?");
+    const plain = gemini.mock.calls[0][0].userText;
+    await lookupBusinessKnowledge(BIZ, "trial?", {
+      brandScope: { active: false, config: null, identity: null }
+    });
+    expect(gemini.mock.calls[1][0].userText).toBe(plain);
+    expect(plain).toContain("month-to-month");
   });
 });

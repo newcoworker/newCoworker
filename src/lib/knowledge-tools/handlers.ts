@@ -348,9 +348,9 @@ export async function lookupBusinessKnowledge(
     // after a flip. Never fatal: a ledger write failure can't break a
     // lookup the caller is waiting on.
     // Graph facts carry no brand marking, so they cannot be scoped to
-  // one brand; an active brand scope skips the graph entirely rather
-  // than risk quoting the other brand's facts.
-  if (!brandActive && (graphMode === "shadow" || graphMode === "active")) {
+    // one brand; an active brand scope skips the graph entirely rather
+    // than risk quoting the other brand's facts.
+    if (!brandActive && (graphMode === "shadow" || graphMode === "active")) {
       try {
         await recordKgRetrievalEvent({
           business_id: businessId,

@@ -328,3 +328,76 @@ describe("loadSalesModePrompt", () => {
     expect(on).toContain("inbound call");
   });
 });
+
+describe("loadSalesModeState brand identity", () => {
+  const BRANDY = { key: "brandy", displayName: "Brand Y" };
+  const PAGES = [
+    { enabled: true, slug: "example", token: null, brand_name: null, is_primary: true },
+    { enabled: true, slug: "brand-y", token: null, brand_name: "Brand Y", is_primary: false },
+    { enabled: true, slug: "brand-x", token: null, brand_name: "brandx", is_primary: false }
+  ];
+  const enabled = {
+    business_configs: { data: { sales_mode_enabled: true, sales_playbook: null }, error: null },
+    businesses: { data: { name: "Example Co" }, error: null }
+  };
+
+  it("links the brand page and names the brand in the facts", async () => {
+    const client = db({ ...enabled, booking_pages: { data: PAGES, error: null } });
+    const state = await loadSalesModeState(OTHER, client as never, { brandIdentity: BRANDY });
+    expect(state.facts.businessName).toBe("Brand Y");
+    expect(state.facts.bookingUrl).toBe(siteUrl("/book/brand-y"));
+    const prompt = await loadSalesModePrompt(OTHER, "voice_inbound", client as never, {
+      brandIdentity: BRANDY
+    });
+    expect(prompt).toContain(siteUrl("/book/brand-y"));
+    expect(prompt).not.toContain(siteUrl("/book/example"));
+  });
+
+  it("matches the brand page by key too", async () => {
+    const client = db({ ...enabled, booking_pages: { data: PAGES, error: null } });
+    const state = await loadSalesModeState(OTHER, client as never, {
+      brandIdentity: { key: "brandx", displayName: "Brand X" }
+    });
+    expect(state.facts.bookingUrl).toBe(siteUrl("/book/brand-x"));
+  });
+
+  it("falls back to the primary page when the brand has none", async () => {
+    const client = db({
+      ...enabled,
+      booking_pages: { data: [PAGES[0]], error: null }
+    });
+    const state = await loadSalesModeState(OTHER, client as never, { brandIdentity: BRANDY });
+    expect(state.facts.businessName).toBe("Brand Y");
+    expect(state.facts.bookingUrl).toBe(siteUrl("/book/example"));
+  });
+
+  it("tolerates malformed page rows and a missing page list", async () => {
+    const malformed = db({
+      ...enabled,
+      booking_pages: {
+        data: [null, "bad", { enabled: "yes", slug: 4, token: 5, brand_name: 6, is_primary: "no" }],
+        error: null
+      }
+    });
+    const state = await loadSalesModeState(OTHER, malformed as never, {
+      brandIdentity: BRANDY
+    });
+    expect(state.facts.bookingUrl).toBeNull();
+
+    const missing = db({ ...enabled, booking_pages: { data: null, error: null } });
+    const missingState = await loadSalesModeState(OTHER, missing as never, {
+      brandIdentity: BRANDY
+    });
+    expect(missingState.facts.bookingUrl).toBeNull();
+  });
+
+  it("throws when the brand page read fails", async () => {
+    const client = db({
+      ...enabled,
+      booking_pages: { data: null, error: { message: "pages down" } }
+    });
+    await expect(
+      loadSalesModeState(OTHER, client as never, { brandIdentity: BRANDY })
+    ).rejects.toThrow("sales-mode booking_pages: pages down");
+  });
+});
