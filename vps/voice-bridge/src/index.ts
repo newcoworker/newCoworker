@@ -2620,8 +2620,13 @@ async function bootGeminiCall(args: {
             // stored facts (pinned notes / summary carry the cadence
             // writers' `lead_type:` line) plus the run context note.
             if (intake && callDirection === "outbound" && !intake.leadType) {
+              // Persona is a source too: a lead_type line that exists
+              // only there must count, and a persona type conflicting
+              // with the stored facts must collapse to unknown here,
+              // not be dropped by marking resolution complete unread.
               intake.leadType = resolveVoiceLeadType([
                 intake.contextNote,
+                intake.persona,
                 pinned,
                 summary
               ]);

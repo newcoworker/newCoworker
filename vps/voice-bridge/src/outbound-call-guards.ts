@@ -58,6 +58,16 @@ export type ScreenerHold = {
    * exactly once per entry.
    */
   noteCallerText(text: string): boolean;
+  /**
+   * The caller turn ended. A live reply that merely ENDS with the start
+   * of a known phrase ("who's calling please", where "please" opens
+   * "please stay on the line") is held as an unfinished phrase while
+   * fragments may still arrive; at turn end nothing more is coming, so
+   * recheck the buffer without the partial-phrase block. Returns true
+   * when this flush EXITED the hold, so the bridge can cue the model to
+   * answer the reply whose audio was suppressed.
+   */
+  noteCallerTurnComplete(): boolean;
   /** The assistant finished a turn: the one identification sentence is spent. */
   noteAssistantTurnComplete(): void;
   /** True while assistant audio to the callee must be suppressed. */
@@ -65,7 +75,9 @@ export type ScreenerHold = {
 };
 
 function containsPhrase(text: string, phrases: readonly string[]): boolean {
-  const lowered = text.toLowerCase();
+  // Collapse whitespace runs: fragments that already carry their own
+  // spacing must not hide a phrase behind a double space.
+  const lowered = text.toLowerCase().replace(/\s+/g, " ");
   return phrases.some((phrase) => lowered.includes(phrase));
 }
 
@@ -106,7 +118,18 @@ export function createScreenerHold(): ScreenerHold {
   // what the screen transcribes for the person deciding to pick up). Hold
   // phrasing ("stay on the line") means that sentence is already spent.
   let identificationAllowed = false;
+  // Two joins of the same fragments: spaced (a space inserted between
+  // fragments, for splits at a word boundary) and raw (concatenated as
+  // received, for splits inside a word: "stay on the li" then "ne").
+  // Phrase checks read both; either join alone misses one split shape.
   let callerBuf = "";
+  let callerBufRaw = "";
+  const clearCallerBuf = (): void => {
+    callerBuf = "";
+    callerBufRaw = "";
+  };
+  const bufContains = (phrases: readonly string[]): boolean =>
+    containsPhrase(callerBuf, phrases) || containsPhrase(callerBufRaw, phrases);
 
   return {
     state: () => state,
@@ -114,15 +137,16 @@ export function createScreenerHold(): ScreenerHold {
       const trimmed = text.trim();
       if (!trimmed) return false;
       callerBuf = `${callerBuf} ${trimmed}`.slice(-1000);
-      if (containsPhrase(callerBuf, SCREENER_HOLD_PHRASES)) {
+      callerBufRaw = `${callerBufRaw}${text}`.slice(-1000);
+      if (bufContains(SCREENER_HOLD_PHRASES)) {
         const entered = state !== "SCREENER_HOLD" || identificationAllowed;
         state = "SCREENER_HOLD";
         identificationAllowed = false;
-        callerBuf = "";
+        clearCallerBuf();
         return entered;
       }
-      if (containsPhrase(callerBuf, SCREENER_PHRASES)) {
-        callerBuf = "";
+      if (bufContains(SCREENER_PHRASES)) {
+        clearCallerBuf();
         if (state === "SCREENER_HOLD") return false;
         state = "SCREENER_HOLD";
         identificationAllowed = true;
@@ -140,20 +164,47 @@ export function createScreenerHold(): ScreenerHold {
         // fragment can still exit.
         if (
           looksMachineGenerated(callerBuf) ||
+          looksMachineGenerated(callerBufRaw) ||
           // Screener lead-in split before the phrase itself lands
           // ("This call is being screened by a" then "screening
           // service"): the stem is not live speech either. Consumed
           // like a machine phrase so a later live fragment can exit.
-          /\bscreen(?:ing|ed)\b/i.test(callerBuf)
+          /\bscreen(?:ing|ed)\b/i.test(callerBuf) ||
+          /\bscreen(?:ing|ed)\b/i.test(callerBufRaw)
         ) {
-          callerBuf = "";
-        } else if (!endsWithPartialPhrase(callerBuf, HOLD_EXIT_BLOCKING_PHRASES)) {
+          clearCallerBuf();
+        } else if (
+          !endsWithPartialPhrase(callerBuf, HOLD_EXIT_BLOCKING_PHRASES) &&
+          !endsWithPartialPhrase(callerBufRaw, HOLD_EXIT_BLOCKING_PHRASES)
+        ) {
           state = "none";
           identificationAllowed = false;
-          callerBuf = "";
+          clearCallerBuf();
         }
       }
       return false;
+    },
+    noteCallerTurnComplete(): boolean {
+      // The turn is over: a buffer held only because it ends with the
+      // start of a known phrase ("who's calling please") is a finished
+      // live reply, not a phrase still arriving. Recheck without the
+      // partial-phrase block; a buffer carrying a full screener, hold,
+      // or machine phrase stays held (those are consumed on arrival,
+      // so this is belt and braces) and is dropped either way, since
+      // phrases do not span caller turns.
+      if (state !== "SCREENER_HOLD") return false;
+      const held = callerBuf.trim() || callerBufRaw.trim();
+      const blocking =
+        bufContains(HOLD_EXIT_BLOCKING_PHRASES) ||
+        looksMachineGenerated(callerBuf) ||
+        looksMachineGenerated(callerBufRaw) ||
+        /\bscreen(?:ing|ed)\b/i.test(callerBuf) ||
+        /\bscreen(?:ing|ed)\b/i.test(callerBufRaw);
+      clearCallerBuf();
+      if (!held || blocking) return false;
+      state = "none";
+      identificationAllowed = false;
+      return true;
     },
     noteAssistantTurnComplete(): void {
       identificationAllowed = false;
@@ -242,7 +293,9 @@ const SELLER_PITCH_PHRASES = [
 ] as const;
 
 export function detectSellerPitch(text: string): string | null {
-  const lowered = text.toLowerCase();
+  // Collapse whitespace runs: fragments carrying their own spacing must
+  // not hide a pitch behind a double space.
+  const lowered = text.toLowerCase().replace(/\s+/g, " ");
   for (const phrase of SELLER_PITCH_PHRASES) {
     if (lowered.includes(phrase)) return phrase;
   }
@@ -309,22 +362,36 @@ export type SellerPitchGuard = {
 };
 
 export function createSellerPitchGuard(): SellerPitchGuard {
+  // Two joins of the same fragments: spaced (a space inserted between
+  // fragments, for splits at a word boundary) and raw (concatenated as
+  // received, for splits inside a word: "might sell fo" then "r", or
+  // fragments that already carry their own spacing). The pitch check
+  // reads both; either join alone misses one split shape.
   let turnBuf = "";
+  let turnBufRaw = "";
   let firedThisTurn = false;
   return {
     noteAssistantText(input): boolean {
       turnBuf = `${turnBuf} ${input.assistantText}`.slice(-2000);
+      turnBufRaw = `${turnBufRaw}${input.assistantText}`.slice(-2000);
       if (firedThisTurn) return false;
-      const suppressed = sellerPitchSuppressed({
-        leadType: input.leadType,
-        assistantText: turnBuf,
-        callerText: input.callerText
-      });
+      const suppressed =
+        sellerPitchSuppressed({
+          leadType: input.leadType,
+          assistantText: turnBuf,
+          callerText: input.callerText
+        }) ||
+        sellerPitchSuppressed({
+          leadType: input.leadType,
+          assistantText: turnBufRaw,
+          callerText: input.callerText
+        });
       if (suppressed) firedThisTurn = true;
       return suppressed;
     },
     endTurn(): void {
       turnBuf = "";
+      turnBufRaw = "";
       firedThisTurn = false;
     }
   };

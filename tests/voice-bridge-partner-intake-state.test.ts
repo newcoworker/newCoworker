@@ -136,13 +136,95 @@ describe("partner intake state machine", () => {
   it("transfer stays refused during the say-hi beep wait", () => {
     const machine = createPartnerIntakeMachine();
     machine.noteAcceptPressed();
-    machine.noteCallerText("Hello?", 1000);
+    expect(machine.noteCallerText("Hello?", 1000)).toBe("greet");
     expect(machine.transferAllowed()).toBe(true);
     machine.noteCallerText("Say hi at the beep.", 1500);
     expect(machine.suppressAssistantAudio()).toBe(true);
     expect(machine.transferAllowed()).toBe(false);
-    expect(machine.noteBeep(2000)).toBe("greet");
+    // The seller already answered live and heard the opener, so this
+    // beep only ends the wait; greet (and its opener cue) fires once.
+    expect(machine.noteBeep(2000)).toBe("none");
+    expect(machine.state()).toBe("SELLER_LIVE");
+    expect(machine.suppressAssistantAudio()).toBe(false);
     expect(machine.transferAllowed()).toBe(true);
+  });
+
+  it("a seller reply ending in a phrase opening greets at caller turn end", () => {
+    const machine = createPartnerIntakeMachine();
+    machine.noteAcceptPressed();
+    // "please" opens "please hold while", so the finished reply is
+    // held as an unfinished phrase while fragments may arrive.
+    expect(machine.noteCallerText("Hello, who's calling please", 1000)).toBe("none");
+    expect(machine.state()).toBe("CONNECTING");
+    expect(machine.transferAllowed()).toBe(false);
+    expect(machine.noteCallerTurnComplete(2000)).toBe("greet");
+    expect(machine.state()).toBe("SELLER_LIVE");
+    expect(machine.transferAllowed()).toBe(true);
+  });
+
+  it("caller turn end never cuts the say-hi beep wait short", () => {
+    const machine = createPartnerIntakeMachine();
+    machine.noteAcceptPressed();
+    machine.noteCallerText("Say hi at the beep.", 1000);
+    machine.noteCallerText("Hello, who's calling please", 1500);
+    expect(machine.noteCallerTurnComplete(2000)).toBe("none");
+    expect(machine.state()).toBe("CONNECTING");
+    expect(machine.suppressAssistantAudio()).toBe(true);
+    expect(machine.noteBeep(2500)).toBe("greet");
+    expect(machine.state()).toBe("SELLER_LIVE");
+  });
+
+  it("a mailbox phrase split inside a word enters voicemail, not live", () => {
+    const machine = createPartnerIntakeMachine();
+    machine.noteAcceptPressed();
+    expect(machine.noteCallerText("at th", 1000)).toBe("none");
+    expect(machine.state()).toBe("CONNECTING");
+    expect(machine.noteCallerText("e tone, please record your message.", 1500)).toBe(
+      "none"
+    );
+    expect(machine.state()).toBe("SELLER_VOICEMAIL");
+    expect(machine.transferAllowed()).toBe(false);
+  });
+
+  it("human-sayable mailbox wording never flips a live seller to voicemail", () => {
+    const machine = createPartnerIntakeMachine();
+    machine.noteAcceptPressed();
+    expect(machine.noteCallerText("Hello, this is Test Lead A", 1000)).toBe("greet");
+    machine.noteCallerText(
+      "Just leave your message with my assistant, the mailbox is checked " +
+        "daily, and we are not accepting calls after six.",
+      2000
+    );
+    expect(machine.state()).toBe("SELLER_LIVE");
+    expect(machine.transferAllowed()).toBe(true);
+  });
+
+  it("the same wording in CONNECTING is still the carrier recording", () => {
+    for (const greeting of [
+      "Please leave your message.",
+      "You have reached the mailbox.",
+      "This number is not accepting calls."
+    ]) {
+      const machine = createPartnerIntakeMachine();
+      machine.noteAcceptPressed();
+      machine.noteCallerText(greeting, 1000);
+      expect(machine.state()).toBe("SELLER_VOICEMAIL");
+      expect(machine.transferAllowed()).toBe(false);
+    }
+  });
+
+  it("a seller agreeing in their first words enters SELLER_LIVE", () => {
+    for (const firstWords of [
+      "Hi, I'm calling to agree to the terms.",
+      "Hello, I want to accept the offer.",
+      "Hi, I might have to decline that timing."
+    ]) {
+      const machine = createPartnerIntakeMachine();
+      machine.noteAcceptPressed();
+      expect(machine.noteCallerText(firstWords, 1000)).toBe("greet");
+      expect(machine.state()).toBe("SELLER_LIVE");
+      expect(machine.transferAllowed()).toBe(true);
+    }
   });
 
   it("bridge enforces silence, transfer refusal, and the ceiling timer", () => {

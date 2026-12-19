@@ -472,7 +472,7 @@ export type IntakeCapability = {
   leadType?: VoiceLeadType | null;
   /**
    * True when the host already ran lead_type resolution over every
-   * source it holds (context note, pinned notes, summary) and the
+   * source it holds (context note, persona, pinned notes, summary) and the
    * result is leadType, including null for unknown or conflicting
    * sources. The bridge must not re-resolve from its narrower
    * context-note-plus-persona view and collapse a conflict back to
@@ -1863,7 +1863,7 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
 
   const handlePartnerIntakeAction = (
     action: PartnerIntakeAction,
-    source: "caller_text" | "beep" | "tick" = "caller_text"
+    source: "caller_text" | "beep" | "tick" | "caller_turn" = "caller_text"
   ): void => {
     if (action === "leave_message_or_hangup") {
       runPartnerVoicemailAction();
@@ -1873,8 +1873,11 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
         // The say-hi-at-the-beep wait just ended: the seller is joining
         // now, but the standing post-accept cue told the model to wait
         // for a real person to speak, so without this cue it stays
-        // silent. (A caller-text greet needs no cue: the person spoke
-        // and the post-accept cue already covers the opener.)
+        // silent. (A caller-text or caller-turn greet needs no cue: the
+        // person spoke, CONNECTING never suppressed the reply, and the
+        // post-accept cue already covers the opener. The machine also
+        // returns greet once per leg, so this cue can never repeat an
+        // opener a live seller already heard.)
         diag.greetingTriggered = true;
         try {
           session.sendRealtimeInput({
@@ -2863,6 +2866,38 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
         if (transcriptFrame.turnComplete) {
           suppressTurnAudio = false;
           sellerPitchGuard.endTurn();
+          // Caller-turn-end recheck for the partial-phrase holds: a live
+          // reply that ends with the start of a known phrase ("who's
+          // calling please") is held while fragments may still arrive,
+          // and nothing else rechecks it when no later fragment comes.
+          // Runs after this message's audio so the muted turn stays
+          // muted whole; the screener flush then cues one fresh answer
+          // to the reply that was suppressed.
+          if (outboundGuardsArmed) {
+            const wasSuppressed = screenerHold.suppressAssistantAudio();
+            if (screenerHold.noteCallerTurnComplete()) {
+              emitDiag("voice_bridge_screener_hold_exited_turn_end", {});
+              if (wasSuppressed && !modelAudioMuted) {
+                try {
+                  session.sendRealtimeInput({
+                    text:
+                      "[Coordinator, speak aloud now] The person is on the line and " +
+                      "just spoke, but your reply was held back. Answer what they " +
+                      "just said now, once, and continue the conversation. Do not " +
+                      "mention the hold."
+                  });
+                } catch (err) {
+                  console.error("gemini-bridge: screener hold exit cue failed", err);
+                }
+              }
+            }
+          }
+          if (ivrGate) {
+            handlePartnerIntakeAction(
+              partnerIntake.noteCallerTurnComplete(Date.now()),
+              "caller_turn"
+            );
+          }
         }
       },
       onerror: (e: ErrorEvent) => {

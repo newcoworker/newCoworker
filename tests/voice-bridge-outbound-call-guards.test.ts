@@ -94,6 +94,35 @@ describe("SCREENER_HOLD", () => {
     hold.noteCallerText("Hello?");
     expect(hold.state()).toBe("none");
   });
+
+  it("a live reply ending in a phrase opening exits at caller turn end", () => {
+    const hold = createScreenerHold();
+    hold.noteCallerText("please stay on the line");
+    expect(hold.suppressAssistantAudio()).toBe(true);
+    // "please" opens "please stay on the line", so the finished reply
+    // is held as an unfinished phrase while fragments may arrive.
+    hold.noteCallerText("who's calling please");
+    expect(hold.state()).toBe("SCREENER_HOLD");
+    expect(hold.suppressAssistantAudio()).toBe(true);
+    // Turn end: nothing more is coming, the reply was live speech.
+    expect(hold.noteCallerTurnComplete()).toBe(true);
+    expect(hold.state()).toBe("none");
+    expect(hold.suppressAssistantAudio()).toBe(false);
+    // No second exit, and an empty buffer never exits a fresh hold.
+    expect(hold.noteCallerTurnComplete()).toBe(false);
+    const hold2 = createScreenerHold();
+    hold2.noteCallerText("please stay on the line");
+    expect(hold2.noteCallerTurnComplete()).toBe(false);
+    expect(hold2.state()).toBe("SCREENER_HOLD");
+  });
+
+  it("a hold phrase split inside a word still enters the hold", () => {
+    const hold = createScreenerHold();
+    hold.noteCallerText("please stay on the li");
+    hold.noteCallerText("ne");
+    expect(hold.state()).toBe("SCREENER_HOLD");
+    expect(hold.suppressAssistantAudio()).toBe(true);
+  });
 });
 
 describe("lead_type resolution and scope", () => {
@@ -211,6 +240,40 @@ describe("seller-pitch send-time guard", () => {
     ).toBe(false);
   });
 
+  it("a pitch split inside a word or across spaced fragments still fires", () => {
+    const midWord = createSellerPitchGuard();
+    expect(
+      midWord.noteAssistantText({
+        leadType: "buyer",
+        assistantText: "I can tell you what your home might sell fo",
+        callerText: "hi"
+      })
+    ).toBe(false);
+    expect(
+      midWord.noteAssistantText({
+        leadType: "buyer",
+        assistantText: "r with real numbers.",
+        callerText: "hi"
+      })
+    ).toBe(true);
+
+    const spaced = createSellerPitchGuard();
+    expect(
+      spaced.noteAssistantText({
+        leadType: "buyer",
+        assistantText: "I can tell you what your home might ",
+        callerText: "hi"
+      })
+    ).toBe(false);
+    expect(
+      spaced.noteAssistantText({
+        leadType: "buyer",
+        assistantText: " sell for with real numbers.",
+        callerText: "hi"
+      })
+    ).toBe(true);
+  });
+
   it("the suppressed cue is buyer framing only for a buyer lead", () => {
     expect(sellerPitchSuppressedCue("buyer")).toContain("buyer framing only");
     const unknownCue = sellerPitchSuppressedCue(null);
@@ -231,5 +294,17 @@ describe("seller-pitch send-time guard", () => {
     // A host-resolved conflict (null) is not re-resolved in the bridge.
     expect(bridge).toContain("leadTypeResolved");
     expect(bridge).toContain("voice_bridge_screener_hold_entered");
+    // Caller-turn-end recheck exits a partial-phrase hold and cues a
+    // fresh answer to the suppressed reply.
+    expect(bridge).toContain("screenerHold.noteCallerTurnComplete()");
+    expect(bridge).toContain("voice_bridge_screener_hold_exited_turn_end");
+    expect(bridge).toContain("partnerIntake.noteCallerTurnComplete(Date.now())");
+    // Host lead_type resolution reads the persona as a source, so a
+    // persona-only lead_type line counts and a conflict collapses.
+    const host = readFileSync(
+      join(process.cwd(), "vps/voice-bridge/src/index.ts"),
+      "utf8"
+    );
+    expect(host).toContain("intake.contextNote,\n                intake.persona,");
   });
 });
