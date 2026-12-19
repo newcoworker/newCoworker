@@ -20,6 +20,9 @@ describe("isLeadNotificationSms", () => {
     "Name: Test Lead A",
     "Name: Test A Phone: +15555550101 Email: a@example.com",
     "Lead Name: Test A Phone: +15555550101",
+    "I toured it yesterday. Address: 123 Example Street. Can we talk?",
+    "We viewed the home and loved it. Property: 123 Example Street",
+    "Your lead agent sent me this. Address: 123 Example Street. Is it still available?",
     ""
   ])("does not detect %s", (text) => {
     expect(isLeadNotificationSms(text)).toBe(false);

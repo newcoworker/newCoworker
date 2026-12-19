@@ -27,9 +27,15 @@ export function isLeadNotificationSms(text: string): boolean {
     );
   const hasLeadAlertPhrase = /\b(?:lead alert|new lead|lead notification)\b/i.test(body);
 
-  if (hasYourLead && labeledFields >= 1) return true;
+  // An activity word or "your lead" plus a single labeled field is a
+  // sentence a customer can write ("I toured it yesterday, Address: 123
+  // Example Street, can we talk?"), and closing that job silences a real
+  // customer with no reply and no team alert. Those arms need two labeled
+  // fields, the template shape portal notices actually use. The banner
+  // arm stays at one: "New Portal Lead!" is not customer prose.
+  if (hasYourLead && labeledFields >= 2) return true;
   if (hasNewLeadBanner && labeledFields >= 1) return true;
-  if (hasActivity && labeledFields >= 1) return true;
+  if (hasActivity && labeledFields >= 2) return true;
   if (hasLeadAlertPhrase && labeledFields >= 2) return true;
   return labeledFields >= 3 && /\blead\b/.test(lower);
 }
