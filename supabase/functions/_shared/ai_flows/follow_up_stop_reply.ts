@@ -62,6 +62,29 @@ export function parseFollowUpStopReply(text: string): string | null {
   return null;
 }
 
+/**
+ * Rows fetched for the named-contact lookup, one past the old 100 cap.
+ * The lookup is a superset of every possible name match (each typed token
+ * as a substring), so uniqueness is only sound when the fetch comes back
+ * under this limit. At the limit the set may be truncated: a common first
+ * name can look unique while another match sits outside the window, and
+ * stopping the wrong lead cancels their runs and scheduled texts. The
+ * caller must refuse and ask for a more specific name instead.
+ */
+export const FOLLOW_UP_STOP_LOOKUP_LIMIT = 101;
+
+export function followUpStopLookupTruncated(rowCount: number): boolean {
+  return rowCount >= FOLLOW_UP_STOP_LOOKUP_LIMIT;
+}
+
+export function followUpStopTruncatedText(name: string): string {
+  return (
+    `Too many contacts match "${name}" to tell which lead you mean, so ` +
+    "nothing was stopped. Reply with the full name, for example " +
+    `\"Stop ${name} Smith\".`
+  );
+}
+
 export type FollowUpStopCandidate = FollowUpCandidate & {
   tags: string[];
   neverAutoFollowUp: boolean;

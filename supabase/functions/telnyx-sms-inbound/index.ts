@@ -108,6 +108,9 @@ import {
   type FollowUpContactRow
 } from "../_shared/ai_flows/follow_up_reply.ts";
 import {
+  FOLLOW_UP_STOP_LOOKUP_LIMIT,
+  followUpStopLookupTruncated,
+  followUpStopTruncatedText,
   handleFollowUpStopReply,
   parseFollowUpStopReply,
   type FollowUpStopCandidate
@@ -2957,17 +2960,27 @@ async function tryFollowUpStop(args: FollowUpTagArgs): Promise<Response | null> 
     });
   };
 
-  const firstToken = name.split(/\s+/)[0].replace(/[%_\\]/g, "\\$&");
+  // Every typed token as a substring filter: the fetched set is then a
+  // superset of every contact the name matcher could pick, so a unique
+  // match in a complete fetch is really unique. A fetch that hits the
+  // limit may be truncated and must not decide uniqueness.
+  const nameTokens = name
+    .split(/\s+/)
+    .filter(Boolean)
+    .map((token) => token.replace(/[%_\\]/g, "\\$&"));
   const select =
     "id, display_name, customer_e164, email, tags, type, never_auto_follow_up, updated_at";
+  let namedQuery = supabase
+    .from("contacts")
+    .select(select)
+    .eq("business_id", businessId);
+  for (const token of nameTokens) {
+    namedQuery = namedQuery.ilike("display_name", `%${token}%`);
+  }
   const [namedRes, recentRes] = await Promise.all([
-    supabase
-      .from("contacts")
-      .select(select)
-      .eq("business_id", businessId)
-      .ilike("display_name", `%${firstToken}%`)
+    namedQuery
       .order("updated_at", { ascending: false })
-      .limit(100),
+      .limit(FOLLOW_UP_STOP_LOOKUP_LIMIT),
     supabase
       .from("contacts")
       .select(select)
@@ -2981,6 +2994,9 @@ async function tryFollowUpStop(args: FollowUpTagArgs): Promise<Response | null> 
       "Could not look up that lead just now, so nothing was stopped. Please try again.",
       "fu-stop-lookup-error"
     );
+  }
+  if (followUpStopLookupTruncated((namedRes.data ?? []).length)) {
+    return await ack(followUpStopTruncatedText(name), "fu-stop-truncated");
   }
   const staff = await loadStaffMatcher(supabase, businessId);
   if (staff.readFailed) {

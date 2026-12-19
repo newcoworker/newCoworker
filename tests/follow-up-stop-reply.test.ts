@@ -1,5 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  FOLLOW_UP_STOP_LOOKUP_LIMIT,
+  followUpStopLookupTruncated,
+  followUpStopTruncatedText,
   handleFollowUpStopReply,
   parseFollowUpStopReply,
   type FollowUpStopCandidate,
@@ -169,5 +172,19 @@ describe("handleFollowUpStopReply", () => {
       expect.stringContaining("was already stopped"),
       "fu-stop-already"
     );
+  });
+});
+
+describe("followUpStopLookupTruncated", () => {
+  it("is complete under the limit and truncated at it", () => {
+    expect(followUpStopLookupTruncated(0)).toBe(false);
+    expect(followUpStopLookupTruncated(FOLLOW_UP_STOP_LOOKUP_LIMIT - 1)).toBe(false);
+    expect(followUpStopLookupTruncated(FOLLOW_UP_STOP_LOOKUP_LIMIT)).toBe(true);
+  });
+
+  it("refusal text says nothing was stopped and asks for the full name", () => {
+    const text = followUpStopTruncatedText("Test");
+    expect(text).toContain("nothing was stopped");
+    expect(text).toContain("full name");
   });
 });
