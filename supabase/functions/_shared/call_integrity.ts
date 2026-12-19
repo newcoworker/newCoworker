@@ -67,6 +67,14 @@
  *   `collectAllowedNumbers` builds it from the same sources as
  *   `debug/voicemail-number-audit.ts` (which Bugbot vetted through two rounds
  *   of false-positive holes), so the sweep and the audit cannot drift.
+ *   One later false positive (call 34101a50, 2026-12-18, Amy Laidlaw): the
+ *   caller spoke a callback number, ASR misheard a digit, and the AI read
+ *   that transcription back. `caller_e164` was already on the allowlist, but
+ *   a number the caller themselves spoke in an earlier turn was not, so a
+ *   correct confirmation paged as invented. The amount rule already treats
+ *   caller-spoken figures as sourced; this rule now does the same for
+ *   numbers, and only for numbers the caller spoke BEFORE the assistant
+ *   turn, so a later echo cannot launder a fabrication.
  *
  * Pure and dependency-free: the Edge sweep and `debug/audit-call-integrity.ts`
  * both import it so the two cannot drift, and it pins at 100% coverage like
@@ -570,9 +578,12 @@ function isHeardAssistant(turn: IntegrityTurn): boolean {
  * `allowedNumbers` switches the invented-number rule on: it is the
  * business's legitimate set (see `collectAllowedNumbers`) PLUS the numbers
  * of the parties on this call, which the caller adds because reading the
- * remote party their own number back is explicitly allowed. Omitted, the
- * rule does not run at all: an allowlist a caller failed to build must
- * fail toward silence, never toward calling every spoken number invented.
+ * remote party their own number back is explicitly allowed. A number the
+ * other party already spoke in an EARLIER turn of this same transcript is
+ * also allowed, because confirming a callback number the caller just gave
+ * is the same class of readback. Omitted, the rule does not run at all:
+ * an allowlist a caller failed to build must fail toward silence, never
+ * toward calling every spoken number invented.
  */
 export function detectCallIntegrity(
   turns: readonly IntegrityTurn[],
@@ -604,13 +615,30 @@ export function detectCallIntegrity(
   // of whatever was on the line, and a mailbox reading ITS number out is not
   // our AI misbehaving. One finding per distinct number, quoting its first
   // occurrence, so a script read twice does not double the alert.
+  //
+  // Scan in turn order and remember every number a non-assistant turn
+  // already spoke. Confirming a callback number the caller just gave is
+  // allowed, including when ASR wrote a different digit than caller_e164.
+  // A number the assistant invents FIRST is still flagged even if the
+  // caller later echoes it: only earlier caller speech can excuse a turn.
   if (opts.allowedNumbers) {
     const flagged = new Set<string>();
+    const callerSpokenNumbers = new Set<string>();
     for (const turn of turns) {
-      if (!isHeardAssistant(turn)) continue;
       const text = textOf(turn);
+      if (!isAssistant(turn)) {
+        for (const n of extractSpokenNumbers(text)) callerSpokenNumbers.add(n);
+        continue;
+      }
+      if (!isHeardAssistant(turn)) continue;
       for (const n of extractSpokenNumbers(text)) {
-        if (opts.allowedNumbers.has(n) || flagged.has(n)) continue;
+        if (
+          opts.allowedNumbers.has(n) ||
+          callerSpokenNumbers.has(n) ||
+          flagged.has(n)
+        ) {
+          continue;
+        }
         flagged.add(n);
         findings.push({
           kind: "invented_contact_number",
