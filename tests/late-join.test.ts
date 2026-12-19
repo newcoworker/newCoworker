@@ -70,6 +70,11 @@ describe("replyAffirmsLateJoin", () => {
     "Yes, I will call you back about the meeting notes from today",
     "Sure, let me call you later today about that paperwork",
     "Yes, I will call you back",
+    // Status wording plus a callback promise is not a join approval:
+    // only an actual invitation to come in wins over the callback.
+    "Still on hold, call you back in a bit.",
+    "We are still waiting here, I will call you back about it.",
+    "Still here for now, let me call you later today.",
     // Ongoing-future wording is not a join approval.
     "We are still going to review the contract this afternoon.",
     "Yes, we are still going to send the paperwork this afternoon.",
