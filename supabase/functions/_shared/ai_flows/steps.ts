@@ -1346,6 +1346,31 @@ function renderBrowseActionItems(
 }
 
 /**
+ * Resolve the page a browse step opens. Precedence: urlVar when it resolves
+ * to a non-empty value, otherwise the fixed url rendered against scope (so
+ * {{vars.*}} / {{now.*}} in its path or query fill in at plan time). A
+ * url-only step therefore plans fine in a schedule-trigger scope with no URL
+ * variable. The resolved URL still passes the worker's normalizeBrowseUrl
+ * SSRF check before anything is fetched, whichever source it came from.
+ */
+function resolveBrowseStepUrl(
+  step: { type: "browse_extract" | "browse_action"; url?: string; urlVar?: string },
+  scope: StepScope
+): { ok: true; url: string } | { ok: false; error: string } {
+  const fromVar = step.urlVar ? scope.vars?.[step.urlVar] : undefined;
+  if (typeof fromVar === "string" && fromVar.trim()) return { ok: true, url: fromVar };
+  if (step.url) {
+    const rendered = renderTemplate(step.url, scope).trim();
+    if (rendered) return { ok: true, url: rendered };
+    return { ok: false, error: `${step.type}: url rendered empty` };
+  }
+  if (step.urlVar) {
+    return { ok: false, error: `${step.type}: urlVar "${step.urlVar}" is not set` };
+  }
+  return { ok: false, error: `${step.type}: no url or urlVar configured` };
+}
+
+/**
  * Plan the one side effect for a step. Pure: never performs IO, only decides
  * WHAT the worker should do and validates that the inputs the step needs are
  * present in scope. Returns `{ ok: false }` for a recoverable "missing input"
@@ -1362,10 +1387,9 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
       return { ok: true, action: { kind: "set_vars", vars: { [step.saveAs]: url } } };
     }
     case "browse_extract": {
-      const url = scope.vars?.[step.urlVar];
-      if (typeof url !== "string" || !url) {
-        return { ok: false, error: `browse_extract: urlVar "${step.urlVar}" is not set` };
-      }
+      const resolved = resolveBrowseStepUrl(step, scope);
+      if (!resolved.ok) return resolved;
+      const url = resolved.url;
       const skipMarker = withCleverTakenMarkers(normalizeMarkerValue(step.skipWhenText));
       const continueMarker = normalizeMarkerValue(step.continueWhenText);
       return {
@@ -2368,10 +2392,9 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
       };
     }
     case "browse_action": {
-      const url = scope.vars?.[step.urlVar];
-      if (typeof url !== "string" || !url) {
-        return { ok: false, error: `browse_action: urlVar "${step.urlVar}" is not set` };
-      }
+      const resolved = resolveBrowseStepUrl(step, scope);
+      if (!resolved.ok) return resolved;
+      const url = resolved.url;
       if (step.actions.length === 0) {
         return { ok: false, error: "browse_action: no actions configured" };
       }

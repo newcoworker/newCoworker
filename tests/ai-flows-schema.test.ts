@@ -522,6 +522,122 @@ describe("validateDefinitionSemantics", () => {
     ).toBe(true);
   });
 
+  it("accepts browse steps with a fixed url, a urlVar, or both; rejects neither", () => {
+    const trigger = { channel: "schedule", time: "08:00", timezone: "America/Phoenix" };
+    const extract = { id: "b", type: "browse_extract", fields: [{ name: "x" }] };
+    const action = {
+      id: "a",
+      type: "browse_action",
+      actions: [{ kind: "click_text", target: "No change" }]
+    };
+    for (const step of [
+      { ...extract, url: "https://agents.listwithclever.com/today" },
+      { ...extract, urlVar: "lead_url" },
+      { ...extract, url: "https://example.com/today", urlVar: "lead_url" },
+      { ...action, url: "https://agents.listwithclever.com/today" },
+      { ...action, urlVar: "lead_url" },
+      { ...action, url: "https://example.com/today", urlVar: "lead_url" }
+    ]) {
+      // Shape layer only: a urlVar-only step on a schedule trigger is a
+      // semantic issue (no producer), not a shape rejection.
+      expect(aiFlowDefinitionSchema.safeParse({ version: 1, trigger, steps: [step] }).success).toBe(
+        true
+      );
+    }
+    for (const step of [extract, action]) {
+      expect(() => parseAiFlowDefinition({ version: 1, trigger, steps: [step] })).toThrow(
+        AiFlowValidationError
+      );
+    }
+  });
+
+  it("rejects a fixed browse url that is not an absolute http(s) URL", () => {
+    const trigger = { channel: "schedule", time: "08:00", timezone: "America/Phoenix" };
+    for (const url of [
+      "ftp://example.com/today",
+      "not a url",
+      "https://",
+      "{{vars.lead_url}}",
+      "ftp://example.com/{{vars.lead_id}}"
+    ]) {
+      const step = { id: "b", type: "browse_extract", url, fields: [{ name: "x" }] };
+      expect(() => parseAiFlowDefinition({ version: 1, trigger, steps: [step] })).toThrow(
+        AiFlowValidationError
+      );
+    }
+    // A templated path/query on a literal http(s) origin is fine at author time.
+    const templated = {
+      id: "b",
+      type: "browse_extract",
+      url: "https://example.com/leads/today?day={{now.today.iso}}",
+      fields: [{ name: "x" }]
+    };
+    expect(() =>
+      parseAiFlowDefinition({ version: 1, trigger, steps: [templated] })
+    ).not.toThrow();
+  });
+
+  it("a url-only browse step needs no earlier URL producer, even on a schedule trigger", () => {
+    const def = parseAiFlowDefinition({
+      version: 1,
+      trigger: { channel: "schedule", time: "08:00", timezone: "America/Phoenix" },
+      steps: [
+        {
+          id: "sweep_today",
+          type: "browse_action",
+          url: "https://agents.listwithclever.com/today",
+          auth: { integrationLabel: "Clever" },
+          forEachLink: "#hub-tabpanel ol > li button.text-left",
+          actions: [{ kind: "click_text", target: "No change" }]
+        }
+      ]
+    });
+    expect(validateDefinitionSemantics(def)).toEqual([]);
+  });
+
+  it("still flags a browse urlVar that no earlier step produces when url is also set", () => {
+    const def: AiFlowDefinition = {
+      version: 1,
+      trigger: { channel: "sms", conditions: [] },
+      steps: [
+        {
+          id: "b",
+          type: "browse_extract",
+          url: "https://example.com/today",
+          urlVar: "missing_url",
+          fields: [{ name: "x" }]
+        }
+      ]
+    };
+    expect(
+      validateDefinitionSemantics(def).some((i) => i.includes('browses urlVar "missing_url"'))
+    ).toBe(true);
+  });
+
+  it("scope-checks templates inside a fixed browse url", () => {
+    const def: AiFlowDefinition = {
+      version: 1,
+      trigger: { channel: "schedule", time: "08:00", timezone: "America/Phoenix" },
+      steps: [
+        {
+          id: "b",
+          type: "browse_extract",
+          url: "https://example.com/leads/{{vars.lead_id}}",
+          fields: [{ name: "x" }]
+        },
+        {
+          id: "a",
+          type: "browse_action",
+          url: "https://example.com/leads/{{vars.other_id}}",
+          actions: [{ kind: "click_text", target: "No change" }]
+        }
+      ]
+    };
+    const issues = validateDefinitionSemantics(def);
+    expect(issues.some((i) => i.includes("{{vars.lead_id}}"))).toBe(true);
+    expect(issues.some((i) => i.includes("{{vars.other_id}}"))).toBe(true);
+  });
+
   it("accepts an http_call without saveAs and with no body template", () => {
     const def: AiFlowDefinition = {
       version: 1,
