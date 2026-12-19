@@ -463,6 +463,9 @@ describe("sms-inbound-worker reply pipeline (real worker, fake Rowboat wire)", (
       .insert({
         business_id: biz,
         status: "pending",
+        // Seed bypasses the webhook: decision final, else the claim gate
+        // holds the job for the 60 second fallback.
+        reply_decision_final_at: new Date().toISOString(),
         attempt_count: 7,
         payload: {
           data: { payload: { from: { phone_number: LEAD }, text: "Is my policy active??" } }
@@ -497,6 +500,9 @@ describe("sms-inbound-worker reply pipeline (real worker, fake Rowboat wire)", (
       .insert({
         business_id: biz,
         status: "pending",
+        // Seed bypasses the webhook: decision final, else the claim gate
+        // holds the job for the 60 second fallback.
+        reply_decision_final_at: new Date().toISOString(),
         payload: { data: { payload: { from: { phone_number: LEAD }, text: "Hello?" } } }
       })
       .select("id")
