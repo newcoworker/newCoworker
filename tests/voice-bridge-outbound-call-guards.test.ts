@@ -3,9 +3,11 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   createScreenerHold,
+  createSellerPitchGuard,
   leadTypeScopeLine,
   resolveVoiceLeadType,
   sellerPitchSuppressed,
+  sellerPitchSuppressedCue,
   voiceLeadTypeFromText
 } from "../vps/voice-bridge/src/outbound-call-guards";
 import { intakeSystemInstruction } from "../vps/voice-bridge/src/intake";
@@ -57,6 +59,40 @@ describe("SCREENER_HOLD", () => {
     hold.noteCallerText("please stay on the line");
     hold.noteCallerText("leave a message after the tone");
     expect(hold.state()).toBe("SCREENER_HOLD");
+  });
+
+  it("a screener prompt split across fragments does not exit the hold on its first piece", () => {
+    const hold = createScreenerHold();
+    hold.noteCallerText("please stay on the line");
+    expect(hold.state()).toBe("SCREENER_HOLD");
+    hold.noteCallerText("state your name and why");
+    expect(hold.state()).toBe("SCREENER_HOLD");
+    hold.noteCallerText("you're calling");
+    expect(hold.state()).toBe("SCREENER_HOLD");
+    hold.noteCallerText("Hello?");
+    expect(hold.state()).toBe("none");
+  });
+
+  it("a screener lead-in split before the phrase does not exit the hold", () => {
+    const hold = createScreenerHold();
+    hold.noteCallerText("please stay on the line");
+    hold.noteCallerText("This call is being screened by a");
+    expect(hold.state()).toBe("SCREENER_HOLD");
+    hold.noteCallerText("screening service");
+    expect(hold.state()).toBe("SCREENER_HOLD");
+    hold.noteCallerText("Hello, this is Test Lead A");
+    expect(hold.state()).toBe("none");
+  });
+
+  it("a machine phrase split across fragments does not exit the hold", () => {
+    const hold = createScreenerHold();
+    hold.noteCallerText("please stay on the line");
+    hold.noteCallerText("leave a mess");
+    expect(hold.state()).toBe("SCREENER_HOLD");
+    hold.noteCallerText("age after the tone");
+    expect(hold.state()).toBe("SCREENER_HOLD");
+    hold.noteCallerText("Hello?");
+    expect(hold.state()).toBe("none");
   });
 });
 
@@ -139,6 +175,48 @@ describe("seller-pitch send-time guard", () => {
         callerText: "hi"
       })
     ).toBe(false);
+  });
+
+  it("a pitch split across assistant fragments fires once per turn", () => {
+    const guard = createSellerPitchGuard();
+    expect(
+      guard.noteAssistantText({
+        leadType: "buyer",
+        assistantText: "I can tell you what your home might",
+        callerText: "hi"
+      })
+    ).toBe(false);
+    expect(
+      guard.noteAssistantText({
+        leadType: "buyer",
+        assistantText: "sell for with real comps.",
+        callerText: "hi"
+      })
+    ).toBe(true);
+    // Same turn: no second fire.
+    expect(
+      guard.noteAssistantText({
+        leadType: "buyer",
+        assistantText: "and more comps talk",
+        callerText: "hi"
+      })
+    ).toBe(false);
+    guard.endTurn();
+    expect(
+      guard.noteAssistantText({
+        leadType: "buyer",
+        assistantText: "Want to tour a home this weekend?",
+        callerText: "hi"
+      })
+    ).toBe(false);
+  });
+
+  it("the suppressed cue is buyer framing only for a buyer lead", () => {
+    expect(sellerPitchSuppressedCue("buyer")).toContain("buyer framing only");
+    const unknownCue = sellerPitchSuppressedCue(null);
+    expect(unknownCue).not.toContain("buyer framing");
+    expect(unknownCue).toContain("type is unknown");
+    expect(unknownCue).toContain("unless the caller raises selling");
   });
 
   it("bridge wires hold suppression and the pitch guard before the audio loop", () => {

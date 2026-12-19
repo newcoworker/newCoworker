@@ -21,10 +21,15 @@
  *   - A send-time seller-pitch guard: on an outbound call to a buyer lead
  *     (or an unknown type whose caller never raised selling), assistant
  *     text matching seller-valuation phrasing is suppressed like a
- *     protocol leak and the model is cued back to buyer framing.
+ *     protocol leak and the model is cued back in scope (buyer framing
+ *     for a buyer lead, neutral for an unknown type).
  */
 
-import { looksMachineGenerated, SCREENER_PHRASES } from "./machine-phrases.js";
+import {
+  looksMachineGenerated,
+  MACHINE_PHRASES,
+  SCREENER_PHRASES
+} from "./machine-phrases.js";
 
 /**
  * Hold phrasing a screener or its robot says while fetching the person.
@@ -63,6 +68,31 @@ function containsPhrase(text: string, phrases: readonly string[]): boolean {
   const lowered = text.toLowerCase();
   return phrases.some((phrase) => lowered.includes(phrase));
 }
+
+/**
+ * True when the buffer ends with the start of a known phrase (at a word
+ * boundary, at least 4 chars): the phrase is still arriving across
+ * transcription fragments, so the fragment alone must not be judged.
+ * Same guard as partner-intake-state.ts.
+ */
+function endsWithPartialPhrase(text: string, phrases: readonly string[]): boolean {
+  const buf = text.toLowerCase().trim();
+  for (const phrase of phrases) {
+    const maxLen = Math.min(phrase.length - 1, buf.length);
+    for (let len = maxLen; len >= 4; len--) {
+      if (!buf.endsWith(phrase.slice(0, len))) continue;
+      const before = buf[buf.length - len - 1];
+      if (before === undefined || before === " ") return true;
+    }
+  }
+  return false;
+}
+
+const HOLD_EXIT_BLOCKING_PHRASES = [
+  ...SCREENER_PHRASES,
+  ...SCREENER_HOLD_PHRASES,
+  ...MACHINE_PHRASES
+] as const;
 
 export function isScreenerOrHoldText(text: string): boolean {
   return (
@@ -103,7 +133,21 @@ export function createScreenerHold(): ScreenerHold {
         // hold, or machine phrasing ("Hello?" is the person picking up).
         // Machine phrasing does not exit and does not convert the hold to
         // voicemail; the voicemail paths own that verdict separately.
-        if (!looksMachineGenerated(trimmed)) {
+        // Judged on the accumulated buffer, not the fragment alone: a
+        // screener prompt split across fragments ("state your name and
+        // why" then "you're calling") must not exit on its first piece,
+        // and a completed machine phrase is consumed so a later live
+        // fragment can still exit.
+        if (
+          looksMachineGenerated(callerBuf) ||
+          // Screener lead-in split before the phrase itself lands
+          // ("This call is being screened by a" then "screening
+          // service"): the stem is not live speech either. Consumed
+          // like a machine phrase so a later live fragment can exit.
+          /\bscreen(?:ing|ed)\b/i.test(callerBuf)
+        ) {
+          callerBuf = "";
+        } else if (!endsWithPartialPhrase(callerBuf, HOLD_EXIT_BLOCKING_PHRASES)) {
           state = "none";
           identificationAllowed = false;
           callerBuf = "";
@@ -229,3 +273,59 @@ export const SELLER_PITCH_SUPPRESSED_CUE =
   "it pitched selling or home value to someone who is not a seller lead. Continue with " +
   "buyer framing only: homes to buy, tours, and their purchase timeline. Do not mention " +
   "the cut-off.";
+
+/**
+ * Unknown lead type: the pitch was cut because the type is unlabeled,
+ * not because the lead is a buyer. Cue neutrally instead of steering a
+ * possibly-selling lead into buyer framing.
+ */
+export const SELLER_PITCH_SUPPRESSED_CUE_UNKNOWN =
+  "[Coordinator] The last thing you said was cut off before the caller heard it, because " +
+  "it pitched selling or home value and this lead's type is unknown. Do not pitch " +
+  "selling, home value, or comps unless the caller raises selling their home first. " +
+  "Continue neutrally: ask what they are looking to do and follow their lead. Do not " +
+  "mention the cut-off.";
+
+export function sellerPitchSuppressedCue(leadType: VoiceLeadType | null): string {
+  return leadType === "buyer"
+    ? SELLER_PITCH_SUPPRESSED_CUE
+    : SELLER_PITCH_SUPPRESSED_CUE_UNKNOWN;
+}
+
+export type SellerPitchGuard = {
+  /**
+   * Feed one assistant transcription fragment. Fragments accumulate
+   * across the turn so a valuation phrase split across them ("what
+   * your home might" then "sell for") still fires. Returns true
+   * exactly once per turn, on the fragment that completes the pitch.
+   */
+  noteAssistantText(input: {
+    leadType: VoiceLeadType | null;
+    assistantText: string;
+    callerText: string;
+  }): boolean;
+  /** The assistant turn completed; the next turn starts clean. */
+  endTurn(): void;
+};
+
+export function createSellerPitchGuard(): SellerPitchGuard {
+  let turnBuf = "";
+  let firedThisTurn = false;
+  return {
+    noteAssistantText(input): boolean {
+      turnBuf = `${turnBuf} ${input.assistantText}`.slice(-2000);
+      if (firedThisTurn) return false;
+      const suppressed = sellerPitchSuppressed({
+        leadType: input.leadType,
+        assistantText: turnBuf,
+        callerText: input.callerText
+      });
+      if (suppressed) firedThisTurn = true;
+      return suppressed;
+    },
+    endTurn(): void {
+      turnBuf = "";
+      firedThisTurn = false;
+    }
+  };
+}
