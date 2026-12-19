@@ -38,6 +38,8 @@
  * shed does not trip it.
  */
 
+import { detectToolMarkup } from "./tool-markup-sanitizer.js";
+
 /**
  * One leaked protocol phrase the model tried to speak. `turnText` is the
  * assistant turn so far, for the diagnostic trail.
@@ -66,8 +68,8 @@ export const PROTOCOL_LEAK_TURN_TAIL_CHARS = 4000;
  */
 export const PROTOCOL_LEAK_SUPPRESSED_CUE =
   "[Coordinator] The last thing you said was cut off before the caller heard it, because it " +
-  "repeated an internal tool error message out loud instead of talking to the person. Never read " +
-  "tool errors, format errors, or anything about JSON or tool calls aloud. Continue the " +
+  "repeated an internal tool error or tool-call markup out loud instead of talking to the person. Never read " +
+  "tool errors, format errors, tool-call markup, or anything about JSON or tool calls aloud. Continue the " +
   "conversation naturally with the person, and if a tool answer looked wrong, just carry on " +
   "without mentioning it.";
 
@@ -103,6 +105,12 @@ export function detectProtocolLeak(text: string): string | null {
     const match = pattern.exec(lowered);
     if (match) return match[0];
   }
+  // Raw tool-call markup ("response:capture_lead{...}") is the same class
+  // of leak with no protocol-error vocabulary in it. Reported under a
+  // stable per-tool phrase so the firewall dedups it per turn exactly like
+  // a protocol phrase, and the bridge clear-and-suppress path is shared.
+  const markup = detectToolMarkup(text);
+  if (markup.length > 0) return `tool_markup:${markup[0]!.tool}`;
   return null;
 }
 

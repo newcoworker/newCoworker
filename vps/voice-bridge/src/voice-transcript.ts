@@ -17,6 +17,8 @@
 // root Next.js `tsc --noEmit` (which doesn't resolve the voice-bridge
 // subpackage's node_modules) can still type-check callers of this module
 // without the root package depending on the Gemini SDK.
+import { stripToolMarkup } from "./tool-markup-sanitizer.js";
+
 export type LiveTranscriptMessage = {
   serverContent?: {
     inputTranscription?: { text?: unknown } | null;
@@ -197,7 +199,11 @@ export function createTranscriptRecorder(
     // match the synchronous order flushTurn was invoked in, which is the
     // order the turnComplete events arrived.
     const caller = callerBuf.trim();
-    const assistantRaw = stripEmDashes(assistantBuf.trim());
+    // Raw tool-call markup the model spoke is stripped from the SAVED
+    // turn (the firewall already kept it off the wire where it could):
+    // the transcript keeps the surrounding speech plus a telemetry
+    // marker, never the leaked payload.
+    const assistantRaw = stripToolMarkup(stripEmDashes(assistantBuf.trim())).text;
     const assistant =
       assistantMuted && assistantRaw !== "" ? `[Muted] ${assistantRaw}` : assistantRaw;
     callerBuf = "";

@@ -31,6 +31,7 @@ import {
   looksMachineOrScreenerGenerated
 } from "./machine-phrases.js";
 import { resolveCallbackNumber } from "./transfer-live-lead.js";
+import { leadTypeScopeLine, type VoiceLeadType } from "./outbound-call-guards.js";
 import { extractSpokenNumbers } from "./spoken-number-guard.js";
 import {
   applyLeadFacingSourceNames,
@@ -268,7 +269,7 @@ export function coordinatorGreetingCue(
 ): string {
   if (kind === "inbound_forward") {
     const agent = forwardAgentName?.trim() || "the right person on the team";
-    return `[Coordinator, speak aloud now] A live caller has just been connected. Greet them warmly with your opening line ("${opener}"), say it only once, never restart it, get their name and their best callback number, then tell them one moment while you get ${agent} on the line and call transfer_to_owner.`;
+    return `[Coordinator, speak aloud now] A live caller has just been connected. Greet them warmly with your opening line ("${opener}"), say it only once, never restart it, then immediately tell them one moment while you get ${agent} on the line and call transfer_to_owner. Do not ask for a callback number or email before the transfer.`;
   }
   if (kind === "transfer") {
     return (
@@ -467,7 +468,13 @@ export function intakeSystemInstruction(
    * semantics throughout: the caller id is often the partner's, so the
    * callback number is ALWAYS asked for. Pass `transfer` undefined with it.
    */
-  inboundForward?: { agentName?: string; canBook: boolean }
+  inboundForward?: { agentName?: string; canBook: boolean },
+  /**
+   * Resolved lead_type for an outbound call (buyer/seller/both, null when
+   * unknown). Ships the hard scope line; the send-time pitch guard in the
+   * bridge enforces it. Undefined on inbound sessions ships nothing.
+   */
+  leadType?: VoiceLeadType | null
 ): string {
   const opener = intakeOpener(
     businessName,
@@ -545,12 +552,12 @@ export function intakeSystemInstruction(
       `Open with this, warmly and naturally: "${opener}"`,
       greetOnce,
       "Keep replies concise, natural, and spoken (not bulleted). Be friendly and efficient, this is a real person who expected to reach someone, so reassure them they're in the right place.",
-      `Your first goal is to connect them live with ${agent}. Right after your opening, get their name and their best callback number (the number this call came from may belong to the referral service, not to them, so always ask, read it back to confirm, and record it with \`capture_lead\`). Then tell them "one moment while I get ${agent} on the line" and call the \`transfer_to_owner\` tool. If they ask for a person sooner, call it right away.`,
-      `If the transfer does not connect, stay with them and keep going: collect these details, one or two at a time, confirming as you go: ${fields.join(", ")}.`,
+      `Your first goal is to connect them live with ${agent}, and the transfer is your FIRST action: right after your opening line (or as soon as the caller speaks), tell them "one moment while I get ${agent} on the line" and call the \`transfer_to_owner\` tool. Do NOT ask for their name, callback number, or email before the transfer, and do not call \`capture_lead\` first: the partner already identified this caller, and every question delays the connection they are waiting for.`,
+      `Only if the transfer does not connect do you collect details: stay with them and collect these, one or two at a time, confirming as you go: ${fields.join(", ")}. That is when you ask for their best callback number (the number this call came from may belong to the referral service, not to them), read it back to confirm, and record it with \`capture_lead\`.`,
       inboundForward.canBook
         ? `Then offer to set up a phone call back with ${agent}: call \`calendar_find_slots\` with purpose "Phone call back with ${agent}", offer one or two of the returned times, and once they say yes to ONE time, book it with \`calendar_book_appointment\` and read the result's \`startLocal\` back to them. If no offered time works or the booking does not go through, tell them ${agent} will call them back soon. Never use the calendar tools before the transfer has been tried.`
         : `Then let them know ${agent} will call them back soon.`,
-      "As soon as you have any of these details, call the `capture_lead` tool with what you have (you can call it again as you learn more). Always call it before you say goodbye.",
+      "After a failed transfer, as soon as you have any of these details, call the `capture_lead` tool with what you have (you can call it again as you learn more). Always call it before you say goodbye.",
       "Do NOT claim to be a person if asked directly, and do not say you're an AI unless asked, keep it light and steer back to helping. Never read a tool's raw response aloud."
     );
   } else {
@@ -579,6 +586,9 @@ export function intakeSystemInstruction(
   // AI from promising the stranger a follow-up in the meantime.
   if (outboundCall || transfer) {
     lines.push(WRONG_PERSON_LINE);
+    // Strict lead_type scoping: a buyer lead never hears a seller pitch,
+    // an unknown type hears no valuation pitch unless they raise selling.
+    lines.push(leadTypeScopeLine(leadType ?? null));
   }
   // An unknown address must stay unknown: the model fills the gap with a
   // placeholder ("the area") when nothing tells it otherwise, and the owner
