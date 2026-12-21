@@ -1,7 +1,7 @@
 /**
  * Analytics CSV export (BizBlasts ExportService analog).
  *
- * GET /api/dashboard/analytics/export?businessId=<uuid>&kind=daily|flows|links|link_clicks
+ * GET /api/dashboard/analytics/export?businessId=<uuid>&kind=daily|flows|links|link_clicks|bookings|booking_links|promo_tags
  *   → text/csv attachment
  *
  * `daily`, the 30-day volume series (date, calls, texts, voice minutes)
@@ -24,13 +24,24 @@ import {
   getSmsLinkStats,
   listLinkClickEventsForBusiness
 } from "@/lib/analytics/sms-link-stats";
-import { dailySeriesCsv, flowFunnelsCsv, smsLinkClicksCsv, smsLinksCsv } from "@/lib/analytics/export";
+import {
+  bookingLinksCsv,
+  bookingsCsv,
+  dailySeriesCsv,
+  flowFunnelsCsv,
+  promoTagsCsv,
+  smsLinkClicksCsv,
+  smsLinksCsv
+} from "@/lib/analytics/export";
+import { getBookingAnalytics } from "@/lib/analytics/booking-analytics";
 
 export const dynamic = "force-dynamic";
 
 const querySchema = z.object({
   businessId: z.string().uuid(),
-  kind: z.enum(["daily", "flows", "links", "link_clicks"]).default("daily"),
+  kind: z
+    .enum(["daily", "flows", "links", "link_clicks", "bookings", "booking_links", "promo_tags"])
+    .default("daily"),
   flowId: z.string().uuid().optional()
 });
 
@@ -108,6 +119,15 @@ export async function GET(request: Request) {
         clipped
       );
       filename = flowId ? `link-clicks-30d-flow-${flowId.slice(0, 8)}.csv` : "link-clicks-30d.csv";
+    } else if (kind === "bookings" || kind === "booking_links" || kind === "promo_tags") {
+      const view = await getBookingAnalytics(businessId, { client: db, now });
+      csv =
+        kind === "bookings"
+          ? bookingsCsv(view)
+          : kind === "booking_links"
+            ? bookingLinksCsv(view)
+            : promoTagsCsv(view);
+      filename = `${kind.replace("_", "-")}-30d.csv`;
     } else {
       const series = await getDailyUsageSeries(businessId, { client: db, now });
       csv = dailySeriesCsv(series.days, series.clipped);

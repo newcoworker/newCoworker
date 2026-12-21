@@ -6,6 +6,7 @@
 import { serializeCsv } from "@/lib/csv/csv";
 import type { DailyUsagePoint } from "@/lib/analytics/dashboard-analytics";
 import type { FlowFunnelRow } from "@/lib/analytics/flow-funnels";
+import type { BookingAnalyticsOverview } from "@/lib/analytics/booking-analytics";
 
 /**
  * Trailing note row appended when a scan cap truncated the source data, so
@@ -122,5 +123,45 @@ export function smsLinkClicksCsv(
       r.likelyPrefetch ? "yes" : "no"
     ]),
     ...(clipped ? [[CLIPPED_NOTE]] : [])
+  ]);
+}
+
+
+/** Booking breakdowns (page / source / assignee / ref) to CSV. */
+export function bookingsCsv(view: BookingAnalyticsOverview): string {
+  const section = (name: string, rows: BookingAnalyticsOverview["byPage"]) =>
+    rows.map((r) => [name, r.label, r.booked, r.attended, r.noShow, r.cancelled, r.upcoming]);
+  return serializeCsv([
+    ["section", "label", "booked", "attended", "no_show", "cancelled", "upcoming"],
+    ...section("page", view.byPage),
+    ...section("source", view.bySource),
+    ...section("assignee", view.byAssignee),
+    ...section("ref", view.byRef),
+    ...(view.clipped ? [[CLIPPED_NOTE]] : [])
+  ]);
+}
+
+/** Tracked booking-page SMS link groups to CSV. */
+export function bookingLinksCsv(view: BookingAnalyticsOverview): string {
+  return serializeCsv([
+    ["flow_or_source", "sent", "clicks_excl_prefetch", "booked_via_link", "booked_after_text_inferred"],
+    ...view.smsLinkGroups.map((r) => [r.label, r.sent, r.clicks, r.attributed, r.inferred]),
+    ...(view.clipped ? [[CLIPPED_NOTE]] : [])
+  ]);
+}
+
+/** Per-tag booking attribution to CSV. */
+export function promoTagsCsv(view: BookingAnalyticsOverview): string {
+  return serializeCsv([
+    ["tag", "bookings", "attended", "cancelled", "distinct_contacts", "purchases"],
+    ...view.byTag.map((r) => [
+      r.tag,
+      r.bookings,
+      r.attended,
+      r.cancelled,
+      r.distinctContacts,
+      r.purchases
+    ]),
+    ...(view.clipped ? [[CLIPPED_NOTE]] : [])
   ]);
 }
