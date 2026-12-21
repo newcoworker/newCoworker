@@ -745,3 +745,48 @@ describe("warm-call reservation settle migration", () => {
   });
 });
 
+const voiceSweepLiveTransferMigration = readFileSync(
+  join(
+    repoRoot,
+    "supabase/migrations/20261221173912_voice_sweep_skip_live_transferred_call.sql"
+  ),
+  "utf8"
+);
+
+describe("voice sweep live transferred call migration", () => {
+  it("does not settle a live handoff session on ended media alone", () => {
+    expect(voiceSweepLiveTransferMigration).toMatch(
+      /create or replace function voice_sweep_finished_reservations\(\)/
+    );
+    // Ended media only settles when no handoff session is still live.
+    expect(voiceSweepLiveTransferMigration).toMatch(
+      /a\.ended_at is not null\s*\)\s*and not exists \(\s*select 1\s*from voice_handoff_sessions h\s*where h\.call_control_id = r\.call_control_id\s*and h\.status <> 'done'\s*\)/s
+    );
+    // Abandoned-transfer backstop: 4 hours after media end or reservation
+    // creation, settle even though the handoff session never reached done.
+    expect(voiceSweepLiveTransferMigration).toMatch(
+      /coalesce\(\s*\(\s*select max\(a\.ended_at\)\s*from voice_active_sessions a\s*where a\.call_control_id = r\.call_control_id\s*\),\s*r\.created_at\s*\) < now\(\) - interval '4 hours'/s
+    );
+    // Done handoff sessions still settle, open media still blocks, and the
+    // return shape and grant are unchanged.
+    expect(voiceSweepLiveTransferMigration).toMatch(/h\.status = 'done'/);
+    expect(voiceSweepLiveTransferMigration).toMatch(/live\.ended_at is null/);
+    expect(voiceSweepLiveTransferMigration).toMatch(
+      /'settled', n,\s*'ids', to_jsonb\(ids\),\s*'unsettled', unsettled,\s*'unsettled_ids', to_jsonb\(unsettled_ids\)/s
+    );
+    expect(voiceSweepLiveTransferMigration).toMatch(
+      /grant execute on function voice_sweep_finished_reservations\(\) to service_role/
+    );
+    expect(voiceSweepLiveTransferMigration).toMatch(
+      /comment on function voice_sweep_finished_reservations\(\)/
+    );
+    // Scoped change: no maintenance sweep, finalize, or billing rewrite.
+    expect(voiceSweepLiveTransferMigration).not.toMatch(
+      /create or replace function voice_run_maintenance_sweeps/
+    );
+    expect(voiceSweepLiveTransferMigration).not.toMatch(
+      /create or replace function voice_try_finalize_settlement/
+    );
+  });
+});
+

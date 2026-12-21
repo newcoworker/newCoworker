@@ -14,6 +14,13 @@ import { seedBusiness, serviceDb } from "./harness";
  * done, or whose media session has ended, and that has no still-open media
  * row. reserved_total_seconds is the billing grant, not a call lifetime, so
  * a long live call is left alone.
+ *
+ * Dec 21 2026: after an AI-to-human transfer the bridge stops streaming, so
+ * the media row has ended_at set while the caller and teammate keep
+ * talking. The sweep settled that live call, freed the slot early, and sent
+ * a false warning. An ended media row must not settle a call whose handoff
+ * session is not done, until the hangup webhook marks it done or a
+ * 4-hour abandoned-transfer backstop passes.
  */
 
 process.env.NEXT_PUBLIC_SUPABASE_URL =
@@ -39,6 +46,43 @@ async function reserve(db: SupabaseClient, businessId: string, periodStart: stri
   const row = data as { ok?: boolean; reason?: string } | null;
   if (!row?.ok) throw new Error(`reserve ${label}: ${row?.reason ?? "not ok"}`);
   return callControlId;
+}
+
+async function seedHandoff(
+  db: SupabaseClient,
+  businessId: string,
+  callControlId: string,
+  status: string,
+  fromE164: string
+) {
+  const { error } = await db.from("voice_handoff_sessions").insert({
+    call_control_id: callControlId,
+    business_id: businessId,
+    from_e164: fromE164,
+    chain_from_e164: fromE164,
+    status
+  });
+  if (error) throw new Error(`seed handoff ${status}: ${error.message}`);
+}
+
+async function seedEndedMedia(
+  db: SupabaseClient,
+  businessId: string,
+  callControlId: string,
+  endedAt: Date
+) {
+  const { error } = await db.from("voice_active_sessions").insert({
+    call_control_id: callControlId,
+    business_id: businessId,
+    ended_at: endedAt.toISOString()
+  });
+  if (error) throw new Error(`seed ended media: ${error.message}`);
+}
+
+async function sweep(db: SupabaseClient): Promise<{ ids: string[]; unsettled_ids: string[] }> {
+  const { data, error } = await db.rpc("voice_sweep_finished_reservations");
+  if (error) throw new Error(`sweep: ${error.message}`);
+  return data as { ids: string[]; unsettled_ids: string[] };
 }
 
 async function stateOf(db: SupabaseClient, callControlId: string): Promise<string> {
@@ -205,5 +249,157 @@ describe("finished warm-call reservations settle", () => {
     expect(ids).toContain(callControlId);
     expect(summary.unsettled_reservation_ids).not.toContain(callControlId);
     expect(await stateOf(db, callControlId)).toBe("settled");
+  });
+
+  it("does not settle a live transferred call whose AI media ended", async () => {
+    // Dec 21 2026 shape: AI answered, bridged the caller to a teammate,
+    // detached (media ended), and the humans kept talking. Handoff session
+    // is still bridged, so the sweep must leave the reservation active.
+    const bridgedId = await reserve(db, businessId, periodStart, "bridged-live");
+    const { error: bridgedAnswerErr } = await db.rpc("voice_mark_answer_issued", {
+      p_call_control_id: bridgedId
+    });
+    if (bridgedAnswerErr) throw new Error(`mark bridged answer: ${bridgedAnswerErr.message}`);
+    await seedHandoff(db, businessId, bridgedId, "bridged", "+15555550103");
+    await seedEndedMedia(db, businessId, bridgedId, new Date(Date.now() - 60 * 1000));
+
+    // Same for ai_intake: media ended but the handoff session is not done.
+    const intakeId = await reserve(db, businessId, periodStart, "intake-live");
+    const { error: intakeAnswerErr } = await db.rpc("voice_mark_answer_issued", {
+      p_call_control_id: intakeId
+    });
+    if (intakeAnswerErr) throw new Error(`mark intake answer: ${intakeAnswerErr.message}`);
+    await seedHandoff(db, businessId, intakeId, "ai_intake", "+15555550104");
+    await seedEndedMedia(db, businessId, intakeId, new Date(Date.now() - 60 * 1000));
+
+    const body = await sweep(db);
+    expect(body.ids).not.toContain(bridgedId);
+    expect(body.ids).not.toContain(intakeId);
+    expect(body.unsettled_ids).not.toContain(bridgedId);
+    expect(body.unsettled_ids).not.toContain(intakeId);
+    expect(await stateOf(db, bridgedId)).toBe("active");
+    expect(await stateOf(db, intakeId)).toBe("active");
+  });
+
+  it("settles an abandoned transfer once the media ended over 4 hours ago", async () => {
+    // Lost hangup webhook: handoff session never reached done, but the AI
+    // media ended 5 hours ago, past the 4-hour backstop.
+    const abandonedId = await reserve(db, businessId, periodStart, "bridged-abandoned");
+    const { error: answerErr } = await db.rpc("voice_mark_answer_issued", {
+      p_call_control_id: abandonedId
+    });
+    if (answerErr) throw new Error(`mark answer: ${answerErr.message}`);
+    await seedHandoff(db, businessId, abandonedId, "bridged", "+15555550105");
+    await seedEndedMedia(
+      db,
+      businessId,
+      abandonedId,
+      new Date(Date.now() - 5 * 60 * 60 * 1000)
+    );
+
+    const body = await sweep(db);
+    expect(body.ids).toContain(abandonedId);
+    expect(body.unsettled_ids).not.toContain(abandonedId);
+    expect(await stateOf(db, abandonedId)).toBe("settled");
+  });
+
+  it("bills a skipped transferred call from AI media end when the hangup lands", async () => {
+    // AI leg runs 90 seconds, bridges to a teammate, media ends. The sweep
+    // skips the live call. The hangup arrives 49 minutes later (the Nov 24
+    // 2026 tail). Finalize must bill least(telnyx_ended_at,
+    // bridge_media_ended_at), i.e. the 90 second AI leg rounded per minute
+    // to 120, not the full human conversation.
+    const callControlId = await reserve(db, businessId, periodStart, "bridged-billing");
+    const startedAt = new Date(Date.now() - 60 * 60 * 1000);
+    const mediaEndedAt = new Date(startedAt.getTime() + 90 * 1000);
+    const hangupAt = new Date(mediaEndedAt.getTime() + 49 * 60 * 1000);
+
+    const { error: activateErr } = await db
+      .from("voice_reservations")
+      .update({
+        state: "active",
+        answer_issued_at: startedAt.toISOString(),
+        ws_connected_at: startedAt.toISOString()
+      })
+      .eq("call_control_id", callControlId);
+    if (activateErr) throw new Error(`activate reservation: ${activateErr.message}`);
+
+    await seedHandoff(db, businessId, callControlId, "bridged", "+15555550106");
+    await seedEndedMedia(db, businessId, callControlId, mediaEndedAt);
+
+    // Bridge detach records bridge_media_ended_at on the settlement row.
+    const { error: settleSeedErr } = await db.from("voice_settlements").insert({
+      call_control_id: callControlId,
+      business_id: businessId,
+      bridge_media_ended_at: mediaEndedAt.toISOString(),
+      first_signal_at: mediaEndedAt.toISOString()
+    });
+    if (settleSeedErr) throw new Error(`seed settlement: ${settleSeedErr.message}`);
+
+    const { data: transcript, error: transcriptErr } = await db
+      .from("voice_call_transcripts")
+      .insert({
+        business_id: businessId,
+        call_control_id: callControlId,
+        caller_e164: "+15555550106",
+        model: "itest",
+        status: "completed",
+        direction: "inbound",
+        started_at: startedAt.toISOString(),
+        ended_at: mediaEndedAt.toISOString()
+      })
+      .select("id")
+      .single();
+    if (transcriptErr) throw new Error(`seed transcript: ${transcriptErr.message}`);
+    const { error: turnsErr } = await db.from("voice_call_transcript_turns").insert([
+      {
+        transcript_id: (transcript as { id: string }).id,
+        role: "caller",
+        content: "Hello",
+        turn_index: 0
+      },
+      {
+        transcript_id: (transcript as { id: string }).id,
+        role: "assistant",
+        content: "Let me connect you.",
+        turn_index: 1
+      }
+    ]);
+    if (turnsErr) throw new Error(`seed turns: ${turnsErr.message}`);
+
+    // Media ended about 59 minutes ago in wall-clock terms for this seed,
+    // still inside the 4-hour backstop, and the handoff session is live.
+    const body = await sweep(db);
+    expect(body.ids).not.toContain(callControlId);
+    expect(body.unsettled_ids).not.toContain(callControlId);
+    expect(await stateOf(db, callControlId)).toBe("active");
+
+    // Hangup webhook path: session done, telnyx_ended_at recorded, finalize.
+    const { error: doneErr } = await db
+      .from("voice_handoff_sessions")
+      .update({ status: "done" })
+      .eq("call_control_id", callControlId);
+    if (doneErr) throw new Error(`mark session done: ${doneErr.message}`);
+    const { error: telnyxErr } = await db
+      .from("voice_settlements")
+      .update({ telnyx_ended_at: hangupAt.toISOString() })
+      .eq("call_control_id", callControlId);
+    if (telnyxErr) throw new Error(`record hangup: ${telnyxErr.message}`);
+
+    const { data: finalized, error: finalizeErr } = await db.rpc(
+      "voice_try_finalize_settlement",
+      { p_call_control_id: callControlId }
+    );
+    if (finalizeErr) throw new Error(`finalize: ${finalizeErr.message}`);
+    expect(finalized).toMatchObject({ ok: true, billable_seconds: 120 });
+    expect(await stateOf(db, callControlId)).toBe("settled");
+
+    const { data: bill, error: billErr } = await db
+      .from("voice_settlements")
+      .select("billable_seconds")
+      .eq("call_control_id", callControlId)
+      .single();
+    if (billErr) throw new Error(`settlement read: ${billErr.message}`);
+    expect(bill).toMatchObject({ billable_seconds: 120 });
   });
 });
