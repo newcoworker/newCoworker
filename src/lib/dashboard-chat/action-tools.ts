@@ -1689,7 +1689,7 @@ export async function executeActionTool(
         if (!parsed.success) {
           return { ok: false, message: `invalid_args:${parsed.error.issues[0]?.message}` };
         }
-        const canceled = await cancel(businessId, parsed.data, null);
+        const canceled = await cancel(businessId, { ...parsed.data, cancelledSource: "dashboard" }, null);
         if (!canceled.ok && canceled.detail) {
           const message = lifecycleFailureGuidance(canceled.detail, "cancel");
           if (message) return { ...canceled, message };

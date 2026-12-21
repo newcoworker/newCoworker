@@ -443,6 +443,7 @@ describe("processVagaroAppointmentEvent", () => {
       fireTriggers: vi.fn().mockResolvedValue(0),
       recordClaim: vi.fn(),
       deleteClaims: vi.fn(),
+      markClaims: vi.fn(),
       claimStarts: vi.fn().mockResolvedValue([]),
       offerSlot: vi.fn().mockResolvedValue("no_candidates"),
       cancelWaitlist: vi.fn(),
@@ -612,12 +613,12 @@ describe("processVagaroAppointmentEvent", () => {
       cancelled: true,
       updatedIso: new Date(NOW).toISOString()
     });
-    expect(d.deleteClaims).toHaveBeenCalledWith(BIZ, "appt-1");
+    expect(d.markClaims).toHaveBeenCalledWith(BIZ, "appt-1", "vagaro");
     expect(d.recordClaim).not.toHaveBeenCalled();
     expect(writtenCalendarsAfterProviderChange).toHaveBeenCalledWith(BIZ, "appt-1", { kind: "cancel" });
     expect(parkFailedCopyRows).not.toHaveBeenCalled();
     expect(vi.mocked(writtenCalendarsAfterProviderChange).mock.invocationCallOrder[0]).toBeLessThan(
-      vi.mocked(d.deleteClaims).mock.invocationCallOrder[0]
+      vi.mocked(d.markClaims).mock.invocationCallOrder[0]
     );
     // The canceler's own entries drop, then the vacated slot is offered
     // with the canceler excluded (platform cancel-core parity).
@@ -654,7 +655,7 @@ describe("processVagaroAppointmentEvent", () => {
     const d = deps();
     const result = await processVagaroAppointmentEvent(BIZ, apptEvent({ action: "deleted" }), d);
     expect(parkFailedCopyRows).toHaveBeenCalledWith(BIZ, "appt-1", kept);
-    expect(d.deleteClaims).not.toHaveBeenCalled();
+    expect(d.markClaims).not.toHaveBeenCalled();
     expect(result.ledgerSynced).toBe(true);
   });
 
@@ -666,7 +667,7 @@ describe("processVagaroAppointmentEvent", () => {
       apptEvent({ action: "deleted" }),
       deleted
     );
-    expect(deleted.deleteClaims).not.toHaveBeenCalled();
+    expect(deleted.markClaims).not.toHaveBeenCalled();
     expect(deletedResult.ledgerSynced).toBe(false);
     expect(logger.warn).toHaveBeenCalledWith(
       "vagaro webhook: copy ledger unread, leaving the claim",
@@ -708,7 +709,7 @@ describe("processVagaroAppointmentEvent", () => {
     expect(d.fireGoals).not.toHaveBeenCalled();
     const [, , ev] = vi.mocked(d.fireTriggers).mock.calls[0];
     expect(ev).toMatchObject({ cancelled: true });
-    expect(d.deleteClaims).toHaveBeenCalledWith(BIZ, "appt-1");
+    expect(d.markClaims).toHaveBeenCalledWith(BIZ, "appt-1", "vagaro");
     expect(result.ledgerSynced).toBe(true);
   });
 
@@ -720,7 +721,7 @@ describe("processVagaroAppointmentEvent", () => {
       d
     );
     expect(d.fireTriggers).not.toHaveBeenCalled();
-    expect(d.deleteClaims).toHaveBeenCalledWith(BIZ, "appt-9");
+    expect(d.markClaims).toHaveBeenCalledWith(BIZ, "appt-9", "vagaro");
     // No parsed appointment, no ledger claims: nothing to offer, nobody to
     // drop.
     expect(d.offerSlot).not.toHaveBeenCalled();
@@ -738,7 +739,7 @@ describe("processVagaroAppointmentEvent", () => {
       d
     );
     const readOrder = vi.mocked(d.claimStarts).mock.invocationCallOrder[0];
-    const deleteOrder = vi.mocked(d.deleteClaims).mock.invocationCallOrder[0];
+    const deleteOrder = vi.mocked(d.markClaims).mock.invocationCallOrder[0];
     expect(readOrder).toBeLessThan(deleteOrder);
     // No identity in a bare-id payload: the offer runs unexcluded.
     expect(d.offerSlot).toHaveBeenCalledWith(BIZ, "2026-07-21T15:00:00.000Z", {}, undefined);
@@ -888,7 +889,7 @@ describe("processVagaroAppointmentEvent", () => {
   });
 
   it("a ledger failure logs and leaves ledgerSynced false", async () => {
-    const d = deps({ deleteClaims: vi.fn().mockRejectedValue(new Error("ledger sad")) });
+    const d = deps({ markClaims: vi.fn().mockRejectedValue(new Error("ledger sad")) });
     const result = await processVagaroAppointmentEvent(
       BIZ,
       apptEvent({ action: "deleted" }),

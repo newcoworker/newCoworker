@@ -54,7 +54,7 @@ function makeDb(tables: {
   const from = (table: string) => {
     seenTables.push(table);
     const builder: Record<string, unknown> = {};
-    for (const m of ["select", "eq", "gte", "or", "in", "not", "order", "limit"]) {
+    for (const m of ["select", "eq", "gte", "or", "in", "not", "is", "order", "limit"]) {
       builder[m] = (...args: unknown[]) => {
         if (m === "in" || m === "or") bookingLookups.push(String(args[0] ?? ""));
         if (m === "not" && table === "calendar_booking_dedupe") bookingFilters.push(args);

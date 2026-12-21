@@ -187,6 +187,7 @@ export async function findDedupeRowId(
       .eq("business_id", businessId)
       .eq("attendee_key", attendeeKey)
       .eq("start_at", startIso)
+      .is("cancelled_at", null)
       .maybeSingle();
     if (error) {
       logger.warn("booking-claim: dedupe row lookup failed", {

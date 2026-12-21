@@ -6,6 +6,9 @@ import {
   bookingAttendeeKey,
   deleteBookingClaim,
   deleteBookingClaimsByEvent,
+  markBookingCancelled,
+  markBookingCancelledByEvent,
+  type BookingCancelledSource,
   findUpcomingBookingClaim,
   findUpcomingBookingClaimByPhone,
   findZoomMeetingIdByEvent,
@@ -124,6 +127,20 @@ export type RescheduleAppointmentArgs = {
 };
 
 export type CancelAppointmentArgs = {
+  /**
+   * Which surface initiated the cancel, stamped as cancelled_source.
+   * Internal only: tool schemas never carry it, each surface sets its own.
+   * Defaults to the assistant (the Rowboat/voice/SMS tool surface).
+   */
+  cancelledSource?: BookingCancelledSource;
+  /** Who cancelled, when the surface knows a person. Internal only. */
+  cancelledBy?: string | null;
+  /**
+   * Capacity rollback: the booking never completed, so its ledger row is
+   * hard-deleted instead of soft-cancelled. Internal only, set by the
+   * booking core's undo path, never by a tool surface.
+   */
+  hardDeleteLedger?: boolean;
   attendeeName?: string;
   attendeeEmail?: string;
   attendeePhone?: string;
@@ -554,6 +571,34 @@ async function dropClaimOrParkCopies(
 }
 
 /**
+ * Soft-cancel counterpart of dropClaimOrParkCopies: a real cancellation
+ * keeps the ledger row for analytics, stamped with its source. Parked
+ * written copies are the exception: the row becomes the copy-retry record
+ * (past start, copy-retry key) and cannot also be the analytics record, so
+ * that path parks exactly as before and the booking leaves the analytics
+ * population rather than reporting a mangled row.
+ */
+async function finalizeCancelledClaim(
+  businessId: string,
+  eventId: string,
+  kept: readonly WrittenCalendarRecord[] | null,
+  mark: () => Promise<void>
+): Promise<void> {
+  if (kept === null) {
+    logger.warn("written calendar copy: ledger unread, leaving the claim", {
+      businessId,
+      eventId
+    });
+    return;
+  }
+  if (unresolvedCopies(kept).length > 0) {
+    await parkFailedCopyRows(businessId, eventId, kept);
+    return;
+  }
+  await mark();
+}
+
+/**
  * Move the attendee's upcoming appointment to a new time IN PLACE. The
  * provider sends the attendee an UPDATED invitation for the same event,
  * never a second invite plus a lingering original.
@@ -858,7 +903,8 @@ export async function rescheduleCalendarAppointment(
 
 /**
  * Cancel the attendee's upcoming appointment: delete the provider event
- * (the provider emails ONE cancellation) and drop its ledger row.
+ * (the provider emails ONE cancellation) and soft-cancel its ledger row so
+ * analytics keeps the booking and its cancellation source.
  */
 export async function cancelCalendarAppointment(
   businessId: string,
@@ -895,6 +941,24 @@ export async function cancelCalendarAppointment(
         ...(explicitClaim ? { eventUuid: explicitClaim.eventId } : {})
       });
       if (calendlyCanceled.ok) {
+        // A ledger row can exist for a Calendly booking the platform wrote;
+        // soft-cancel it like every other real cancel. No row is a no-op.
+        const calendlyEventId = (calendlyCanceled.data as { eventId?: string } | undefined)
+          ?.eventId;
+        if (explicitClaim) {
+          await markBookingCancelled(
+            explicitClaim.id,
+            args.cancelledSource ?? "assistant",
+            args.cancelledBy
+          );
+        } else if (calendlyEventId) {
+          await markBookingCancelledByEvent(
+            businessId,
+            calendlyEventId,
+            args.cancelledSource ?? "assistant",
+            args.cancelledBy
+          );
+        }
         // No freed-slot offer here: the locate step never learns the event's
         // start, and the calendar poll's canceled scan observes it anyway.
         // The canceling attendee's own waitlist entries are moot though.
@@ -938,9 +1002,15 @@ export async function cancelCalendarAppointment(
       }
       if (canceled.ok) {
         const kept = await syncCopies(businessId, claim.eventId, { kind: "cancel" });
-        await dropClaimOrParkCopies(businessId, claim.eventId, kept, () =>
-          deleteBookingClaim(claim.id)
-        );
+        if (args.hardDeleteLedger) {
+          await dropClaimOrParkCopies(businessId, claim.eventId, kept, () =>
+            deleteBookingClaim(claim.id)
+          );
+        } else {
+          await finalizeCancelledClaim(businessId, claim.eventId, kept, () =>
+            markBookingCancelled(claim.id, args.cancelledSource ?? "assistant", args.cancelledBy)
+          );
+        }
         // Delete the booking's Zoom meeting with it (best-effort; only
         // CalDAV bookings carry one here, Vagaro bookings are Zoom-free).
         if (claim.zoomMeetingId) {
@@ -972,8 +1042,11 @@ export async function cancelCalendarAppointment(
         if (claim.sharedCalendarEventId) {
           await removeSharedCalendarMirror(businessId, claim.sharedCalendarEventId);
         }
-        await dropClaimOrParkCopies(businessId, claim.eventId, kept, () =>
-          deleteBookingClaim(claim.id)
+        // The provider no longer has it: that IS a cancellation outcome, so
+        // the row soft-marks as provider_missing unless written copies had
+        // to park (finalizeCancelledClaim owns that exception).
+        await finalizeCancelledClaim(businessId, claim.eventId, kept, () =>
+          markBookingCancelled(claim.id, "provider_missing", args.cancelledBy)
         );
       }
       return canceled;
@@ -1019,13 +1092,32 @@ export async function cancelCalendarAppointment(
     // "booked" ledger entry under any key. Copies are deleted first, while
     // those rows still exist to name them.
     const kept = await syncCopies(businessId, located.eventId, { kind: "cancel" });
-    await dropClaimOrParkCopies(businessId, located.eventId, kept, async () => {
-      if (located.claimId) {
-        await deleteBookingClaim(located.claimId);
-      } else {
-        await deleteBookingClaimsByEvent(businessId, located.eventId);
-      }
-    });
+    if (args.hardDeleteLedger) {
+      await dropClaimOrParkCopies(businessId, located.eventId, kept, async () => {
+        if (located.claimId) {
+          await deleteBookingClaim(located.claimId);
+        } else {
+          await deleteBookingClaimsByEvent(businessId, located.eventId);
+        }
+      });
+    } else {
+      await finalizeCancelledClaim(businessId, located.eventId, kept, async () => {
+        if (located.claimId) {
+          await markBookingCancelled(
+            located.claimId,
+            args.cancelledSource ?? "assistant",
+            args.cancelledBy
+          );
+        } else {
+          await markBookingCancelledByEvent(
+            businessId,
+            located.eventId,
+            args.cancelledSource ?? "assistant",
+            args.cancelledBy
+          );
+        }
+      });
+    }
 
     // Delete the booking's Zoom meeting with the event (best-effort).
     if (located.zoomMeetingId) {

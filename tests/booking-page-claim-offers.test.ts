@@ -63,7 +63,7 @@ function makeDb(insertResult: InsertResult = { error: null }) {
         eq: () => ({
           eq: () => ({
             eq: () => ({
-              maybeSingle: async () => ({ data: { id: "row-9" }, error: null })
+              is: () => ({ maybeSingle: async () => ({ data: { id: "row-9" }, error: null }) })
             })
           })
         })
@@ -212,7 +212,7 @@ describe("findDedupeRowId", () => {
         select: () => ({
           eq: () => ({
             eq: () => ({
-              eq: () => ({ maybeSingle: async () => ({ data: null, error: { message: "boom" } }) })
+              eq: () => ({ is: () => ({ maybeSingle: async () => ({ data: null, error: { message: "boom" } }) }) })
             })
           })
         })
@@ -293,7 +293,7 @@ describe("mixed rosters and empty lookups", () => {
       from: () => ({
         select: () => ({
           eq: () => ({
-            eq: () => ({ eq: () => ({ maybeSingle: async () => ({ data: null, error: null }) }) })
+            eq: () => ({ eq: () => ({ is: () => ({ maybeSingle: async () => ({ data: null, error: null }) }) }) })
           })
         })
       })
@@ -327,7 +327,7 @@ describe("findInvitedPhonesForBooking", () => {
           ? {
               select: () => ({
                 eq: () => ({
-                  eq: () => ({ eq: () => ({ maybeSingle: async () => ({ data: { id: "row-9" }, error: null }) }) })
+                  eq: () => ({ eq: () => ({ is: () => ({ maybeSingle: async () => ({ data: { id: "row-9" }, error: null }) }) }) })
                 })
               })
             }
@@ -359,7 +359,7 @@ describe("findInvitedPhonesForBooking", () => {
     const noDedupe = {
       from: () => ({
         select: () => ({
-          eq: () => ({ eq: () => ({ eq: () => ({ maybeSingle: async () => ({ data: null, error: null }) }) }) })
+          eq: () => ({ eq: () => ({ eq: () => ({ is: () => ({ maybeSingle: async () => ({ data: null, error: null }) }) }) }) })
         })
       })
     } as never;
@@ -388,7 +388,11 @@ describe("findInvitedPhonesForBooking", () => {
                 select: () => ({
                   eq: () => ({
                     eq: () => ({
-                      eq: () => ({ maybeSingle: async () => ({ data: { id: "row-9" }, error: null }) })
+                      eq: () => ({
+                        is: () => ({
+                          maybeSingle: async () => ({ data: { id: "row-9" }, error: null })
+                        })
+                      })
                     })
                   })
                 })

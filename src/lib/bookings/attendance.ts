@@ -104,7 +104,8 @@ export async function findAttendanceTarget(
     .select(BOOKING_COLUMNS)
     .eq("business_id", businessId)
     .eq("zoom_meeting_id", meetingId)
-    .not("event_id", "is", null);
+    .not("event_id", "is", null)
+    .is("cancelled_at", null);
   if (error) {
     logger.warn("booking attendance: ledger read failed", {
       businessId,
@@ -214,6 +215,7 @@ export async function commitZoomAttendance(
     })
     .eq("id", row.id)
     .eq("business_id", businessId)
+    .is("cancelled_at", null)
     .or("attendance_source.is.null,attendance_source.eq.zoom")
     .is("attendance_status", null)
     .select("id");
@@ -251,6 +253,8 @@ export async function setBookingAttendanceManual(
     })
     .eq("id", bookingId)
     .eq("business_id", businessId)
+    // A cancelled booking is not actionable: attendance cannot be marked.
+    .is("cancelled_at", null)
     .select("id, attendee_key");
   if (error) throw new Error(`setBookingAttendanceManual: ${error.message}`);
   const rows = (data ?? []) as Array<{ id?: string; attendee_key?: string }>;

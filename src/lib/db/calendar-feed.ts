@@ -135,6 +135,7 @@ export async function listFeedBookings(
     // reclaimable after its TTL, so rendering it would show subscribers an
     // appointment that may never come to exist.
     .not("event_id", "is", null)
+    .is("cancelled_at", null)
     .gte("start_at", new Date(nowMs).toISOString())
     .lte("start_at", horizon)
     .order("start_at", { ascending: true })

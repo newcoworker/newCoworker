@@ -357,7 +357,8 @@ const calendarCancelAppointmentTool = defineMcpTool({
     const result = await cancelCalendarAppointment(businessId, {
       ...attendeeFieldsFromRow(row),
       appointmentStartIso: row.start_at,
-      claimId: row.id
+      claimId: row.id,
+      cancelledSource: "mcp"
     });
     if (!result.ok) {
       if (result.detail === "multiple_matches") {

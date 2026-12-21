@@ -1295,6 +1295,9 @@ export async function bookCalendarAppointment(
           await cancelCalendarAppointment(
             businessId,
             {
+              // Capacity rollback: this booking never completed, so its
+              // ledger row is hard-deleted, not soft-cancelled.
+              hardDeleteLedger: true,
               attendeeName: args.attendeeName,
               ...(undoPhone ? { attendeePhone: undoPhone } : {}),
               ...(args.attendeeEmail ? { attendeeEmail: args.attendeeEmail } : {})

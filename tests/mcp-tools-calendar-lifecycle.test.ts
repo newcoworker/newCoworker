@@ -351,7 +351,8 @@ describe("calendar_cancel_appointment", () => {
       attendeeEmail: "ada@example.com",
       attendeePhone: "+14805551234",
       appointmentStartIso: "2026-12-10T15:00:00.000Z",
-      claimId: "bk-1"
+      claimId: "bk-1",
+      cancelledSource: "mcp"
     });
     expect(result).toEqual({
       canceled: true,

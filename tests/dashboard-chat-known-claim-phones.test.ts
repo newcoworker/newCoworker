@@ -19,7 +19,7 @@ function script(results: Scripted[]) {
       calls.push({ table, op, args });
       return builder;
     };
-    for (const op of ["select", "eq", "or", "in"]) builder[op] = chain(op);
+    for (const op of ["select", "eq", "or", "in", "is"]) builder[op] = chain(op);
     builder.then = (resolve: (value: unknown) => unknown) => Promise.resolve(next()).then(resolve);
     return builder;
   };
