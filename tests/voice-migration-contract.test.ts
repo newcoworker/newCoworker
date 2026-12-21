@@ -788,5 +788,38 @@ describe("voice sweep live transferred call migration", () => {
       /create or replace function voice_try_finalize_settlement/
     );
   });
+
+  it("stale-settlement sweep applies the same live-handoff guard", () => {
+    // first_signal_at is stamped when AI media ends at transfer, so the
+    // 15-minute stale sweep must skip a live handoff session until the
+    // 4-hour abandoned-transfer backstop.
+    expect(voiceSweepLiveTransferMigration).toMatch(
+      /create or replace function voice_sweep_stale_settlements\(p_min_age text default '15 minutes'\)/
+    );
+    expect(voiceSweepLiveTransferMigration).toMatch(
+      /s\.first_signal_at < now\(\) - v_iv\s*and not \(\s*-- Live transferred call: handoff session not done, no done row,\s*-- and the 4-hour backstop has not elapsed yet\.\s*exists \(\s*select 1\s*from voice_handoff_sessions h\s*where h\.call_control_id = s\.call_control_id\s*and h\.status <> 'done'\s*\)\s*and not exists \(\s*select 1\s*from voice_handoff_sessions h\s*where h\.call_control_id = s\.call_control_id\s*and h\.status = 'done'\s*\)\s*and s\.first_signal_at >= now\(\) - interval '4 hours'\s*\)/s
+    );
+    expect(voiceSweepLiveTransferMigration).toMatch(
+      /grant execute on function voice_sweep_stale_settlements\(text\) to service_role/
+    );
+    expect(voiceSweepLiveTransferMigration).toMatch(
+      /comment on function voice_sweep_stale_settlements\(text\)/
+    );
+  });
+
+  it("zombie sweep applies the same live-handoff guard", () => {
+    // A bridge that died at transfer without stamping ended_at leaves an
+    // unended, silent media row; the zombie sweep must not settle the
+    // still-live call until last_seen_at is over 4 hours old.
+    expect(voiceSweepLiveTransferMigration).toMatch(
+      /create or replace function voice_sweep_zombie_active_sessions\(\s*p_stale interval default interval '15 minutes',\s*p_hard interval default interval '24 hours'\s*\)/s
+    );
+    expect(voiceSweepLiveTransferMigration).toMatch(
+      /s\.last_seen_at < now\(\) - p_stale\s*and not \(\s*exists \(\s*select 1\s*from voice_handoff_sessions h\s*where h\.call_control_id = s\.call_control_id\s*and h\.status <> 'done'\s*\)\s*and not exists \(\s*select 1\s*from voice_handoff_sessions h\s*where h\.call_control_id = s\.call_control_id\s*and h\.status = 'done'\s*\)\s*and s\.last_seen_at >= now\(\) - interval '4 hours'\s*\)/s
+    );
+    expect(voiceSweepLiveTransferMigration).toMatch(
+      /grant execute on function voice_sweep_zombie_active_sessions\(interval, interval\) to service_role/
+    );
+  });
 });
 

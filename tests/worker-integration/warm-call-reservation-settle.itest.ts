@@ -402,4 +402,129 @@ describe("finished warm-call reservations settle", () => {
     if (billErr) throw new Error(`settlement read: ${billErr.message}`);
     expect(bill).toMatchObject({ billable_seconds: 120 });
   });
+
+  it("stale-settlement sweep does not finalize a live transferred call", async () => {
+    // The bridge stamps first_signal_at when AI media ends at transfer, so
+    // 20 minutes into a live bridged call the settlement row looks stale.
+    // Neither the maintenance bundle nor the stale sweep alone may finalize
+    // or settle it; past the 4-hour backstop the stale sweep must.
+    const callControlId = await reserve(db, businessId, periodStart, "bridged-stale");
+    const { error: answerErr } = await db.rpc("voice_mark_answer_issued", {
+      p_call_control_id: callControlId
+    });
+    if (answerErr) throw new Error(`mark answer: ${answerErr.message}`);
+    await seedHandoff(db, businessId, callControlId, "bridged", "+15555550107");
+    const mediaEndedAt = new Date(Date.now() - 20 * 60 * 1000);
+    await seedEndedMedia(db, businessId, callControlId, mediaEndedAt);
+    const { error: settleSeedErr } = await db.from("voice_settlements").insert({
+      call_control_id: callControlId,
+      business_id: businessId,
+      bridge_media_ended_at: mediaEndedAt.toISOString(),
+      first_signal_at: mediaEndedAt.toISOString()
+    });
+    if (settleSeedErr) throw new Error(`seed settlement: ${settleSeedErr.message}`);
+
+    const { data: summary, error: maintenanceErr } = await db.rpc(
+      "voice_run_maintenance_sweeps",
+      {
+        p_settlement_min_age: "15 minutes",
+        p_session_stale: "15 minutes",
+        p_res_unanswered: "3 minutes",
+        p_res_no_ws: "10 minutes",
+        p_sms_stale: "15 minutes"
+      }
+    );
+    if (maintenanceErr) throw new Error(`maintenance: ${maintenanceErr.message}`);
+    const ids = (summary as { finished_reservation_ids: string[] })
+      .finished_reservation_ids;
+    expect(ids).not.toContain(callControlId);
+    expect(await stateOf(db, callControlId)).toBe("active");
+
+    const { error: staleErr } = await db.rpc("voice_sweep_stale_settlements", {
+      p_min_age: "15 minutes"
+    });
+    if (staleErr) throw new Error(`stale sweep: ${staleErr.message}`);
+    const { data: pending, error: pendingErr } = await db
+      .from("voice_settlements")
+      .select("finalized_at")
+      .eq("call_control_id", callControlId)
+      .single();
+    if (pendingErr) throw new Error(`settlement read: ${pendingErr.message}`);
+    expect((pending as { finalized_at: string | null }).finalized_at).toBeNull();
+    expect(await stateOf(db, callControlId)).toBe("active");
+
+    // Abandoned transfer: first signal over 4 hours old, backstop settles.
+    const { error: ageErr } = await db
+      .from("voice_settlements")
+      .update({
+        first_signal_at: new Date(Date.now() - 5 * 60 * 60 * 1000).toISOString()
+      })
+      .eq("call_control_id", callControlId);
+    if (ageErr) throw new Error(`age settlement: ${ageErr.message}`);
+    const { error: staleErr2 } = await db.rpc("voice_sweep_stale_settlements", {
+      p_min_age: "15 minutes"
+    });
+    if (staleErr2) throw new Error(`stale sweep backstop: ${staleErr2.message}`);
+    const { data: finalized, error: finalizedErr } = await db
+      .from("voice_settlements")
+      .select("finalized_at")
+      .eq("call_control_id", callControlId)
+      .single();
+    if (finalizedErr) throw new Error(`settlement read: ${finalizedErr.message}`);
+    expect(
+      (finalized as { finalized_at: string | null }).finalized_at
+    ).not.toBeNull();
+    expect(await stateOf(db, callControlId)).toBe("settled");
+  });
+
+  it("zombie sweep does not settle a live transferred call", async () => {
+    // Bridge died at transfer without stamping ended_at: unended media row
+    // silent for 20 minutes, handoff session still bridged. The zombie
+    // sweep must leave it; past 4 hours silent it settles and reaps.
+    const callControlId = await reserve(db, businessId, periodStart, "bridged-zombie");
+    const { error: answerErr } = await db.rpc("voice_mark_answer_issued", {
+      p_call_control_id: callControlId
+    });
+    if (answerErr) throw new Error(`mark answer: ${answerErr.message}`);
+    await seedHandoff(db, businessId, callControlId, "ai_intake", "+15555550108");
+    const { error: sessErr } = await db.from("voice_active_sessions").insert({
+      call_control_id: callControlId,
+      business_id: businessId,
+      last_seen_at: new Date(Date.now() - 20 * 60 * 1000).toISOString()
+    });
+    if (sessErr) throw new Error(`seed zombie media: ${sessErr.message}`);
+
+    const { error: zombieErr } = await db.rpc("voice_sweep_zombie_active_sessions", {
+      p_stale: "15 minutes",
+      p_hard: "24 hours"
+    });
+    if (zombieErr) throw new Error(`zombie sweep: ${zombieErr.message}`);
+    expect(await stateOf(db, callControlId)).toBe("active");
+    const { data: kept, error: keptErr } = await db
+      .from("voice_active_sessions")
+      .select("call_control_id")
+      .eq("call_control_id", callControlId);
+    if (keptErr) throw new Error(`media read: ${keptErr.message}`);
+    expect(kept).toHaveLength(1);
+
+    const { error: ageErr } = await db
+      .from("voice_active_sessions")
+      .update({
+        last_seen_at: new Date(Date.now() - 5 * 60 * 60 * 1000).toISOString()
+      })
+      .eq("call_control_id", callControlId);
+    if (ageErr) throw new Error(`age media: ${ageErr.message}`);
+    const { error: zombieErr2 } = await db.rpc("voice_sweep_zombie_active_sessions", {
+      p_stale: "15 minutes",
+      p_hard: "24 hours"
+    });
+    if (zombieErr2) throw new Error(`zombie sweep backstop: ${zombieErr2.message}`);
+    expect(await stateOf(db, callControlId)).toBe("settled");
+    const { data: reaped, error: reapedErr } = await db
+      .from("voice_active_sessions")
+      .select("call_control_id")
+      .eq("call_control_id", callControlId);
+    if (reapedErr) throw new Error(`media read: ${reapedErr.message}`);
+    expect(reaped).toHaveLength(0);
+  });
 });
