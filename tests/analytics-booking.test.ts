@@ -602,6 +602,150 @@ describe("getBookingAnalytics", () => {
     ]);
   });
 
+  it("central contact lookup chunks phones and emails; reserved-char email stays in .in()", async () => {
+    const reserved = "weird,)@example.com";
+    const rows = Array.from({ length: 401 }, (_, i) =>
+      row({
+        id: `r${i}`,
+        event_id: `e${i}`,
+        attendee_key: `phone:+1480555${String(i).padStart(4, "0")}`,
+        attendee_email: i === 0 ? reserved : i <= 200 ? `user${i}@example.com` : null,
+        booking_link_id: null
+      })
+    );
+    const vip = {
+      customer_e164: "+14805550000",
+      alias_e164s: [],
+      email: reserved,
+      tags: ["vip"]
+    };
+    const { db, calls } = fetcherDb({
+      calendar_booking_dedupe: [
+        { data: rows, error: null },
+        { data: [], error: null }
+      ],
+      sms_links: [{ data: [], error: null }],
+      // Phone batches 200/200/1, then email batches 200/1. The email
+      // batch returning the same contact merges by customer_e164.
+      contacts: [
+        { data: [vip], error: null },
+        { data: [], error: null },
+        { data: [], error: null },
+        { data: [vip], error: null },
+        { data: [], error: null }
+      ]
+    });
+    const view = await getBookingAnalytics(BIZ, { client: db, now: NOW });
+    expect(view.booked).toBe(401);
+    expect(view.byTag).toEqual([
+      { tag: "vip", bookings: 1, attended: 0, cancelled: 0, distinctContacts: 1, purchases: 0 }
+    ]);
+    const orCalls = calls.filter((c) => c.table === "contacts" && c.method === "or");
+    const phoneBatchSizes = orCalls.map((c) => {
+      const match = /customer_e164\.in\.\(([^)]*)\)/.exec(c.args[0] as string);
+      return match![1].split(",").length;
+    });
+    expect(phoneBatchSizes).toEqual([200, 200, 1]);
+    // Emails never ride the .or() URL, so reserved characters cannot
+    // break the filter grammar.
+    expect(orCalls.some((c) => (c.args[0] as string).includes("@"))).toBe(false);
+    const emailBatches = calls
+      .filter((c) => c.table === "contacts" && c.method === "in")
+      .map((c) => c.args[1] as string[]);
+    expect(emailBatches.map((b) => b.length)).toEqual([200, 1]);
+    expect(emailBatches.flat()).toContain(reserved);
+  });
+
+  it("central contact lookup stops batching once the scan limit is merged", async () => {
+    const rows = Array.from({ length: 201 }, (_, i) =>
+      row({
+        id: `r${i}`,
+        event_id: `e${i}`,
+        attendee_key: `phone:+1480555${String(i).padStart(4, "0")}`,
+        attendee_email: i === 0 ? "user0@example.com" : null,
+        booking_link_id: null
+      })
+    );
+    const full = Array.from({ length: 5000 }, (_, i) => ({
+      customer_e164: `+1999555${String(i).padStart(4, "0")}`,
+      alias_e164s: [],
+      email: null,
+      tags: []
+    }));
+    const { db, calls } = fetcherDb({
+      calendar_booking_dedupe: [
+        { data: rows, error: null },
+        { data: [], error: null }
+      ],
+      sms_links: [{ data: [], error: null }],
+      contacts: [{ data: full, error: null }]
+    });
+    await getBookingAnalytics(BIZ, { client: db, now: NOW });
+    expect(calls.filter((c) => c.table === "contacts" && c.method === "or")).toHaveLength(1);
+    expect(calls.some((c) => c.table === "contacts" && c.method === "in")).toBe(false);
+  });
+
+  it("central email contact failure throws with label; null payload reads empty", async () => {
+    const emailRow = {
+      calendar_booking_dedupe: [
+        {
+          data: [row({ attendee_key: "email:liz@example.com", booking_link_id: null })],
+          error: null
+        },
+        { data: [], error: null }
+      ],
+      sms_links: [{ data: [], error: null }]
+    };
+    const failing = fetcherDb({
+      ...emailRow,
+      contacts: [{ data: null, error: { message: "e" } }]
+    });
+    await expect(getBookingAnalytics(BIZ, { client: failing.db, now: NOW })).rejects.toThrow(
+      "getBookingAnalytics contacts: e"
+    );
+    const nullData = fetcherDb({ ...emailRow, contacts: [{ data: null, error: null }] });
+    expect(
+      (await getBookingAnalytics(BIZ, { client: nullData.db, now: NOW })).byTag
+    ).toEqual([]);
+  });
+
+  it("VPS mode contact lookup chunks phones and emails the same way", async () => {
+    vi.mocked(isVpsReadMode).mockResolvedValue(true);
+    vi.mocked(readMovedRows).mockImplementation(async () => [] as never);
+    const rows = Array.from({ length: 201 }, (_, i) =>
+      row({
+        id: `r${i}`,
+        event_id: `e${i}`,
+        attendee_key: `phone:+1480555${String(i).padStart(4, "0")}`,
+        attendee_email: `user${i}@example.com`,
+        booking_link_id: null
+      })
+    );
+    const { db } = fetcherDb({
+      calendar_booking_dedupe: [
+        { data: rows, error: null },
+        { data: [], error: null }
+      ],
+      sms_links: [{ data: [], error: null }]
+    });
+    await getBookingAnalytics(BIZ, { client: db, now: NOW });
+    const batches = vi
+      .mocked(readMovedRows)
+      .mock.calls.map((call) => {
+        const req = call[1] as unknown as {
+          filters: Array<{ column: string; value: unknown }>;
+        };
+        const filter = req.filters[1];
+        return [filter.column, (filter.value as string[]).length] as const;
+      });
+    expect(batches).toEqual([
+      ["customer_e164", 200],
+      ["customer_e164", 1],
+      ["email", 200],
+      ["email", 1]
+    ]);
+  });
+
   it("empty tenant: no links/flows/clicks/contacts reads needed", async () => {
     const { db } = fakeDb({
       calendar_booking_dedupe: [

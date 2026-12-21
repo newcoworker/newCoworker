@@ -602,11 +602,26 @@ export async function getBookingAnalytics(
 
 const CONTACT_COLUMNS = ["customer_e164", "alias_e164s", "email", "tags"];
 
+/** Split an in-list into request-sized batches (see IN_LIST_CHUNK). */
+function inListBatches(values: string[]): string[][] {
+  const batches: string[][] = [];
+  for (let i = 0; i < values.length; i += IN_LIST_CHUNK) {
+    batches.push(values.slice(i, i + IN_LIST_CHUNK));
+  }
+  return batches;
+}
+
 /**
  * Contacts matching the bookings' phones (primary or alias) or emails.
  * Residency-routed: on the box the filter grammar is AND-only with no
- * array-overlap op, so primary-phone and email lookups run as two reads
- * and alias-only matches resolve from the rows those return.
+ * array-overlap op, so primary-phone and email lookups run as separate
+ * reads and alias-only matches resolve from the rows those return.
+ * Phones and emails are chunked into IN_LIST_CHUNK batches on both
+ * paths: up to the scan limit of distinct attendees in one PostgREST
+ * .or() URL can hit 414 Request-URI Too Long, and the moved-rows filter
+ * list is unbounded the same way. Emails query via .in() so reserved
+ * PostgREST characters in an address never break the filter grammar.
+ * Batches merge by customer_e164, capped at the scan limit.
  */
 async function fetchBookingContacts(
   db: SupabaseClient,
@@ -616,52 +631,66 @@ async function fetchBookingContacts(
 ): Promise<BookingContactRow[]> {
   if (phones.length === 0 && emails.length === 0) return [];
   const limit = BOOKING_ANALYTICS_SCAN_LIMIT;
+  const merged = new Map<string, BookingContactRow>();
   if (await isVpsReadMode(businessId, db)) {
     const reads: Array<Promise<BookingContactRow[]>> = [];
-    if (phones.length > 0) {
+    for (const batch of inListBatches(phones)) {
       reads.push(
         readMovedRows<BookingContactRow>(businessId, {
           table: "contacts",
           columns: CONTACT_COLUMNS,
           filters: [
             { column: "business_id", op: "eq", value: businessId },
-            { column: "customer_e164", op: "in", value: phones }
+            { column: "customer_e164", op: "in", value: batch }
           ],
           limit
         })
       );
     }
-    if (emails.length > 0) {
+    for (const batch of inListBatches(emails)) {
       reads.push(
         readMovedRows<BookingContactRow>(businessId, {
           table: "contacts",
           columns: CONTACT_COLUMNS,
           filters: [
             { column: "business_id", op: "eq", value: businessId },
-            { column: "email", op: "in", value: emails }
+            { column: "email", op: "in", value: batch }
           ],
           limit
         })
       );
     }
-    const merged = new Map<string, BookingContactRow>();
     for (const batch of await Promise.all(reads)) {
       for (const row of batch) merged.set(row.customer_e164, row);
     }
-    return [...merged.values()];
+    return [...merged.values()].slice(0, limit);
   }
-  const clauses: string[] = [];
-  if (phones.length > 0) {
-    const list = phones.join(",");
-    clauses.push(`customer_e164.in.(${list})`, `alias_e164s.ov.{${list}}`);
+  for (const batch of inListBatches(phones)) {
+    if (merged.size >= limit) break;
+    const list = batch.join(",");
+    const { data, error } = await db
+      .from("contacts")
+      .select(CONTACT_COLUMNS.join(", "))
+      .eq("business_id", businessId)
+      .or(`customer_e164.in.(${list}),alias_e164s.ov.{${list}}`)
+      .limit(limit - merged.size);
+    if (error) throw new Error(`getBookingAnalytics contacts: ${error.message}`);
+    for (const row of (data as unknown as BookingContactRow[] | null) ?? []) {
+      merged.set(row.customer_e164, row);
+    }
   }
-  if (emails.length > 0) clauses.push(`email.in.(${emails.join(",")})`);
-  const { data, error } = await db
-    .from("contacts")
-    .select(CONTACT_COLUMNS.join(", "))
-    .eq("business_id", businessId)
-    .or(clauses.join(","))
-    .limit(limit);
-  if (error) throw new Error(`getBookingAnalytics contacts: ${error.message}`);
-  return (data as unknown as BookingContactRow[] | null) ?? [];
+  for (const batch of inListBatches(emails)) {
+    if (merged.size >= limit) break;
+    const { data, error } = await db
+      .from("contacts")
+      .select(CONTACT_COLUMNS.join(", "))
+      .eq("business_id", businessId)
+      .in("email", batch)
+      .limit(limit - merged.size);
+    if (error) throw new Error(`getBookingAnalytics contacts: ${error.message}`);
+    for (const row of (data as unknown as BookingContactRow[] | null) ?? []) {
+      merged.set(row.customer_e164, row);
+    }
+  }
+  return [...merged.values()];
 }
