@@ -472,6 +472,14 @@ describe("square payments", () => {
     );
     expect(updateChain.eq).toHaveBeenCalledWith("id", "pay-1");
     expect(updateChain.eq).toHaveBeenCalledWith("status", "pending");
+    // Regression: the attribution-only update must not rewrite
+    // updated_at. Fulfillment claims the row with a compare-and-swap on
+    // updated_at and a missed claim is treated as "wait" (webhook still
+    // returns 200, Square never retries), so bumping it here could
+    // strand a payment that lands during reuse.
+    const updateMock = updateChain.update as unknown as { mock: { calls: unknown[][] } };
+    const updatePayload = updateMock.mock.calls[0][0] as Record<string, unknown>;
+    expect(updatePayload).not.toHaveProperty("updated_at");
 
     // A field the later visit omits keeps the stored value, either way.
     use(

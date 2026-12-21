@@ -31,6 +31,9 @@ import { isVpsReadMode, readMovedRows } from "@/lib/residency/read";
 type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
 
 const BOOKING_ANALYTICS_SCAN_LIMIT = 5000;
+// PostgREST puts .in() lists in the query string, so thousands of ids in
+// one call can fail with 414 for busy tenants. Chunk id lists.
+const IN_LIST_CHUNK = 200;
 const BOOKING_TAG_LIMIT = 15;
 const DAY_MS = 86_400_000;
 
@@ -515,14 +518,14 @@ export async function getBookingAnalytics(
         .filter((id): id is string => Boolean(id) && !scannedLinkIds.has(id as string))
     )
   ];
-  if (missingLinkIds.length > 0) {
+  for (let i = 0; i < missingLinkIds.length; i += IN_LIST_CHUNK) {
     const missingRes = await db
       .from("sms_links")
       .select("id, original_url, to_e164, source, flow_id, created_at")
       .eq("business_id", businessId)
       .eq("tracked", true)
       .ilike("original_url", "%/book/%")
-      .in("id", missingLinkIds);
+      .in("id", missingLinkIds.slice(i, i + IN_LIST_CHUNK));
     if (missingRes.error) {
       throw new Error(`getBookingAnalytics links: ${missingRes.error.message}`);
     }
@@ -543,24 +546,31 @@ export async function getBookingAnalytics(
     }
   }
 
+  // Clicks only count for links sent in the window (the builder gates
+  // sent/clicks on createdMs), so backfilled older links stay out of the
+  // scan: their clicks would be ignored yet still consume the cap and
+  // could falsely mark the view clipped.
   const smsLinkClicks = new Map<string, number>();
-  if (smsLinks.length > 0) {
+  const clickLinkIds = smsLinks
+    .filter((l) => Date.parse(l.created_at) >= windowStart.getTime())
+    .map((l) => l.id);
+  const clickCap = limit * 2;
+  let clickCount = 0;
+  for (let i = 0; i < clickLinkIds.length && clickCount < clickCap; i += IN_LIST_CHUNK) {
     const clicksRes = await db
       .from("sms_link_clicks")
       .select("link_id")
       .eq("business_id", businessId)
       .eq("likely_prefetch", false)
-      .in(
-        "link_id",
-        smsLinks.map((l) => l.id)
-      )
+      .in("link_id", clickLinkIds.slice(i, i + IN_LIST_CHUNK))
       .gte("clicked_at", windowStart.toISOString())
-      .limit(limit * 2);
+      .limit(clickCap - clickCount);
     if (clicksRes.error) {
       throw new Error(`getBookingAnalytics clicks: ${clicksRes.error.message}`);
     }
     const clickRows = (clicksRes.data as Array<{ link_id: string }> | null) ?? [];
-    if (clickRows.length >= limit * 2) clipped = true;
+    clickCount += clickRows.length;
+    if (clickCount >= clickCap) clipped = true;
     for (const click of clickRows) {
       smsLinkClicks.set(click.link_id, (smsLinkClicks.get(click.link_id) ?? 0) + 1);
     }

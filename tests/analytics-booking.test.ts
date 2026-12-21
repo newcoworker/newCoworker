@@ -540,6 +540,68 @@ describe("getBookingAnalytics", () => {
     ).toEqual([]);
   });
 
+  it("chunks id lists and keeps backfilled old links out of the click scan", async () => {
+    // 401 in-window links force three click-scan batches (200/200/1);
+    // 201 stamped links missing from the scan force two backfill
+    // batches (200/1). The backfilled links predate the window, so
+    // their ids must not appear in any click-scan batch: their clicks
+    // are window-gated out of the builder and would only consume the
+    // click cap.
+    const inWindowLinks = Array.from({ length: 401 }, (_, i) => ({
+      id: `link-${i}`,
+      original_url: "https://example.com/book/spring",
+      to_e164: null,
+      source: "manual",
+      flow_id: null,
+      created_at: "2026-12-10T15:00:00.000Z"
+    }));
+    const oldLinks = Array.from({ length: 201 }, (_, i) => ({
+      id: `old-${i}`,
+      original_url: "https://example.com/book/spring",
+      to_e164: null,
+      source: "manual",
+      flow_id: null,
+      created_at: "2026-10-01T15:00:00.000Z"
+    }));
+    const { db, calls } = fetcherDb({
+      calendar_booking_dedupe: [
+        {
+          data: oldLinks.map((l, i) =>
+            row({ id: `r${i}`, event_id: `e${i}`, booking_link_id: l.id })
+          ),
+          error: null
+        },
+        { data: [], error: null }
+      ],
+      sms_links: [
+        { data: inWindowLinks, error: null },
+        { data: oldLinks.slice(0, 200), error: null },
+        { data: oldLinks.slice(200), error: null }
+      ],
+      ai_flows: [{ data: [], error: null }],
+      sms_link_clicks: [
+        { data: [{ link_id: "link-0" }], error: null },
+        { data: [{ link_id: "link-200" }], error: null },
+        { data: [{ link_id: "link-400" }], error: null }
+      ],
+      contacts: [{ data: [], error: null }]
+    });
+    const view = await getBookingAnalytics(BIZ, { client: db, now: NOW });
+    const backfillBatches = calls
+      .filter((c) => c.table === "sms_links" && c.method === "in")
+      .map((c) => (c.args[1] as string[]).length);
+    expect(backfillBatches).toEqual([200, 1]);
+    const clickBatches = calls
+      .filter((c) => c.table === "sms_link_clicks" && c.method === "in")
+      .map((c) => c.args[1] as string[]);
+    expect(clickBatches.map((b) => b.length)).toEqual([200, 200, 1]);
+    expect(clickBatches.flat().some((id) => id.startsWith("old-"))).toBe(false);
+    expect(view.clipped).toBe(false);
+    expect(view.smsLinkGroups).toEqual([
+      { label: "manual", sent: 401, clicks: 3, attributed: 201, inferred: 0 }
+    ]);
+  });
+
   it("empty tenant: no links/flows/clicks/contacts reads needed", async () => {
     const { db } = fakeDb({
       calendar_booking_dedupe: [

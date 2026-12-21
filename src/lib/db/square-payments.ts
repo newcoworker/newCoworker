@@ -163,6 +163,11 @@ async function retireExpiredPendingSquarePayment(
  * takes the newer non-empty attribution fields (existing ones are kept
  * when the new visit omits them). Attribution is decoration: a failed or
  * raced update returns the row as found rather than failing checkout.
+ * The update must not touch updated_at: fulfillment claims the row with
+ * a compare-and-swap on updated_at, and a missed claim is treated as
+ * "wait" (the webhook still returns 200, so Square never retries), so
+ * bumping it here could strand a payment that lands during reuse. No
+ * DB trigger bumps updated_at on this table, so omitting it is enough.
  */
 async function reuseOpenSquarePayment(
   existing: SquarePaymentRow,
@@ -178,10 +183,7 @@ async function reuseOpenSquarePayment(
   if (existing.status !== "pending" || unchanged) return { row: existing, reused: true };
   const { data, error } = await db
     .from("square_booking_payments")
-    .update({
-      intent: { ...existing.intent, bookingRef, bookingLinkCode },
-      updated_at: new Date().toISOString()
-    })
+    .update({ intent: { ...existing.intent, bookingRef, bookingLinkCode } })
     .eq("id", existing.id)
     .eq("status", "pending")
     .select(ALL_COLUMNS)
