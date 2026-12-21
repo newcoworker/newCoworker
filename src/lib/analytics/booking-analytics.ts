@@ -502,6 +502,33 @@ export async function getBookingAnalytics(
   if (allLinks.length > limit) clipped = true;
   const smsLinks = allLinks.slice(0, limit);
 
+  // Advance bookings: an appointment booked more than 30 days ahead stamps
+  // a booking_link_id older than the windowed scan above, so backfill any
+  // stamped link the scan missed or its direct credit is lost (and the
+  // stamp also suppresses inferred credit). Sent/clicks stay gated on the
+  // window in the builder, so an old link never inflates in-window sends.
+  const scannedLinkIds = new Set(smsLinks.map((l) => l.id));
+  const missingLinkIds = [
+    ...new Set(
+      rows
+        .map((r) => r.booking_link_id)
+        .filter((id): id is string => Boolean(id) && !scannedLinkIds.has(id as string))
+    )
+  ];
+  if (missingLinkIds.length > 0) {
+    const missingRes = await db
+      .from("sms_links")
+      .select("id, original_url, to_e164, source, flow_id, created_at")
+      .eq("business_id", businessId)
+      .eq("tracked", true)
+      .ilike("original_url", "%/book/%")
+      .in("id", missingLinkIds);
+    if (missingRes.error) {
+      throw new Error(`getBookingAnalytics links: ${missingRes.error.message}`);
+    }
+    smsLinks.push(...((missingRes.data as unknown as BookingSmsLinkRow[] | null) ?? []));
+  }
+
   const flowIds = [...new Set(smsLinks.map((l) => l.flow_id).filter(Boolean))] as string[];
   const flowNames = new Map<string, string>();
   if (flowIds.length > 0) {

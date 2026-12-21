@@ -156,6 +156,40 @@ async function retireExpiredPendingSquarePayment(
   return data != null;
 }
 
+/**
+ * Reuse an open checkout row after a slot collision. A visitor who returns
+ * through a tagged ?ref= / ?l= link and pays the reused checkout would
+ * otherwise lose the later visit's attribution, so a still-pending row
+ * takes the newer non-empty attribution fields (existing ones are kept
+ * when the new visit omits them). Attribution is decoration: a failed or
+ * raced update returns the row as found rather than failing checkout.
+ */
+async function reuseOpenSquarePayment(
+  existing: SquarePaymentRow,
+  input: NewSquarePayment,
+  db: SupabaseClient
+): Promise<{ row: SquarePaymentRow; reused: boolean }> {
+  const bookingRef = input.intent.bookingRef ?? existing.intent.bookingRef ?? null;
+  const bookingLinkCode =
+    input.intent.bookingLinkCode ?? existing.intent.bookingLinkCode ?? null;
+  const unchanged =
+    bookingRef === (existing.intent.bookingRef ?? null) &&
+    bookingLinkCode === (existing.intent.bookingLinkCode ?? null);
+  if (existing.status !== "pending" || unchanged) return { row: existing, reused: true };
+  const { data, error } = await db
+    .from("square_booking_payments")
+    .update({
+      intent: { ...existing.intent, bookingRef, bookingLinkCode },
+      updated_at: new Date().toISOString()
+    })
+    .eq("id", existing.id)
+    .eq("status", "pending")
+    .select(ALL_COLUMNS)
+    .maybeSingle();
+  if (error || !data) return { row: existing, reused: true };
+  return { row: asPaymentRow(data), reused: true };
+}
+
 export async function insertSquarePayment(
   input: NewSquarePayment,
   client?: SupabaseClient,
@@ -197,12 +231,14 @@ export async function insertSquarePayment(
     const retired = await retireExpiredPendingSquarePayment(existing.id, existing.expires_at, db);
     if (!retired) {
       const again = await findOpenSquarePayment(input.businessId, email, input.startAt, db);
-      if (again && !pendingCheckoutExpired(again)) return { row: again, reused: true };
+      if (again && !pendingCheckoutExpired(again)) {
+        return reuseOpenSquarePayment(again, input, db);
+      }
       if (again) throw new Error("insertSquarePayment: expired checkout could not be retired");
     }
     return insertSquarePayment(input, db, attempt + 1);
   }
-  return { row: existing, reused: true };
+  return reuseOpenSquarePayment(existing, input, db);
 }
 
 async function findOpenSquarePayment(

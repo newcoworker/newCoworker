@@ -468,6 +468,78 @@ describe("getBookingAnalytics", () => {
     );
   });
 
+  it("backfills a stamped link older than the windowed scan (advance booking)", async () => {
+    const advance = {
+      calendar_booking_dedupe: [
+        {
+          data: [
+            row({
+              start_at: "2027-01-10T15:00:00.000Z",
+              created_at: "2026-10-02T15:00:00.000Z",
+              booking_link_id: "link-old"
+            })
+          ],
+          error: null
+        },
+        { data: [], error: null }
+      ],
+      // Windowed scan misses the October link; the backfill fetch finds it.
+      sms_links: [
+        { data: [], error: null },
+        {
+          data: [
+            {
+              id: "link-old",
+              original_url: "https://example.com/book/spring",
+              to_e164: "+14805550100",
+              source: "ai_flow",
+              flow_id: "flow-old",
+              created_at: "2026-10-01T15:00:00.000Z"
+            }
+          ],
+          error: null
+        }
+      ],
+      ai_flows: [{ data: [{ id: "flow-old", name: "Old promo" }], error: null }]
+    };
+    const { db, calls } = fetcherDb(advance);
+    const view = await getBookingAnalytics(BIZ, { client: db, now: NOW });
+    // Direct credit lands under the backfilled link's flow; sent/clicks
+    // stay window-gated so the old link does not inflate in-window sends.
+    expect(view.smsLinkGroups).toEqual([
+      { label: "Old promo", sent: 0, clicks: 0, attributed: 1, inferred: 0 }
+    ]);
+    expect(calls).toContainEqual({ table: "sms_links", method: "in", args: ["id", ["link-old"]] });
+    expect(calls).toContainEqual({
+      table: "sms_links",
+      method: "ilike",
+      args: ["original_url", "%/book/%"]
+    });
+
+    // Backfill read failure throws with the links label; a null payload
+    // reads as no backfilled links.
+    const failing = fetcherDb({
+      ...advance,
+      sms_links: [
+        { data: [], error: null },
+        { data: null, error: { message: "backfill boom" } }
+      ]
+    });
+    await expect(getBookingAnalytics(BIZ, { client: failing.db, now: NOW })).rejects.toThrow(
+      "getBookingAnalytics links: backfill boom"
+    );
+    const nullBackfill = fetcherDb({
+      ...advance,
+      sms_links: [
+        { data: [], error: null },
+        { data: null, error: null }
+      ]
+    });
+    expect(
+      (await getBookingAnalytics(BIZ, { client: nullBackfill.db, now: NOW })).smsLinkGroups
+    ).toEqual([]);
+  });
+
   it("empty tenant: no links/flows/clicks/contacts reads needed", async () => {
     const { db } = fakeDb({
       calendar_booking_dedupe: [
@@ -786,13 +858,25 @@ describe("attribution sanitizers", () => {
     expect(sanitizeBookingLinkCode("")).toBeNull();
     expect(sanitizeBookingLinkCode(7)).toBeNull();
   });
+
+  it("repeated query params (string[]) unwrap to the first valid value", () => {
+    expect(sanitizeBookingRef(["Spring-Promo", "other"])).toBe("spring-promo");
+    expect(sanitizeBookingRef(["!!!", 7, " Fall "])).toBe("fall");
+    expect(sanitizeBookingRef([])).toBeNull();
+    expect(sanitizeBookingRef([7, null])).toBeNull();
+    expect(bookingRefFromParams({ ref: ["", "Ref"], utmCampaign: ["utm"] })).toBe("ref");
+    expect(sanitizeBookingLinkCode([" abc ", "def"])).toBe("abc");
+    expect(sanitizeBookingLinkCode(["x".repeat(65), "ok"])).toBe("ok");
+    expect(sanitizeBookingLinkCode([])).toBeNull();
+    expect(sanitizeBookingLinkCode([7])).toBeNull();
+  });
 });
 
 describe("resolveBookingLinkId", () => {
   function linkDb(result: Res) {
     const calls: Array<{ method: string; args: unknown[] }> = [];
     const builder: Record<string, unknown> = {};
-    for (const m of ["select", "eq"]) {
+    for (const m of ["select", "eq", "ilike"]) {
       builder[m] = (...args: unknown[]) => {
         calls.push({ method: m, args });
         return builder;
@@ -807,6 +891,9 @@ describe("resolveBookingLinkId", () => {
     expect(await resolveBookingLinkId(BIZ, "abc", db)).toBe("link-1");
     expect(calls).toContainEqual({ method: "eq", args: ["business_id", BIZ] });
     expect(calls).toContainEqual({ method: "eq", args: ["tracked", true] });
+    // Only booking-page links resolve, so an unrelated tracked short code
+    // cannot stamp a booking_link_id that suppresses inferred credit.
+    expect(calls).toContainEqual({ method: "ilike", args: ["original_url", "%/book/%"] });
   });
 
   it("unknown, error, and throw all resolve null", async () => {

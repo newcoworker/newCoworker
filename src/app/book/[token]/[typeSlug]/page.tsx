@@ -52,7 +52,12 @@ export default async function BookMeetingTypePage({
   searchParams
 }: {
   params: Promise<{ token: string; typeSlug: string }>;
-  searchParams?: Promise<{ ref?: string; utm_campaign?: string; l?: string }>;
+  // Repeated query params arrive as string[]; the sanitizers unwrap them.
+  searchParams?: Promise<{
+    ref?: string | string[];
+    utm_campaign?: string | string[];
+    l?: string | string[];
+  }>;
 }) {
   const { token, typeSlug } = await params;
   const query = (await searchParams) ?? {};
