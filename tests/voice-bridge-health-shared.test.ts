@@ -9,6 +9,7 @@ import {
   attachLikelyCauses,
   computeStaleBridges,
   computeStuckSettlements,
+  dropLiveTransferredSettlements,
   dropNeverHeartbeatWhileProvisioning,
   attachVmPowerToStaleBridges,
   countBoxRows,
@@ -451,6 +452,70 @@ describe("computeStuckSettlements", () => {
       }
     ];
     expect(computeStuckSettlements(rows, NOW_MS, 1800)).toEqual([]);
+  });
+});
+
+describe("dropLiveTransferredSettlements", () => {
+  const stuck = (id: string, ageMs: number) => ({
+    call_control_id: id,
+    business_id: "biz-a",
+    first_signal_at: new Date(NOW_MS - ageMs).toISOString(),
+    age_seconds: Math.floor(ageMs / 1000)
+  });
+  const load =
+    (byId: Record<string, string[]>) =>
+    async (ids: string[]): Promise<ReadonlyMap<string, readonly string[]>> =>
+      new Map(ids.filter((id) => id in byId).map((id) => [id, byId[id]]));
+
+  it("does not load handoffs when nothing is stuck", async () => {
+    const loader = vi.fn(async () => null);
+    expect(await dropLiveTransferredSettlements([], NOW_MS, loader)).toEqual([]);
+    expect(loader).not.toHaveBeenCalled();
+  });
+
+  it("keeps every row when the handoff read fails", async () => {
+    const rows = [stuck("cc-live", 49 * 60_000)];
+    expect(await dropLiveTransferredSettlements(rows, NOW_MS, async () => null)).toEqual(rows);
+  });
+
+  it("drops a live transferred call older than the stuck threshold", async () => {
+    const rows = [stuck("cc-bridged", 49 * 60_000), stuck("cc-intake", 45 * 60_000)];
+    const loader = vi.fn(load({ "cc-bridged": ["bridged"], "cc-intake": ["ai_intake"] }));
+    expect(await dropLiveTransferredSettlements(rows, NOW_MS, loader)).toEqual([]);
+    expect(loader).toHaveBeenCalledWith(["cc-bridged", "cc-intake"]);
+  });
+
+  it("keeps a row whose handoff is done", async () => {
+    const rows = [stuck("cc-done", 49 * 60_000)];
+    expect(
+      await dropLiveTransferredSettlements(rows, NOW_MS, load({ "cc-done": ["done"] }))
+    ).toEqual(rows);
+  });
+
+  it("keeps a row with both a live and a done handoff", async () => {
+    const rows = [stuck("cc-mixed", 49 * 60_000)];
+    expect(
+      await dropLiveTransferredSettlements(rows, NOW_MS, load({ "cc-mixed": ["bridged", "done"] }))
+    ).toEqual(rows);
+  });
+
+  it("keeps a row with no handoff session", async () => {
+    const rows = [stuck("cc-plain", 49 * 60_000)];
+    expect(await dropLiveTransferredSettlements(rows, NOW_MS, load({}))).toEqual(rows);
+  });
+
+  it("alerts again once the live transfer passes the 4-hour backstop", async () => {
+    const rows = [stuck("cc-abandoned", 4 * 3_600_000 + 60_000)];
+    expect(
+      await dropLiveTransferredSettlements(rows, NOW_MS, load({ "cc-abandoned": ["bridged"] }))
+    ).toEqual(rows);
+  });
+
+  it("still excludes a live transfer exactly at the backstop", async () => {
+    const rows = [stuck("cc-edge", 4 * 3_600_000)];
+    expect(
+      await dropLiveTransferredSettlements(rows, NOW_MS, load({ "cc-edge": ["ringing"] }))
+    ).toEqual([]);
   });
 });
 
@@ -1913,6 +1978,12 @@ describe("voice health cron stays on the auto-recovery path", () => {
     expect(drop).toBeLessThan(staleLog);
     expect(handler).toContain('from("provisioning_jobs")');
     expect(handler).toContain("provisioning_jobs select failed");
+    const dropLive = handler.indexOf("await dropLiveTransferredSettlements(");
+    const stuckLog = handler.indexOf('event: "voice_settlement_stuck"');
+    expect(dropLive).toBeGreaterThan(-1);
+    expect(stuckLog).toBeGreaterThan(dropLive);
+    expect(handler).toContain('from("voice_handoff_sessions")');
+    expect(handler).toContain("voice_handoff_sessions select failed");
     expect(handler).toContain("planVoiceHealthEmails");
     expect(handler).toContain("loadBridgeActivityCounts");
     expect(handler).toContain("also_close");

@@ -249,6 +249,51 @@ export function computeStuckSettlements(
   return out;
 }
 
+/**
+ * How long a live transferred call may keep its settlement unfinalized
+ * before the maintenance sweeps settle it anyway (the abandoned-transfer
+ * backstop in the voice sweep migration). Inside this window an
+ * unfinalized settlement with a live handoff session is a call still in
+ * progress, not a stuck row.
+ */
+export const LIVE_TRANSFER_BACKSTOP_SECONDS = 4 * 60 * 60;
+
+/**
+ * Drop stuck settlements that belong to a live transferred call.
+ *
+ * After an AI-to-human transfer the bridge stamps `first_signal_at` when
+ * the AI media ends, and the sweep guard deliberately keeps the settlement
+ * unfinalized until hangup (or the 4-hour backstop) while the caller and
+ * teammate keep talking. Without this filter every post-transfer
+ * conversation longer than the stuck threshold pages admins with a false
+ * `voice_settlement_stuck` alert. The exclusion mirrors the sweep guard:
+ * a handoff session with status other than 'done', no 'done' handoff row,
+ * and `first_signal_at` inside the backstop window. Past the backstop, or
+ * once the handoff is done, the row alerts as before. `loadStatuses`
+ * returning null means the handoff ledger could not be read. Keep every
+ * row and page: hiding an outage on a failed read is worse than one
+ * false alarm.
+ */
+export async function dropLiveTransferredSettlements(
+  stuck: readonly StuckSettlement[],
+  nowMs: number,
+  loadStatuses: (
+    callControlIds: string[]
+  ) => Promise<ReadonlyMap<string, readonly string[]> | null>
+): Promise<StuckSettlement[]> {
+  if (stuck.length === 0) return [...stuck];
+  const statuses = await loadStatuses(stuck.map((settlement) => settlement.call_control_id));
+  if (statuses === null) return [...stuck];
+  const backstopMs = nowMs - LIVE_TRANSFER_BACKSTOP_SECONDS * 1000;
+  return stuck.filter((settlement) => {
+    const rows = statuses.get(settlement.call_control_id) ?? [];
+    const live = rows.some((status) => status !== "done");
+    const done = rows.some((status) => status === "done");
+    if (!live || done) return true;
+    return Date.parse(settlement.first_signal_at) < backstopMs;
+  });
+}
+
 export type AlertPayload = {
   generated_at: string;
   stale_bridges: StaleBridge[];

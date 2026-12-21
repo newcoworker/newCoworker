@@ -10,6 +10,9 @@
  *     leaves that state, a never-heartbeated bridge is paged. A skipped
  *     check writes no outage row, so it does not send a recovery mail.
  *   - Stuck `voice_settlements` rows (`finalized_at IS NULL` with old `first_signal_at`).
+ *     A live transferred call is excluded: its settlement stays unfinalized
+ *     until hangup (or the 4-hour abandoned-transfer backstop) while the
+ *     caller and teammate keep talking, which is not a stuck row.
  *
  * Always records a `voice_bridge_health_check` telemetry event.
  *
@@ -56,6 +59,7 @@ import {
   attachVmPowerToStaleBridges,
   computeStaleBridges,
   computeStuckSettlements,
+  dropLiveTransferredSettlements,
   dropNeverHeartbeatWhileProvisioning,
   countBoxRows,
   countCentralRows,
@@ -208,15 +212,44 @@ serve(async (req: Request) => {
       return statuses;
     }
   );
-  const stuckSettlements = computeStuckSettlements(
-    (settleRows ?? []) as Array<{
-      call_control_id: string;
-      business_id: string;
-      first_signal_at: string | null;
-      finalized_at: string | null;
-    }>,
+  // Exclude live transferred calls before telemetry, the error log, and
+  // the email: their settlement is unfinalized on purpose until hangup
+  // (or the 4-hour backstop). A failed handoff read returns null and the
+  // rows page as before.
+  const stuckSettlements = await dropLiveTransferredSettlements(
+    computeStuckSettlements(
+      (settleRows ?? []) as Array<{
+        call_control_id: string;
+        business_id: string;
+        first_signal_at: string | null;
+        finalized_at: string | null;
+      }>,
+      nowMs,
+      settlementStuckSeconds
+    ),
     nowMs,
-    settlementStuckSeconds
+    async (callControlIds) => {
+      const { data, error } = await supabase
+        .from("voice_handoff_sessions")
+        .select("call_control_id, status")
+        .in("call_control_id", callControlIds);
+      if (error) {
+        console.error("voice_handoff_sessions select failed", error);
+        return null;
+      }
+      const statuses = new Map<string, string[]>();
+      for (const row of (data ?? []) as Array<{
+        call_control_id?: string;
+        status?: string | null;
+      }>) {
+        if (typeof row.call_control_id !== "string" || row.call_control_id.length === 0) continue;
+        if (typeof row.status !== "string") continue;
+        const existing = statuses.get(row.call_control_id);
+        if (existing) existing.push(row.status);
+        else statuses.set(row.call_control_id, [row.status]);
+      }
+      return statuses;
+    }
   );
 
   const alert: AlertPayload = {
