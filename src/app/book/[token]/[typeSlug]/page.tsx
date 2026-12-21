@@ -15,6 +15,10 @@ import { parseBookingPageRef, parseBookingPageSlug } from "@/lib/booking-page/ke
 import { getBookingPageContext } from "@/lib/booking-page/service";
 import { bookingPageDocumentMetadata } from "@/lib/booking-page/branding";
 import { BookingSurface, BookingUnavailable } from "@/components/booking/BookingSurface";
+import {
+  bookingRefFromParams,
+  sanitizeBookingLinkCode
+} from "@/lib/booking-page/attribution";
 
 export const dynamic = "force-dynamic";
 
@@ -44,11 +48,18 @@ export async function generateMetadata({
 }
 
 export default async function BookMeetingTypePage({
-  params
+  params,
+  searchParams
 }: {
   params: Promise<{ token: string; typeSlug: string }>;
+  searchParams?: Promise<{ ref?: string; utm_campaign?: string; l?: string }>;
 }) {
   const { token, typeSlug } = await params;
+  const query = (await searchParams) ?? {};
+  const attribution = {
+    bookingRef: bookingRefFromParams({ ref: query.ref, utmCampaign: query.utm_campaign }),
+    bookingLinkCode: sanitizeBookingLinkCode(query.l)
+  };
   // Both segments fail closed on shape before any DB hit. The NORMALIZED
   // slug is what gets matched (and handed to the APIs), so a link that
   // arrives with stray case or padding resolves the same meeting instead
@@ -82,6 +93,11 @@ export default async function BookMeetingTypePage({
   if (!meetingType) return shell(<BookingUnavailable reason="meeting" />);
 
   return shell(
-    <BookingSurface token={token} context={context} meetingType={meetingType} />
+    <BookingSurface
+      token={token}
+      context={context}
+      meetingType={meetingType}
+      attribution={attribution}
+    />
   );
 }

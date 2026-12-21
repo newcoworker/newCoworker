@@ -44,6 +44,11 @@ import {
 import type { BookingPageRow } from "@/lib/booking-page/db";
 import { pageLogoUrl, themeForBackground } from "@/lib/booking-page/branding";
 import {
+  resolveBookingLinkId,
+  sanitizeBookingLinkCode,
+  sanitizeBookingRef
+} from "@/lib/booking-page/attribution";
+import {
   mintBookingManageToken,
   parseBookingPageRef,
   parseBookingPageSlug
@@ -754,6 +759,14 @@ export type SubmitPublicBookingInput = {
   locale?: string | null;
   /** The meeting being booked (/book/<page>/<typeSlug>); null = the page itself. */
   meetingTypeSlug?: string | null;
+  /**
+   * Campaign attribution from the page URL (?ref= / ?utm_campaign=),
+   * already merged by the page. Unknown-typed on purpose: a malformed
+   * value sanitizes to null and never fails the booking.
+   */
+  bookingRef?: unknown;
+  /** Tracked SMS short code from ?l=, resolved against this business. */
+  bookingLinkCode?: unknown;
 };
 
 /**
@@ -1002,6 +1015,20 @@ async function submitResolvedBooking(
 ): Promise<SubmitPublicBookingResult> {
   const bookingSource =
     opts.origin === "dashboard" ? DASHBOARD_BOOKING_SOURCE : BOOKING_PAGE_SOURCE;
+  // Attribution belongs to the public page only: a dashboard booking has no
+  // campaign link, and an assistant booking never reaches this path, so
+  // both stamp null. Invalid values sanitize to null, never a refusal.
+  const bookingRef =
+    opts.origin === "booking_page" ? sanitizeBookingRef(input.bookingRef) : null;
+  const bookingLinkCode =
+    opts.origin === "booking_page" ? sanitizeBookingLinkCode(input.bookingLinkCode) : null;
+  let bookingLinkIdCache: string | null | undefined;
+  const bookingLinkId = async (): Promise<string | null> => {
+    if (bookingLinkIdCache === undefined) {
+      bookingLinkIdCache = await resolveBookingLinkId(context.businessId, bookingLinkCode);
+    }
+    return bookingLinkIdCache;
+  };
   const alertSurface = opts.origin === "dashboard" ? "dashboard" : "booking_page";
   const provenanceLine =
     opts.origin === "dashboard"
@@ -1154,7 +1181,9 @@ async function submitResolvedBooking(
         intakeAnswers: intakeLines.length > 0 ? intakeAnswers : null,
         meetingTypeId: meetingType?.id ?? null,
         bookingPageId: context.page.id,
-        bookingSource
+        bookingSource,
+        bookingRef,
+        bookingLinkId: await bookingLinkId()
       }
     ).catch((err: unknown) => {
       logger.warn("booking-page: attendee contact re-stamp failed", {
@@ -1357,7 +1386,9 @@ async function submitResolvedBooking(
           ? { visitorTimeZone: input.visitorTimeZone }
           : {}),
         ...(input.locale !== undefined ? { locale: input.locale } : {}),
-        meetingTypeSlug: meetingType?.slug ?? input.meetingTypeSlug ?? null
+        meetingTypeSlug: meetingType?.slug ?? input.meetingTypeSlug ?? null,
+        ...(bookingRef ? { bookingRef } : {}),
+        ...(bookingLinkCode ? { bookingLinkCode } : {})
       }
     });
     if (!checkout.ok) {
@@ -1635,7 +1666,9 @@ async function submitResolvedBooking(
       intakeAnswers: intakeLines.length > 0 ? intakeAnswers : null,
       meetingTypeId: meetingType?.id ?? null,
       bookingPageId: context.page.id,
-      bookingSource
+      bookingSource,
+      bookingRef,
+      bookingLinkId: await bookingLinkId()
     }
   )
     .then((stamped) => {

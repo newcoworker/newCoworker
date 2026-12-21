@@ -35,6 +35,10 @@ export type SquareBookingIntent = {
   visitorTimeZone?: string | null;
   locale?: string | null;
   meetingTypeSlug?: string | null;
+  /** Sanitized campaign attribution, carried through payment to the stamp. */
+  bookingRef?: string | null;
+  /** Tracked SMS short code (?l=), resolved to a link id at fulfillment. */
+  bookingLinkCode?: string | null;
 };
 
 export type SquarePaymentRow = {
@@ -97,6 +101,10 @@ export function parseSquareBookingIntent(value: unknown): SquareBookingIntent | 
       : {}),
     ...(typeof row.meetingTypeSlug === "string" || row.meetingTypeSlug === null
       ? { meetingTypeSlug: row.meetingTypeSlug as string | null }
+      : {}),
+    ...(typeof row.bookingRef === "string" ? { bookingRef: row.bookingRef } : {}),
+    ...(typeof row.bookingLinkCode === "string"
+      ? { bookingLinkCode: row.bookingLinkCode }
       : {})
   };
 }

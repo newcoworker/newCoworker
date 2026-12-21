@@ -86,6 +86,10 @@ type Props = {
    * carries the slug.
    */
   meetingTypeSlug?: string | null;
+  /** Sanitized campaign attribution from the page URL, sent on submit. */
+  bookingRef?: string | null;
+  /** Tracked SMS short code from ?l=, sent on submit for resolution. */
+  bookingLinkCode?: string | null;
   /**
    * Set when this meeting charges. canCollect is false when Square is not
    * connected, and the form explains that instead of booking for free.
@@ -160,6 +164,8 @@ export function PublicBookingPage({
   locale,
   intakeQuestions,
   meetingTypeSlug,
+  bookingRef = null,
+  bookingLinkCode = null,
   payment = null,
   strings
 }: Props) {
@@ -283,6 +289,8 @@ export function PublicBookingPage({
           startIso: selectedSlot.startIso,
           durationMinutes: duration,
           ...(meetingTypeSlug ? { meetingTypeSlug } : {}),
+          ...(bookingRef ? { bookingRef } : {}),
+          ...(bookingLinkCode ? { bookingLinkCode } : {}),
           name: form.name,
           phone: form.phone,
           email: form.email,
@@ -338,6 +346,8 @@ export function PublicBookingPage({
     locale,
     intake,
     meetingTypeSlug,
+    bookingRef,
+    bookingLinkCode,
     loadSlots
   ]);
 
