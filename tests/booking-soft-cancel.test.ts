@@ -198,5 +198,24 @@ describe("markBookingCancelledByEvent", () => {
       "booking-dedupe: by-event cancel mark threw",
       expect.objectContaining({ error: "reset" })
     );
+
+    vi.mocked(createSupabaseServiceClient).mockRejectedValueOnce("string boom");
+    await expect(markBookingCancelledByEvent(BIZ, "evt-1", "vagaro")).resolves.toBeUndefined();
+    expect(logger.warn).toHaveBeenCalledWith(
+      "booking-dedupe: by-event cancel mark threw",
+      expect.objectContaining({ error: "string boom" })
+    );
+  });
+
+  it("null data releases nothing, and cancelledBy is trimmed onto the stamp", async () => {
+    const calls = script([{ data: null, error: null }]);
+    await expect(
+      markBookingCancelledByEvent(BIZ, "evt-1", "dashboard", " ana@example.com ")
+    ).resolves.toBeUndefined();
+    expect(calls.find((c) => c.name === "update")?.args[0]).toMatchObject({
+      cancelled_source: "dashboard",
+      cancelled_by: "ana@example.com"
+    });
+    expect(calls.some((c) => c.table === "booking_resource_holds")).toBe(false);
   });
 });

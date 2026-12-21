@@ -725,6 +725,42 @@ describe("booking CSV exports", () => {
     expect(bookingLinksCsv(view)).toContain("manual,1,0,1,0");
     expect(promoTagsCsv(view)).toContain("vip,1,1,0,1,0");
   });
+
+  it("bookings, booking_links, promo_tags without the clipped note", () => {
+    const view = buildBookingAnalytics(inputs({ rows: [row()] }));
+    expect(view.clipped).toBe(false);
+    expect(bookingsCsv(view)).toContain("page,Spring Page,1,0,0,0,0");
+    expect(bookingLinksCsv(view)).toContain("flow_or_source,sent");
+    expect(promoTagsCsv(view)).toContain("tag,bookings");
+    for (const csv of [bookingsCsv(view), bookingLinksCsv(view), promoTagsCsv(view)]) {
+      expect(csv).not.toContain("most recent activity only");
+    }
+  });
+
+  it("matches a contact by the stamped attendee email, trimmed and lowercased", () => {
+    const view = buildBookingAnalytics(
+      inputs({
+        rows: [
+          row({
+            attendee_key: "phone:+14805550999",
+            attendee_email: " Liz@Example.com ",
+            attendance_status: "attended"
+          })
+        ],
+        contacts: [
+          {
+            customer_e164: "+14805550111",
+            alias_e164s: [],
+            email: "liz@example.com",
+            tags: ["vip"]
+          }
+        ]
+      })
+    );
+    expect(view.byTag).toEqual([
+      { tag: "vip", bookings: 1, attended: 1, cancelled: 0, distinctContacts: 1, purchases: 0 }
+    ]);
+  });
 });
 
 describe("attribution sanitizers", () => {

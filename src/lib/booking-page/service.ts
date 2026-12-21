@@ -1022,13 +1022,10 @@ async function submitResolvedBooking(
     opts.origin === "booking_page" ? sanitizeBookingRef(input.bookingRef) : null;
   const bookingLinkCode =
     opts.origin === "booking_page" ? sanitizeBookingLinkCode(input.bookingLinkCode) : null;
-  let bookingLinkIdCache: string | null | undefined;
-  const bookingLinkId = async (): Promise<string | null> => {
-    if (bookingLinkIdCache === undefined) {
-      bookingLinkIdCache = await resolveBookingLinkId(context.businessId, bookingLinkCode);
-    }
-    return bookingLinkIdCache;
-  };
+  // Resolved lazily at the stamp site; each submit path stamps once, so
+  // there is nothing to memoize.
+  const bookingLinkId = (): Promise<string | null> =>
+    resolveBookingLinkId(context.businessId, bookingLinkCode);
   const alertSurface = opts.origin === "dashboard" ? "dashboard" : "booking_page";
   const provenanceLine =
     opts.origin === "dashboard"

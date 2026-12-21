@@ -334,6 +334,17 @@ describe("square payments", () => {
     expect(parseSquareBookingIntent({ ...INTENT, visitorTimeZone: 1, locale: 1 })).not.toHaveProperty(
       "visitorTimeZone"
     );
+    // Campaign attribution rides the intent so fulfillment can stamp it.
+    expect(
+      parseSquareBookingIntent({
+        ...INTENT,
+        bookingRef: "spring-promo",
+        bookingLinkCode: "abc123"
+      })
+    ).toMatchObject({ bookingRef: "spring-promo", bookingLinkCode: "abc123" });
+    expect(
+      parseSquareBookingIntent({ ...INTENT, bookingRef: 1, bookingLinkCode: 1 })
+    ).not.toHaveProperty("bookingRef");
   });
 
   it("inserts a checkout and reuses the open row on a slot collision", async () => {

@@ -1094,6 +1094,43 @@ describe("cancelCalendarAppointment", () => {
     });
   });
 
+  it("capacity rollback hard-deletes the ledger row instead of soft-cancelling", async () => {
+    // Provider-mode claim path.
+    vi.mocked(resolveCalendarConnection).mockResolvedValue(CALDAV_CONN);
+    vi.mocked(findUpcomingBookingClaim).mockResolvedValue(CLAIM);
+    vi.mocked(cancelCaldavAppointment).mockResolvedValue({ ok: true, data: {} } as never);
+    expect(
+      (await cancelCalendarAppointment(BIZ, { ...CANCEL_ARGS, hardDeleteLedger: true })).ok
+    ).toBe(true);
+    expect(vi.mocked(deleteBookingClaim)).toHaveBeenCalledWith("claim-1");
+    expect(vi.mocked(markBookingCancelled)).not.toHaveBeenCalled();
+
+    // Workspace path with a ledger claim.
+    vi.mocked(resolveCalendarConnection).mockResolvedValue(GOOGLE_CONN);
+    vi.mocked(findUpcomingBookingClaim).mockResolvedValue(CLAIM);
+    vi.mocked(workspaceProxyForBusiness).mockResolvedValue({ data: {} } as never);
+    expect(
+      (await cancelCalendarAppointment(BIZ, { ...CANCEL_ARGS, hardDeleteLedger: true })).ok
+    ).toBe(true);
+    expect(vi.mocked(deleteBookingClaim)).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(markBookingCancelled)).not.toHaveBeenCalled();
+
+    // Workspace provider-search hit with no claim under our key: every row
+    // for the event goes, by event id.
+    vi.mocked(resolveCalendarConnection).mockResolvedValue(MS_CONN);
+    vi.mocked(findUpcomingBookingClaim).mockResolvedValue(null);
+    vi.mocked(workspaceProxyForBusiness)
+      .mockResolvedValueOnce({
+        data: { value: [{ id: "evt-search", bodyPreview: `Phone: ${PHONE}` }] }
+      } as never)
+      .mockResolvedValueOnce({ data: {} } as never);
+    expect(
+      (await cancelCalendarAppointment(BIZ, { ...CANCEL_ARGS, hardDeleteLedger: true })).ok
+    ).toBe(true);
+    expect(vi.mocked(deleteBookingClaimsByEvent)).toHaveBeenCalledWith(BIZ, "evt-search");
+    expect(vi.mocked(markBookingCancelledByEvent)).not.toHaveBeenCalled();
+  });
+
   it("maps unexpected throws (Error and non-Error) to calendar_cancel_failed", async () => {
     vi.mocked(resolveCalendarConnection).mockRejectedValue(new Error("resolver down"));
     expect((await cancelCalendarAppointment(BIZ, CANCEL_ARGS)).detail).toBe(
@@ -2229,6 +2266,31 @@ describe("written calendar copies follow the primary change", () => {
     expect(syncWrittenCalendarsForEvent).toHaveBeenCalledWith(BIZ, "evt-search", { kind: "cancel" });
     expect(vi.mocked(syncWrittenCalendarsForEvent).mock.invocationCallOrder[0]).toBeLessThan(
       vi.mocked(markBookingCancelledByEvent).mock.invocationCallOrder[0]
+    );
+  });
+
+  it("hard-delete rollback parks failed copies and leaves the claim on an unread ledger", async () => {
+    vi.mocked(resolveCalendarConnection).mockResolvedValue(CALDAV_CONN);
+    vi.mocked(findUpcomingBookingClaim).mockResolvedValue(CLAIM);
+    const canceled = { ok: true, data: { eventId: "evt-1", provider: "caldav", canceled: true } };
+    vi.mocked(cancelCaldavAppointment).mockResolvedValue(canceled as never);
+    const rollback = { ...CANCEL_ARGS, hardDeleteLedger: true };
+
+    // A copy that failed to delete parks instead of orphaning on a
+    // hard-deleted claim.
+    vi.mocked(syncWrittenCalendarsForEvent).mockResolvedValueOnce(KEPT);
+    expect(await cancelCalendarAppointment(BIZ, rollback)).toBe(canceled);
+    expect(parkFailedCopyRows).toHaveBeenCalledWith(BIZ, "evt-1", KEPT);
+    expect(deleteBookingClaim).not.toHaveBeenCalled();
+
+    // An unread copy ledger is not "no copies": the claim stays.
+    vi.mocked(syncWrittenCalendarsForEvent).mockResolvedValueOnce(null);
+    expect(await cancelCalendarAppointment(BIZ, rollback)).toBe(canceled);
+    expect(deleteBookingClaim).not.toHaveBeenCalled();
+    expect(parkFailedCopyRows).toHaveBeenCalledTimes(1);
+    expect(logger.warn).toHaveBeenCalledWith(
+      "written calendar copy: ledger unread, leaving the claim",
+      { businessId: BIZ, eventId: "evt-1" }
     );
   });
 });
