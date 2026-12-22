@@ -51,7 +51,8 @@ describe("selectedContactsCsv", () => {
         last_channel: "sms",
         last_interaction_at: "2026-08-01T12:00:00Z",
         total_interactions: "4",
-        created_at: "2026-07-01T12:00:00Z"
+        created_at: "2026-07-01T12:00:00Z",
+        birthday: ""
       }
     ]);
   });
@@ -98,5 +99,17 @@ describe("selectedContactsCsv", () => {
     if (!parsed.ok) throw new Error(parsed.error);
     expect(parsed.rows[0].name).toBe("Doe, Jane");
     expect(parsed.rows[0].tags).toBe("");
+  });
+});
+
+describe("selectedContactsCsv birthday column", () => {
+  it("carries the birthday when the row has one, blank when it does not", () => {
+    const parsed = parseCsv(
+      selectedContactsCsv([row({ birthday: "1990-03-05" }), row({ e164: "+15550002222" })])
+    );
+    if (!parsed.ok) throw new Error(parsed.error);
+    expect(parsed.headers[parsed.headers.length - 1]).toBe("birthday");
+    expect(parsed.rows[0].birthday).toBe("1990-03-05");
+    expect(parsed.rows[1].birthday).toBe("");
   });
 });

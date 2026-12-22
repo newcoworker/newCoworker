@@ -14,6 +14,8 @@ type ImportSummary = {
   updated: number;
   skipped: number;
   errors: { row: number; message: string }[];
+  /** Non-fatal: the row applied, one field (a bad birthday) did not. */
+  warnings?: { row: number; message: string }[];
   /** Rows merged into an existing contact by email (subset of updated). */
   merged?: number;
   /** Rows whose email matched a contact with a different real phone. */
@@ -225,6 +227,15 @@ export function CsvImportExport({ businessId }: Props) {
                     ))}
                   </ul>
                 )}
+                {result.summary.warnings && result.summary.warnings.length > 0 && (
+                  <ul className="mt-2 space-y-1 max-h-40 overflow-y-auto">
+                    {result.summary.warnings.map((warn, i) => (
+                      <li key={i} className="text-[11px] text-amber-200">
+                        Row {warn.row}: {warn.message} The rest of the row was imported.
+                      </li>
+                    ))}
+                  </ul>
+                )}
                 {result.summary.errors.length > 0 && (
                   <ul className="mt-2 space-y-1 max-h-40 overflow-y-auto">
                     {result.summary.errors.map((err, i) => (
@@ -245,7 +256,9 @@ export function CsvImportExport({ businessId }: Props) {
         leave the current value untouched) and new numbers are created. A row whose email matches
         an email-only contact merges onto that phone instead of creating a duplicate. A row whose
         email matches a contact that already has a different phone is held for review instead of
-        being folded in: the imported number is flagged on that contact and never added. Download
+        being folded in: the imported number is flagged on that contact and never added. Contacts
+        may carry a birthday column (YYYY-MM-DD, or month/day only like 03/05); a birthday that
+        does not parse is reported as a warning and the rest of the row still imports. Download
         a template to see the expected columns; files are capped at 2,000 rows.
       </p>
     </div>

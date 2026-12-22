@@ -59,6 +59,7 @@ import {
   emailContactKey
 } from "../../../supabase/functions/_shared/contact_key";
 import { isPlausibleEmail } from "../../../supabase/functions/_shared/email_shape";
+import { parseBirthdayInput } from "../../../supabase/functions/_shared/birthday_input";
 import { parseCsv, serializeCsv } from "./csv";
 import { CONTACTS_EXPORT_HEADERS } from "./contacts-export-shape";
 
@@ -84,6 +85,12 @@ export type CsvImportSummary = {
   emailChanged: number;
   /** One entry per email-changed row. */
   emailChanges: EmailChangeDetail[];
+  /**
+   * Non-fatal per-row problems: the row WAS applied, one field was not.
+   * Today that is a birthday cell that did not parse (the stored birthday
+   * is left unchanged); the row is counted created/updated, never skipped.
+   */
+  warnings: CsvImportError[];
 };
 
 // Column contract shared with the client-side selected-rows export; the
@@ -93,7 +100,7 @@ export { CONTACTS_EXPORT_HEADERS };
 
 const CONTACT_COLUMNS =
   "id,customer_e164,display_name,type,email,sms_reply_mode,pinned_md,tags," +
-  "alias_e164s,last_channel,last_interaction_at,total_interaction_count,created_at";
+  "alias_e164s,last_channel,last_interaction_at,total_interaction_count,created_at,birthday";
 
 type ExportRow = Pick<
   CustomerMemoryRow,
@@ -110,6 +117,7 @@ type ExportRow = Pick<
   | "last_interaction_at"
   | "total_interaction_count"
   | "created_at"
+  | "birthday"
 >;
 
 const EXPORT_PAGE_SIZE = 1000;
@@ -147,7 +155,9 @@ export async function exportContactsCsv(
       r.last_channel ?? "",
       r.last_interaction_at ?? "",
       r.total_interaction_count,
-      r.created_at
+      r.created_at,
+      // DATE column: PostgREST hands back YYYY-MM-DD, blank when unset.
+      r.birthday ? r.birthday.slice(0, 10) : ""
     ])
   ]);
 }
@@ -159,7 +169,7 @@ export async function exportContactsCsv(
  */
 export function contactsCsvTemplate(): string {
   return serializeCsv([
-    ["phone", "name", "type", "email", "sms_reply_mode", "pinned_notes", "tags"],
+    ["phone", "name", "type", "email", "sms_reply_mode", "pinned_notes", "tags", "birthday"],
     [
       "+16025550121",
       "Jane Doe",
@@ -167,9 +177,10 @@ export function contactsCsvTemplate(): string {
       "jane@example.com",
       "auto",
       "Prefers texts over calls",
-      "Member, VIP"
+      "Member, VIP",
+      "1990-03-05"
     ],
-    ["", "Sam Okoye", "customer", "sam@example.com", "auto", "Email only, no number yet", ""]
+    ["", "Sam Okoye", "customer", "sam@example.com", "auto", "Email only, no number yet", "", "03/05"]
   ]);
 }
 
@@ -192,7 +203,8 @@ export async function importContactsCsv(
     mismatched: 0,
     mismatches: [],
     emailChanged: 0,
-    emailChanges: []
+    emailChanges: [],
+    warnings: []
   };
   const parsed = parseCsv(csvText);
   if (!parsed.ok) {
@@ -228,6 +240,28 @@ export async function importContactsCsv(
     // Present and non-blank: merge these tags in (never remove).
     const tagCell = parsed.headers.includes("tags") ? row.tags : "";
     const importedTags = tagCell ? normalizeContactTags(tagCell.split(",")) : [];
+    // Birthday under its own name or a common alias. First non-blank wins.
+    // A bad value is NON-FATAL (see warnings): the row still applies and
+    // the stored birthday is left unchanged, because one mistyped date in
+    // a 2,000-row file must not drop the whole contact.
+    const birthdayCell = ["birthday", "birth_date", "birthdate", "dob", "date_of_birth"]
+      .map((h) => (row[h] ?? "").trim())
+      .find((v) => v.length > 0);
+    let birthday: string | null = null;
+    let birthdayWarning: string | null = null;
+    if (birthdayCell) {
+      const parsedBirthday = parseBirthdayInput(birthdayCell);
+      if (parsedBirthday.ok) {
+        birthday = parsedBirthday.iso;
+      } else {
+        // Held until the row actually applies below: a row skipped for a
+        // bad phone must not also report a birthday warning.
+        birthdayWarning =
+          parsedBirthday.reason === "future"
+            ? `birthday: "${birthdayCell}" is in the future, so it was not saved.`
+            : `birthday: "${birthdayCell}" is not a valid date, so it was not saved.`;
+      }
+    }
 
     // Address validation runs FIRST because the address can be the row's
     // identity, not just one of its fields.
@@ -288,7 +322,8 @@ export async function importContactsCsv(
         ...(rowEmail ? { email: rowEmail } : {}),
         ...(type ? { type: type as ContactType } : {}),
         ...(replyMode ? { sms_reply_mode: replyMode as SmsReplyMode } : {}),
-        ...(pinned ? { pinned_md: pinned } : {})
+        ...(pinned ? { pinned_md: pinned } : {}),
+        ...(birthday ? { birthday } : {})
       };
 
       // The alias-aware update / email-fold / create decision lives in the
@@ -307,11 +342,16 @@ export async function importContactsCsv(
           ...(type ? { type: type as ContactType } : {}),
           ...(replyMode ? { sms_reply_mode: replyMode as SmsReplyMode } : {}),
           pinned_md: pinned || null,
+          ...(birthday ? { birthday } : {}),
           ...(importedTags.length > 0 ? { tags: importedTags } : {})
         },
         declaredType: type,
         readColumns: importedTags.length > 0 ? ["tags", "email"] : ["email"]
       });
+
+      if (birthdayWarning) {
+        summary.warnings.push({ row: fileRow, message: birthdayWarning });
+      }
 
       // Events and flow enrollments address the ESTABLISHED number on a
       // phone mismatch, never the imported one: the imported number is

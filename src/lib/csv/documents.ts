@@ -225,7 +225,8 @@ export async function importDocumentsCsv(
     mismatched: 0,
     mismatches: [],
     emailChanged: 0,
-    emailChanges: []
+    emailChanges: [],
+    warnings: []
   };
   const parsed = parseCsv(csvText);
   if (!parsed.ok) {
