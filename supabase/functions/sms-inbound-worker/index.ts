@@ -1406,20 +1406,28 @@ async function runSuppressedSmsBackstopSweep(
     candidate: SuppressedSmsCandidate
   ): Promise<SuppressedSmsEvidence> => {
     const runIds = candidate.suppressingRunIds ?? [];
-    let runStatuses: string[] = [];
+    let runs: SuppressedSmsEvidence["runs"] = [];
     let leadReplied = false;
     let teamAlerted = false;
 
     if (runIds.length > 0) {
-      const { data: runs, error: runsErr } = await supabase
+      // ai_flow_runs stays central under residency (engine table), so no
+      // box routing here. earliest_claim_at is the scheduled resume of a
+      // queued run parked by sleep or quiet hours; the backstop waits
+      // out a future park instead of paging the owner at the max wait.
+      const { data: runRows, error: runsErr } = await supabase
         .from("ai_flow_runs")
-        .select("status")
+        .select("status, earliest_claim_at")
         .eq("business_id", candidate.businessId)
         .in("id", runIds);
       if (runsErr) throw new Error(`backstop run lookup: ${runsErr.message}`);
-      runStatuses = ((runs ?? []) as Array<{ status?: unknown }>).map((r) =>
-        typeof r.status === "string" ? r.status : ""
-      );
+      runs = (
+        (runRows ?? []) as Array<{ status?: unknown; earliest_claim_at?: unknown }>
+      ).map((r) => ({
+        status: typeof r.status === "string" ? r.status : "",
+        earliestClaimAt:
+          typeof r.earliest_claim_at === "string" ? r.earliest_claim_at : null
+      }));
 
       // Owning-run sends: to the lead is a reply, to anyone else is an
       // agent offer or owner notify, which is the team being routed.
@@ -1515,7 +1523,7 @@ async function runSuppressedSmsBackstopSweep(
       if (((byJob ?? []) as unknown[]).length > 0) teamAlerted = true;
     }
 
-    return { leadReplied, teamAlerted, runStatuses };
+    return { leadReplied, teamAlerted, runs };
   };
 
   return sweepSuppressedSmsBackstop({
