@@ -586,7 +586,7 @@ describe("createCustomerMemory", () => {
     });
     await createCustomerMemory(
       BIZ,
-      { customerE164: CUSTOMER, displayName: "Lead Source", type: "company" },
+      { customerE164: CUSTOMER, displayName: "Lead Source", type: "company", birthday: "1990-03-05" },
       client
     );
     const insert = fromCalls[0]!.calls.find((c) => c.name === "insert")?.args[0] as Record<
@@ -594,6 +594,7 @@ describe("createCustomerMemory", () => {
       unknown
     >;
     expect(insert.type).toBe("company");
+    expect(insert.birthday).toBe("1990-03-05");
   });
 
   it("trims fields and coerces blank/omitted optionals to null", async () => {
@@ -1759,7 +1760,12 @@ describe("ensureEmailContact", () => {
       { data: created, error: null } // createCustomerMemory insert
     ]);
 
-    const result = await ensureEmailContact(BIZ, "  Redacted20@Example.com ", { displayName: "Val" }, client);
+    const result = await ensureEmailContact(
+      BIZ,
+      "  Redacted20@Example.com ",
+      { displayName: "Val", birthday: "1600-03-05" },
+      client
+    );
     expect(result).toEqual({ row: created, created: true });
 
     const insert = fromCalls[1]!.calls.find((c) => c.name === "insert")?.args[0] as Record<
@@ -1771,6 +1777,7 @@ describe("ensureEmailContact", () => {
     expect(insert.customer_e164).toBe(EMAIL_KEY);
     expect(insert.email).toBe(ADDRESS);
     expect(insert.display_name).toBe("Val");
+    expect(insert.birthday).toBe("1600-03-05");
   });
 
   it("stamps an origin tag on the newly created row only", async () => {
