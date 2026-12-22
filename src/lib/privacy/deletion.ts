@@ -1478,6 +1478,45 @@ export async function deleteEndUserData(
     results.push({ table: "square_booking_payments", central, box: null });
   }
 
+  // ── square_payments (synced Square ledger: REDACT, never delete) ───────
+  // The row is the merchant's revenue record, so amounts stay; the buyer
+  // identity goes. buyer_redacted stops the hourly sync (and payment
+  // webhooks) from re-populating email/phone/customer from Square.
+  {
+    const redaction = {
+      buyer_email: null,
+      buyer_phone: null,
+      customer_id: null,
+      buyer_redacted: true
+    };
+    let central = 0;
+    if (linkedNumbers.size > 0) {
+      const { data, error } = await db
+        .from("square_payments")
+        .update(redaction)
+        .eq("business_id", businessId)
+        .in("buyer_phone", [...linkedNumbers])
+        .select("id");
+      if (error) {
+        throw new EndUserDeletionError(`square_payments (phone): ${error.message}`);
+      }
+      central += count(data);
+    }
+    for (const em of linkedEmails) {
+      const { data, error } = await db
+        .from("square_payments")
+        .update(redaction)
+        .eq("business_id", businessId)
+        .ilike("buyer_email", escapeLikeLiteral(em))
+        .select("id");
+      if (error) {
+        throw new EndUserDeletionError(`square_payments (email): ${error.message}`);
+      }
+      central += count(data);
+    }
+    results.push({ table: "square_payments", central, box: null });
+  }
+
   // ── email_coworker_threads (AI mailbox thread map) ──────────────────────
   // One row per correspondent thread; the row exists to describe the
   // correspondent, so it is deleted outright. email_coworker_seen is a

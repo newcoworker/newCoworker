@@ -38,6 +38,9 @@ create table public.square_payments (
   customer_id text,
   buyer_email text,
   buyer_phone text,
+  -- Set by privacy erasure: buyer identity is stripped and the sync
+  -- must not re-populate it from Square on the next listing.
+  buyer_redacted boolean not null default false,
   booking_payment_id uuid,
   created_at_square timestamptz not null,
   updated_at_square timestamptz,

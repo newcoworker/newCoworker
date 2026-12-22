@@ -86,13 +86,14 @@ export async function upsertSquarePayments(
   const existing = new Map<string, {
     buyer_email: string | null;
     buyer_phone: string | null;
+    buyer_redacted: boolean;
     booking_payment_id: string | null;
   }>();
   const paymentIds = payments.map((p) => p.id);
   for (let i = 0; i < paymentIds.length; i += CHUNK) {
     const { data, error } = await db
       .from("square_payments")
-      .select("square_payment_id,buyer_email,buyer_phone,booking_payment_id")
+      .select("square_payment_id,buyer_email,buyer_phone,buyer_redacted,booking_payment_id")
       .eq("business_id", businessId)
       .in("square_payment_id", paymentIds.slice(i, i + CHUNK));
     if (error) throw new Error(`upsertSquarePayments existing: ${error.message}`);
@@ -100,6 +101,7 @@ export async function upsertSquarePayments(
       square_payment_id: string;
       buyer_email: string | null;
       buyer_phone: string | null;
+      buyer_redacted: boolean;
       booking_payment_id: string | null;
     }> | null) ?? []) {
       existing.set(row.square_payment_id, row);
@@ -112,6 +114,7 @@ export async function upsertSquarePayments(
       (payment.orderId ? matches.get(`ord:${payment.orderId}`) : undefined) ??
       existing.get(payment.id)?.booking_payment_id ??
       null;
+    const redacted = existing.get(payment.id)?.buyer_redacted ?? false;
     return {
       business_id: businessId,
       square_payment_id: payment.id,
@@ -123,9 +126,14 @@ export async function upsertSquarePayments(
       tip_cents: payment.tipCents,
       refunded_cents: payment.refundedCents,
       currency: payment.currency,
-      customer_id: payment.customerId,
-      buyer_email: payment.buyerEmail ?? existing.get(payment.id)?.buyer_email ?? null,
-      buyer_phone: payment.buyerPhone ?? existing.get(payment.id)?.buyer_phone ?? null,
+      customer_id: redacted ? null : payment.customerId,
+      buyer_email: redacted
+        ? null
+        : (payment.buyerEmail ?? existing.get(payment.id)?.buyer_email ?? null),
+      buyer_phone: redacted
+        ? null
+        : (payment.buyerPhone ?? existing.get(payment.id)?.buyer_phone ?? null),
+      buyer_redacted: redacted,
       booking_payment_id: bookingPaymentId,
       created_at_square: payment.createdAt,
       updated_at_square: payment.updatedAt,

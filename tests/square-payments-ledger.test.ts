@@ -330,6 +330,7 @@ describe("upsertSquarePayments", () => {
             square_payment_id: "PAY1",
             buyer_email: "liz@example.com",
             buyer_phone: "+14805550100",
+            buyer_redacted: false,
             booking_payment_id: "chk-9"
           }
         ],
@@ -343,6 +344,43 @@ describe("upsertSquarePayments", () => {
       buyer_email: "liz@example.com",
       buyer_phone: "+14805550100",
       booking_payment_id: "chk-9"
+    });
+  });
+
+  it("never re-populates a redacted buyer identity", async () => {
+    const db = mockDb([
+      { data: [], error: null },
+      { data: [], error: null },
+      {
+        data: [
+          {
+            square_payment_id: "PAY1",
+            buyer_email: null,
+            buyer_phone: null,
+            buyer_redacted: true,
+            booking_payment_id: null
+          }
+        ],
+        error: null
+      },
+      { data: null, error: null }
+    ]);
+    await upsertSquarePayments(
+      BIZ,
+      [
+        {
+          ...record({ customerId: "C1", buyerEmail: "liz@example.com" }),
+          buyerPhone: "+14805550100"
+        }
+      ],
+      db as never
+    );
+    const row = (db.chains[3].upsert.mock.calls[0][0] as Array<Record<string, unknown>>)[0];
+    expect(row).toMatchObject({
+      buyer_email: null,
+      buyer_phone: null,
+      customer_id: null,
+      buyer_redacted: true
     });
   });
 
