@@ -108,7 +108,8 @@ const DASHBOARD_NAME_MAP: Record<string, string[] | null> = {
   update_business_profile: null,
   update_business_knowledge: null,
   manage_coworker_tools: null,
-  manage_meetings: null
+  manage_meetings: null,
+  manage_marketing: null
 };
 
 const WEBCHAT_CANONICAL = [

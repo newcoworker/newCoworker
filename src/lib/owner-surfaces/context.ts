@@ -59,7 +59,8 @@ export const OWNER_SURFACE_SETTING_KEYS = [
   "update_business_profile",
   "update_business_knowledge",
   "manage_coworker_tools",
-  "manage_meetings"
+  "manage_meetings",
+  "manage_marketing"
 ] as const;
 
 export type OwnerSurfaceContext = {
@@ -226,7 +227,8 @@ export async function loadOwnerSurfaceContext(
             update_business_profile: states.update_business_profile,
             update_business_knowledge: states.update_business_knowledge,
             manage_coworker_tools: states.manage_coworker_tools,
-            manage_meetings: states.manage_meetings
+            manage_meetings: states.manage_meetings,
+            manage_marketing: states.manage_marketing
           },
           "owner"
         )

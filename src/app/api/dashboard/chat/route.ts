@@ -160,6 +160,7 @@ import { captureOwnerRuleInline } from "@/lib/dashboard-chat/memory-capture";
 import { scheduleCaptureOwnerRuleInline } from "@/lib/dashboard-chat/schedule-memory-capture";
 import {
   buildMcpBridgeExtraTools,
+  mcpBridgeDeclaresMarketingTools,
   mcpBridgeDeclaresMeetingTools,
   mcpBridgeToolsPreamble
 } from "@/lib/dashboard-chat/mcp-bridge";
@@ -852,7 +853,8 @@ export async function handleDashboardChatPost(
       "update_business_profile",
       "update_business_knowledge",
       "manage_coworker_tools",
-      "manage_meetings"
+      "manage_meetings",
+      "manage_marketing"
     ] as const);
     const emailToolEnabled = toolStates.send_email;
     const knowledgeToolEnabled = toolStates.business_knowledge_lookup;
@@ -1034,7 +1036,8 @@ export async function handleDashboardChatPost(
         update_business_profile: toolStates.update_business_profile,
         update_business_knowledge: toolStates.update_business_knowledge,
         manage_coworker_tools: toolStates.manage_coworker_tools,
-        manage_meetings: toolStates.manage_meetings
+        manage_meetings: toolStates.manage_meetings,
+        manage_marketing: toolStates.manage_marketing
       },
       callerRole
     );
@@ -1243,7 +1246,7 @@ export async function handleDashboardChatPost(
         // are actually declared this turn. Dashboard chat declares the
         // creation tools, so the ladder may advertise create_aiflow.
         bridgePreamble: bridgeExtraTools
-          ? mcpBridgeToolsPreamble({ creationToolsDeclared: true, meetingToolsDeclared: mcpBridgeDeclaresMeetingTools(bridgeExtraTools) }) // pragma: allowlist secret
+          ? mcpBridgeToolsPreamble({ creationToolsDeclared: true, meetingToolsDeclared: mcpBridgeDeclaresMeetingTools(bridgeExtraTools), marketingToolsDeclared: mcpBridgeDeclaresMarketingTools(bridgeExtraTools) }) // pragma: allowlist secret
           : null
       });
       let coworkerDid: string | null = null;
