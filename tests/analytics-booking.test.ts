@@ -685,6 +685,53 @@ describe("getBookingAnalytics", () => {
     expect(calls.some((c) => c.table === "contacts" && c.method === "in")).toBe(false);
   });
 
+  it("central contact batches keep the full limit so merged dupes cannot crowd out new contacts", async () => {
+    const rows = Array.from({ length: 201 }, (_, i) =>
+      row({
+        id: `r${i}`,
+        event_id: `e${i}`,
+        attendee_key: `phone:+1480555${String(i).padStart(4, "0")}`,
+        attendee_email: null,
+        booking_link_id: null
+      })
+    );
+    // First phone batch nearly fills the scan limit; the second batch
+    // returns an already-merged contact alongside the new one. A
+    // remaining-size limit (5000 - 4999 = 1) would let the duplicate
+    // consume the slot and silently drop the new contact.
+    const filler = Array.from({ length: 4999 }, (_, i) => ({
+      customer_e164: `+1999555${String(i).padStart(4, "0")}`,
+      alias_e164s: [],
+      email: null,
+      tags: []
+    }));
+    const late = {
+      customer_e164: "+14805550200",
+      alias_e164s: [],
+      email: null,
+      tags: ["late"]
+    };
+    const { db, calls } = fetcherDb({
+      calendar_booking_dedupe: [
+        { data: rows, error: null },
+        { data: [], error: null }
+      ],
+      sms_links: [{ data: [], error: null }],
+      contacts: [
+        { data: filler, error: null },
+        { data: [filler[0], late], error: null }
+      ]
+    });
+    const view = await getBookingAnalytics(BIZ, { client: db, now: NOW });
+    expect(view.byTag).toEqual([
+      { tag: "late", bookings: 1, attended: 0, cancelled: 0, distinctContacts: 1, purchases: 0 }
+    ]);
+    const limits = calls
+      .filter((c) => c.table === "contacts" && c.method === "limit")
+      .map((c) => c.args[0]);
+    expect(limits).toEqual([5000, 5000]);
+  });
+
   it("central email contact failure throws with label; null payload reads empty", async () => {
     const emailRow = {
       calendar_booking_dedupe: [

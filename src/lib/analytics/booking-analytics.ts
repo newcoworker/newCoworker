@@ -673,7 +673,7 @@ async function fetchBookingContacts(
       .select(CONTACT_COLUMNS.join(", "))
       .eq("business_id", businessId)
       .or(`customer_e164.in.(${list}),alias_e164s.ov.{${list}}`)
-      .limit(limit - merged.size);
+      .limit(limit);
     if (error) throw new Error(`getBookingAnalytics contacts: ${error.message}`);
     for (const row of (data as unknown as BookingContactRow[] | null) ?? []) {
       merged.set(row.customer_e164, row);
@@ -686,11 +686,11 @@ async function fetchBookingContacts(
       .select(CONTACT_COLUMNS.join(", "))
       .eq("business_id", businessId)
       .in("email", batch)
-      .limit(limit - merged.size);
+      .limit(limit);
     if (error) throw new Error(`getBookingAnalytics contacts: ${error.message}`);
     for (const row of (data as unknown as BookingContactRow[] | null) ?? []) {
       merged.set(row.customer_e164, row);
     }
   }
-  return [...merged.values()];
+  return [...merged.values()].slice(0, limit);
 }
