@@ -527,6 +527,8 @@ describe("deleteEndUserData, central-only tenants", () => {
     ["square_booking_payments#1", /square_booking_payments \(email\): boom/, { email: EMAIL }],
     ["square_payments#1", /square_payments \(phone\): boom/, { e164: E164 }],
     ["square_payments#1", /square_payments \(email\): boom/, { email: EMAIL }],
+    ["square_payments#2", /square_payments \(phone\): boom/, { e164: E164 }],
+    ["square_payments#2", /square_payments \(email\): boom/, { email: EMAIL }],
     ["email_coworker_threads", /email_coworker_threads: boom/, { email: EMAIL }],
     ["email_campaign_recipients", /email_campaign_recipients: boom/, { email: EMAIL }],
     ["outreach_prospects#1", /outreach_prospects \(email\): boom/, { email: EMAIL }],
@@ -563,7 +565,7 @@ describe("deleteEndUserData, central-only tenants", () => {
         data: [{ customer_id: "cust-ledger" }, { customer_id: null }, { customer_id: 7 }],
         error: null
       },
-      "square_payments#2": { data: [{ customer_id: "cust-ledger" }], error: null },
+      "square_payments#2": { data: null, error: null },
       // Redactions: phone, email, then customer-id pass.
       "square_payments#3": { data: [{ id: "p1" }], error: null },
       "square_payments#4": { data: [{ id: "p2" }], error: null },

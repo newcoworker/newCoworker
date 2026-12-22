@@ -24,7 +24,8 @@ vi.mock("@/lib/db/square-payments", () => ({
   findSquarePaymentForWebhook: vi.fn()
 }));
 vi.mock("@/lib/db/square-payment-ledger", () => ({
-  upsertSquarePayments: vi.fn(async () => 1)
+  upsertSquarePayments: vi.fn(async () => 1),
+  listSquarePaymentOwnerBusinessIds: vi.fn(async () => [])
 }));
 vi.mock("@/lib/square/api", () => ({
   getSquarePayment: vi.fn(),

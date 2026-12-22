@@ -551,6 +551,19 @@ describe("syncSquarePaymentsForConnection", () => {
     );
   });
 
+  it("a sole locationless connection ingests every location", async () => {
+    const c = conn({ locationId: "" });
+    vi.mocked(listSquarePaymentsPage).mockResolvedValueOnce({
+      payments: [payment({ id: "A", locationId: "LOC" }), payment({ id: "B", locationId: null })],
+      cursor: null,
+      conn: c
+    });
+    vi.mocked(upsertSquarePayments).mockResolvedValueOnce(2);
+    const result = await syncSquarePaymentsForConnection(c, { now: NOW });
+    expect(result.payments).toBe(2);
+    expect(filterSquarePaymentsToCheckoutMatches).not.toHaveBeenCalled();
+  });
+
   it("skips the backlog entirely when the listing spent the budget", async () => {
     const c = conn();
     const many = Array.from({ length: 105 }, (_, i) =>
@@ -917,6 +930,25 @@ describe("webhook ledger writes", () => {
     await expect(processSquareWebhook(paymentEvent(FULL_PAYMENT))).resolves.toBe("retry");
   });
 
+  it("sole connection refund refreshes its ledger row", async () => {
+    vi.mocked(findSquarePaymentForWebhook).mockResolvedValueOnce(null);
+    vi.mocked(listSquareConnectionsByMerchant).mockResolvedValueOnce([conn()]);
+    vi.mocked(getSquarePayment).mockResolvedValueOnce({
+      payment: payment({ refundedCents: 10000 }),
+      conn: conn()
+    });
+    await expect(
+      processSquareWebhook({
+        type: "refund.updated",
+        merchant_id: "M1",
+        data: { object: { refund: { payment_id: "PAY1", status: "COMPLETED" } } }
+      })
+    ).resolves.toBe("ok");
+    expect(upsertSquarePayments).toHaveBeenCalledWith(BIZ, [
+      expect.objectContaining({ id: "PAY1", refundedCents: 10000 })
+    ]);
+  });
+
   it("shared merchant refund refreshes the owning business row, however old", async () => {
     vi.mocked(findSquarePaymentForWebhook).mockResolvedValueOnce(null);
     vi.mocked(listSquareConnectionsByMerchant).mockResolvedValueOnce([
@@ -1008,5 +1040,21 @@ describe("webhook ledger writes", () => {
       })
     ).resolves.toBe("ok");
     expect(getSquarePayment).toHaveBeenCalledTimes(1);
+
+    // Checkout refund where Square returns no payment: nothing to write.
+    vi.mocked(findSquarePaymentForWebhook).mockResolvedValueOnce({
+      id: "chk-1",
+      business_id: BIZ,
+      status: "refunded"
+    } as never);
+    vi.mocked(listSquareConnectionsByMerchant).mockResolvedValueOnce([conn()]);
+    vi.mocked(getSquarePayment).mockResolvedValueOnce({ payment: null, conn: conn() });
+    await expect(
+      processSquareWebhook({
+        type: "refund.updated",
+        merchant_id: "M1",
+        data: { object: { refund: { payment_id: "PAY1", status: "COMPLETED" } } }
+      })
+    ).resolves.toBe("ok");
   });
 });
