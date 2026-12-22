@@ -11,16 +11,20 @@
  * webhook itself is Deno and outside vitest coverage, so its wiring is
  * source-pinned at the bottom, the same pattern as
  * sms-inbound-offer-reply-normalize.test.ts. Once the helper feeds
- * { digit, timeframe: name } into the existing comma branch, claiming,
- * passing, and the "Which one?" ask-back are the digit-first code paths,
- * already covered by the offer-identity and timeframe suites.
+ * { digit, timeframe: name } plus the matched candidate ids into the
+ * existing comma branch, claiming, passing, and the "Which one?" ask-back
+ * are the digit-first code paths, already covered by the offer-identity
+ * and timeframe suites. The ids matter: the branch must act on the
+ * whole-word match, never rematch the typed name with the flattening
+ * digit-first matcher, which can pick a different lead.
  */
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
   parseClaimWithTimeframe,
   parseNameThenDigitOfferReply,
-  resolveNameFirstOfferReply
+  resolveNameFirstOfferReply,
+  resolvedNameFirstMatch
 } from "../supabase/functions/_shared/ai_flows/claim_timeframe";
 import {
   ambiguousClaimText,
@@ -156,7 +160,11 @@ const glennOffer: OfferCandidate = {
 function resolve(body: string, candidates: readonly OfferCandidate[]) {
   const parsed = parseNameThenDigitOfferReply(body);
   if (!parsed) return null;
-  return resolveNameFirstOfferReply(parsed, candidates);
+  const resolved = resolveNameFirstOfferReply(parsed, candidates);
+  if (!resolved) return null;
+  // The comma-branch input shape; matchedRunIds are asserted directly in
+  // the rematch regression suite below.
+  return { digit: resolved.digit, timeframe: resolved.timeframe };
 }
 
 describe("resolveNameFirstOfferReply guards on the sender's live candidates", () => {
@@ -215,7 +223,9 @@ describe("resolveNameFirstOfferReply guards on the sender's live candidates", ()
     };
     const candidates = [carlosOffer, otherCarlos];
     expect(resolve("Carlos, 1", candidates)).toEqual({ digit: "1", timeframe: "Carlos" });
-    const match = matchOfferByLeadName(candidates, "Carlos");
+    const resolved = resolveNameFirstOfferReply({ digit: "1", name: "Carlos" }, candidates);
+    expect(resolved?.matchedRunIds).toEqual(["run-carlos", "run-carlos-2"]);
+    const match = resolvedNameFirstMatch(candidates, resolved?.matchedRunIds ?? []);
     expect(match.kind).toBe("ambiguous");
     if (match.kind === "ambiguous") {
       expect(ambiguousClaimText(match.labels)).toContain("Which one?");
@@ -427,12 +437,98 @@ describe("NFD accented names parse and resolve", () => {
   });
 });
 
+describe("the comma branch acts on the matched ids, never a name rematch", () => {
+  const maryJaneSmith: OfferCandidate = {
+    runId: "run-mary-jane-smith",
+    leadLabel: "Mary-Jane Smith",
+    leadPhone: "+15551230020"
+  };
+  // A different live lead whose label is exactly the punctuation-flattened
+  // form of the typed name.
+  const maryJane: OfferCandidate = {
+    runId: "run-mary-jane",
+    leadLabel: "Mary Jane",
+    leadPhone: "+15551230021"
+  };
+
+  it("claims the whole-word match, not the flattened exact-label rematch", () => {
+    const candidates = [maryJaneSmith, maryJane];
+    const resolved = resolveNameFirstOfferReply({ digit: "1", name: "Mary-Jane" }, candidates);
+    expect(resolved).toEqual({
+      digit: "1",
+      timeframe: "Mary-Jane",
+      matchedRunIds: ["run-mary-jane-smith"]
+    });
+    // The bug this guards: rematching the typed name in the comma branch
+    // flattens the hyphen and exact-hits the other lead.
+    expect(matchOfferByLeadName(candidates, "Mary-Jane")).toEqual({
+      kind: "one",
+      runId: "run-mary-jane",
+      label: "Mary Jane"
+    });
+    expect(resolvedNameFirstMatch(candidates, resolved?.matchedRunIds ?? [])).toEqual({
+      kind: "one",
+      runId: "run-mary-jane-smith",
+      label: "Mary-Jane Smith"
+    });
+  });
+
+  it("keeps a whole-word ambiguity instead of collapsing onto the flattened label", () => {
+    const maryJaneJones: OfferCandidate = {
+      runId: "run-mary-jane-jones",
+      leadLabel: "Mary-Jane Jones",
+      leadPhone: "+15551230022"
+    };
+    const candidates = [maryJaneSmith, maryJaneJones, maryJane];
+    const resolved = resolveNameFirstOfferReply({ digit: "1", name: "Mary-Jane" }, candidates);
+    expect(resolved?.matchedRunIds).toEqual(["run-mary-jane-smith", "run-mary-jane-jones"]);
+    const match = resolvedNameFirstMatch(candidates, resolved?.matchedRunIds ?? []);
+    expect(match).toEqual({
+      kind: "ambiguous",
+      labels: ["Mary-Jane Smith", "Mary-Jane Jones"]
+    });
+    if (match.kind === "ambiguous") {
+      expect(ambiguousClaimText(match.labels)).toContain("Which one?");
+      expect(ambiguousClaimText(match.labels)).not.toContain("Mary Jane.");
+    }
+  });
+
+  it("drops vanished ids and reports none instead of guessing another lead", () => {
+    expect(resolvedNameFirstMatch([maryJane], ["run-mary-jane-smith"])).toEqual({
+      kind: "none"
+    });
+    expect(resolvedNameFirstMatch([], ["run-mary-jane-smith"])).toEqual({ kind: "none" });
+    // One of two ambiguous ids vanished: the survivor is the match.
+    expect(
+      resolvedNameFirstMatch([maryJaneSmith, maryJane], [
+        "run-mary-jane-smith",
+        "run-mary-jane-jones"
+      ])
+    ).toEqual({ kind: "one", runId: "run-mary-jane-smith", label: "Mary-Jane Smith" });
+  });
+
+  it("suffixes identical ambiguous labels with last four digits", () => {
+    const twin: OfferCandidate = {
+      runId: "run-carlos-twin",
+      leadLabel: "Carlos Othon",
+      leadPhone: "+15551230099"
+    };
+    expect(
+      resolvedNameFirstMatch([carlosOffer, twin], ["run-carlos", "run-carlos-twin"])
+    ).toEqual({
+      kind: "ambiguous",
+      labels: ["Carlos Othon (...0001)", "Carlos Othon (...0099)"]
+    });
+  });
+});
+
 describe("telnyx-sms-inbound wiring (source pins)", () => {
   const webhook = readFileSync("supabase/functions/telnyx-sms-inbound/index.ts", "utf8");
 
   it("imports the reversed parser and resolver from claim_timeframe", () => {
     expect(webhook).toContain("parseNameThenDigitOfferReply");
     expect(webhook).toContain("resolveNameFirstOfferReply");
+    expect(webhook).toContain("resolvedNameFirstMatch");
   });
 
   it("only resolves the reversed form when digit-first parsing missed", () => {
@@ -454,7 +550,16 @@ describe("telnyx-sms-inbound wiring (source pins)", () => {
     expect(block).toContain("collapseOfferCandidates([");
     expect(block).toContain("ALERT_CANDIDATE_PREFIX");
     expect(block).toContain("BOOKING_CANDIDATE_PREFIX");
-    expect(block).toContain("claimTf = resolveNameFirstOfferReply(nameFirst, combined)");
+    expect(block).toContain("const resolved = resolveNameFirstOfferReply(nameFirst, combined)");
+    expect(block).toContain("nameFirstMatchedRunIds = resolved.matchedRunIds");
+  });
+
+  it("resolves the comma branch from the matched ids, never rematching the name", () => {
+    // The flattening digit-first matcher is only for digit-first replies;
+    // a reversed reply's match comes from its whole-word matched ids.
+    expect(webhook).toContain("? resolvedNameFirstMatch(combined, nameFirstMatchedRunIds)");
+    expect(webhook).toContain(": matchOfferByLeadName(combined, claimTf.timeframe)");
+    expect(webhook).toContain("nameFirstMatchedRunIds !== null");
   });
 
   it("never feeds the comma branch without the live-candidate match", () => {

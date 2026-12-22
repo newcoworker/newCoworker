@@ -9,9 +9,11 @@
  */
 import { bareApprovalDigit } from "./owner_approval_reply.ts";
 import {
+  askBackLabels,
   collapseOfferCandidates,
   normalizeLeadName,
-  type OfferCandidate
+  type OfferCandidate,
+  type OfferNameMatch
 } from "./offer_identity.ts";
 
 /** Cap the comma'd free text so a reply can't bloat the owner's notice. */
@@ -117,6 +119,12 @@ export function parseNameThenDigitOfferReply(
  * which the comma branch answers with the same "Which one?" ask-back as
  * "1, <name>") is fed through as { digit, timeframe: name }, so "Carlos, 1"
  * behaves exactly like "1, Carlos" and "Carlos, 2" exactly like "2, Carlos".
+ * The matched candidate ids travel with it (matchedRunIds): the comma branch
+ * must act on THESE candidates via resolvedNameFirstMatch and never rematch
+ * the typed name with matchOfferByLeadName, whose punctuation flattening can
+ * pick a different lead than the whole-word match identified ("Mary-Jane, 1"
+ * whole-word matches "Mary-Jane Smith", but the flattened rematch exact-hits
+ * a different live lead labeled "Mary Jane").
  *
  * No match, or no live candidates at all, returns null and changes nothing:
  * the reply keeps today's path with no new ask-back. That live-candidate
@@ -138,7 +146,7 @@ export function parseNameThenDigitOfferReply(
  * substring or prefix fragment must never claim or pass either: "am 1" is
  * not Jamie, "on 1" / "so 1" / "And 2" are not Anderson, "or 1" is not
  * Ortiz, "Park 2" is not Parker. Two or more whole-word candidates still
- * feed the comma branch, whose matcher answers "Which one?".
+ * feed the comma branch, which answers "Which one?" for exactly those ids.
  */
 function wholeNameWords(value: string): string[] {
   return value
@@ -161,7 +169,7 @@ function wholeNameWords(value: string): string[] {
 export function resolveNameFirstOfferReply(
   parsed: { digit: string; name: string },
   candidates: readonly OfferCandidate[]
-): { digit: string; timeframe: string } | null {
+): { digit: string; timeframe: string; matchedRunIds: string[] } | null {
   const query = wholeNameWords(parsed.name);
   if (query.length === 0) return null;
   if (query.length === 1 && query[0].length === 1) return null;
@@ -172,7 +180,34 @@ export function resolveNameFirstOfferReply(
     return label.length === query.length && label.every((word, i) => word === query[i]);
   });
   if (hits.length === 0) return null;
-  return { digit: parsed.digit, timeframe: parsed.name };
+  return {
+    digit: parsed.digit,
+    timeframe: parsed.name,
+    matchedRunIds: hits.map((c) => c.runId)
+  };
+}
+
+/**
+ * Turn a reversed reply's matched candidate ids back into the comma branch's
+ * match shape, against the branch's freshly fetched candidates. This is the
+ * only name resolution a reversed reply gets there: re-running
+ * matchOfferByLeadName on the typed name would flatten punctuation and could
+ * claim a different lead than resolveNameFirstOfferReply identified (see
+ * above), or collapse a genuine whole-word ambiguity into that other lead.
+ * Ids that vanished between the two fetches simply drop out; none left is
+ * "none", never a guess at whoever else is live.
+ */
+export function resolvedNameFirstMatch(
+  candidates: readonly OfferCandidate[],
+  matchedRunIds: readonly string[]
+): OfferNameMatch {
+  const ids = new Set(matchedRunIds);
+  const hits = candidates.filter((c) => ids.has(c.runId));
+  if (hits.length === 0) return { kind: "none" };
+  if (hits.length === 1) {
+    return { kind: "one", runId: hits[0].runId, label: hits[0].leadLabel };
+  }
+  return { kind: "ambiguous", labels: askBackLabels(hits) };
 }
 
 /** parseEtaMinutes never returns more than 30 days (mirrors MAX_WAIT_MINUTES). */

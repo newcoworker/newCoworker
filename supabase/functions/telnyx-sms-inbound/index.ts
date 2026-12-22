@@ -71,7 +71,8 @@ import {
   normalizeOfferReply,
   parseClaimWithTimeframe,
   parseNameThenDigitOfferReply,
-  resolveNameFirstOfferReply
+  resolveNameFirstOfferReply,
+  resolvedNameFirstMatch
 } from "../_shared/ai_flows/claim_timeframe.ts";
 import {
   ambiguousClaimText,
@@ -4810,6 +4811,12 @@ serve(async (req: Request) => {
       // reversed "<name>, <digit>" form below may fill this in once the name
       // is matched against the sender's own live candidates.
       let claimTf = parseClaimWithTimeframe(replyBody);
+      // Candidate ids a reversed "<name>, <digit>" reply whole-word matched,
+      // when claimTf came from that form. The comma branch acts on exactly
+      // these ids and never rematches the typed name: matchOfferByLeadName
+      // flattens punctuation, so its rematch can claim a different lead than
+      // the whole-word match identified ("Mary-Jane, 1" vs a live "Mary Jane").
+      let nameFirstMatchedRunIds: string[] | null = null;
 
       // "F" / "Needs Follow Up" / "<name>, F" from a teammate: mark a lead for
       // the AI follow-up cadence. Checked BEFORE the offer digits because it is
@@ -4896,7 +4903,8 @@ serve(async (req: Request) => {
       // today's path, with no new ask-back. Checked here, after the
       // follow-up, warm-call, and 86 handlers, so the candidate lookups only
       // run for a reply nothing earlier consumed; the comma branch then
-      // re-resolves its own candidates as it always has.
+      // re-fetches candidates as it always has, but resolves a reversed
+      // reply from the matched ids, never by rematching the typed name.
       if (!claimTf) {
         const nameFirst = parseNameThenDigitOfferReply(replyBody);
         if (nameFirst) {
@@ -4926,7 +4934,11 @@ serve(async (req: Request) => {
               leadPhone: ""
             }))
           ]);
-          claimTf = resolveNameFirstOfferReply(nameFirst, combined);
+          const resolved = resolveNameFirstOfferReply(nameFirst, combined);
+          if (resolved) {
+            claimTf = { digit: resolved.digit, timeframe: resolved.timeframe };
+            nameFirstMatchedRunIds = resolved.matchedRunIds;
+          }
         }
       }
 
@@ -4987,7 +4999,13 @@ serve(async (req: Request) => {
             }))
           ]);
           if (combined.length > 0) {
-            const match = matchOfferByLeadName(combined, claimTf.timeframe);
+            // A reversed reply already identified its candidate(s) by
+            // whole-word match; act on those ids only. Rematching the typed
+            // name here would flatten punctuation and could claim a
+            // different lead ("Mary-Jane, 1" rematching onto "Mary Jane").
+            const match = nameFirstMatchedRunIds
+              ? resolvedNameFirstMatch(combined, nameFirstMatchedRunIds)
+              : matchOfferByLeadName(combined, claimTf.timeframe);
             if (match.kind === "ambiguous") {
               return await consumeAmbiguousOfferReply({
                 supabase,
@@ -5045,7 +5063,13 @@ serve(async (req: Request) => {
             // as an ETA. The late-claim path below gets first refusal (the
             // lead may be claimable there); if it declines, we ask rather
             // than claim whichever run was touched most recently.
-            if (match.kind === "none" && !looksLikeTimeframe(claimTf.timeframe)) {
+            // A reversed reply whose matched candidate vanished between the
+            // two fetches is a named no-match too, even when the name reads
+            // as a timeframe word: never fall back to the newest offer.
+            if (
+              match.kind === "none" &&
+              (nameFirstMatchedRunIds !== null || !looksLikeTimeframe(claimTf.timeframe))
+            ) {
               namedNoMatch = true;
               namedNoMatchLabels = askBackLabels(combined);
             }
@@ -5063,6 +5087,10 @@ serve(async (req: Request) => {
                 if (combined.length > 1) ackLeadLabel = match.label;
               }
             }
+          } else if (nameFirstMatchedRunIds !== null) {
+            // The reversed reply matched a candidate that is already gone;
+            // same named no-match as above, with nothing left to list.
+            namedNoMatch = true;
           }
         }
         // Skipped entirely on an unmatched name: tryAgentClaimWithTimeframe
