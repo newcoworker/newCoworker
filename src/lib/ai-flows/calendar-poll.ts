@@ -66,6 +66,7 @@ import {
   type CalendarEventInput
 } from "@/lib/ai-flows/trigger-eval";
 import { recordSystemLog, tryRecordSystemLog } from "@/lib/db/system-logs";
+import { getWorkspaceOAuthConnectionByNangoIds } from "@/lib/db/workspace-oauth-connections";
 import { logger } from "@/lib/logger";
 import { dispatchUrgentNotification } from "@/lib/notifications/dispatch";
 import { calendlyCalendarPauseState } from "@/lib/db/calendly-connections";
@@ -1247,6 +1248,36 @@ export function cancelledEventAttendee(
   return { phones, email };
 }
 
+/**
+ * Health rows are keyed by `workspace_oauth_connections.id`. The resolved
+ * calendar connection carries the proxy id (`direct:<uuid>`), which is not a
+ * uuid, so the database rejects it on `integration_connection_health.connection_id`.
+ * A missing row or a lookup error skips health tracking for this tick; the
+ * poll itself still runs.
+ */
+async function googleHealthConnectionRowId(
+  businessId: string,
+  conn: ResolvedVoiceConnection,
+  client: SupabaseClient
+): Promise<string | null> {
+  try {
+    const row = await getWorkspaceOAuthConnectionByNangoIds(
+      businessId,
+      conn.providerConfigKey,
+      conn.connectionId,
+      client
+    );
+    return row?.id ?? null;
+  } catch (err) {
+    logger.warn("calendar poll: google health connection lookup failed", {
+      businessId,
+      connectionId: conn.connectionId,
+      error: String(err)
+    });
+    return null;
+  }
+}
+
 /** Poll every watched calendar once and enqueue runs for due events. */
 export async function pollCalendarTriggers(
   client?: SupabaseClient,
@@ -1659,9 +1690,14 @@ export async function pollCalendarTriggers(
         anyBucketSucceeded = true;
         continue;
       } else {
+        const googleHealthId =
+          conn.provider === "google"
+            ? await googleHealthConnectionRowId(businessId, conn, db)
+            : null;
         if (
           conn.provider === "google" &&
-          (await providerCallBlocked("google", conn.connectionId))
+          googleHealthId &&
+          (await providerCallBlocked("google", googleHealthId))
         ) {
           continue;
         }
@@ -1761,11 +1797,15 @@ export async function pollCalendarTriggers(
           }
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
-          if (conn.provider === "google" && isTransientProviderMessage(message)) {
+          if (
+            conn.provider === "google" &&
+            googleHealthId &&
+            isTransientProviderMessage(message)
+          ) {
             const decision = await recordProviderSignal({
               provider: "google",
               businessId,
-              connectionId: conn.connectionId,
+              connectionId: googleHealthId,
               status: "degraded",
               httpStatus: transientStatusFromMessage(message),
               notify: true // pragma: allowlist secret
@@ -1803,11 +1843,16 @@ export async function pollCalendarTriggers(
         // A quiet 503 on any calendar means Google is still down. A missing
         // Gmail scope is a different problem and stays put.
         const reachedGoogle = targets.size - sourceFailures.length - quietFailures > 0;
-        if (conn.provider === "google" && reachedGoogle && quietFailures === 0) {
+        if (
+          conn.provider === "google" &&
+          googleHealthId &&
+          reachedGoogle &&
+          quietFailures === 0
+        ) {
           await recordProviderSignal({
             provider: "google",
             businessId,
-            connectionId: conn.connectionId,
+            connectionId: googleHealthId,
             status: "healthy",
             notify: false,
             preserveMissingScope: true // pragma: allowlist secret
