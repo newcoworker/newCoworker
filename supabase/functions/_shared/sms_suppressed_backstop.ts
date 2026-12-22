@@ -28,6 +28,12 @@
  * max wait runs from the later of the suppress decision and the latest
  * scheduled resume of a queued owning run: the run gets a full handling
  * window after it wakes, and a long park never pages the owner early.
+ * The claim that wakes it clears earliest_claim_at, and an awaiting_*
+ * park clears claimed_at, so the window also runs from a nonterminal
+ * run's claimed_at and trigger-maintained updated_at (which stamps the
+ * claim and every park): a run that just woke or just parked gets its
+ * full window, while a stuck run's updated_at ages and the timeout
+ * still fires one max wait after its last change.
  * A waiting row is
  * stamped with a recheck time and leaves the candidate window until then,
  * so the oldest waiting rows cannot starve newer suppressed texts out of
@@ -51,7 +57,8 @@
 export const SMS_SUPPRESSED_BACKSTOP_GRACE_MS = 15 * 60_000;
 
 /** Longest a nonterminal owning run can hold off the team alert, measured
- * from the later of the suppress decision and its latest scheduled resume. */
+ * from the latest of the suppress decision, its scheduled resume while
+ * queued, its claim, and its last row change. */
 export const SMS_SUPPRESSED_BACKSTOP_MAX_WAIT_MS = 60 * 60_000;
 
 /** How often a row waiting on an active owning run is re-examined. */
@@ -105,6 +112,18 @@ export type SuppressedSmsRunEvidence = {
    * run is claimable now or the schedule is unknown.
    */
   earliestClaimAt: string | null;
+  /**
+   * When the run was last claimed (ai_flow_runs.claimed_at). The claim
+   * RPC clears earliest_claim_at, so this anchors the handling window
+   * after a parked run wakes. Null while queued or parked awaiting_*.
+   */
+  claimedAt?: string | null;
+  /**
+   * Last row change (ai_flow_runs.updated_at, trigger-maintained). It
+   * stamps the claim and every awaiting_* park, the transitions that
+   * clear the other two anchors, so it survives both.
+   */
+  updatedAt?: string | null;
 };
 
 export type SuppressedSmsEvidence = {
@@ -148,14 +167,20 @@ export function isSuppressedBackstopCandidate(candidate: SuppressedSmsCandidate)
 
 /**
  * When a nonterminal owning run stops holding off the team alert: the max
- * wait after the later of the suppress decision and the latest scheduled
- * resume among queued owning runs. A future resume (sleep or quiet-hours
+ * wait after the latest of the suppress decision and each nonterminal
+ * owning run's anchors. A future scheduled resume (sleep or quiet-hours
  * park) therefore waits without alerting, and the run still gets a full
- * handling window once it wakes. Only queued runs carry a schedule that
- * counts: error retries re-queue with no future earliest_claim_at and
- * stay under the plain max wait, and a terminal run's stale schedule
- * never extends anything. An unparseable anchor yields NaN, which never
- * waits: silence is the failure this sweep exists to prevent.
+ * handling window once it wakes: the claim clears earliest_claim_at but
+ * stamps claimed_at, and an awaiting_* park clears claimed_at but the
+ * updated_at trigger stamps the park, so neither transition drops the
+ * deadline back to decision plus max wait and pages the owner right
+ * after a long park. Only queued runs carry a schedule that counts:
+ * error retries re-queue with no future earliest_claim_at and stay under
+ * the plain max wait. A terminal run never extends anything, however
+ * recent its row change. A stuck run's updated_at ages, so the timeout
+ * fires one max wait after its last change. Unparseable run anchors are
+ * ignored; an unparseable decision anchor yields NaN, which never waits:
+ * silence is the failure this sweep exists to prevent.
  */
 function suppressedSmsBackstopActiveDeadlineMs(
   candidate: SuppressedSmsCandidate,
@@ -163,9 +188,17 @@ function suppressedSmsBackstopActiveDeadlineMs(
 ): number {
   let baseMs = Date.parse(candidate.replyDecisionFinalAt ?? candidate.createdAt);
   for (const run of evidence.runs) {
-    if (run.status !== "queued" || run.earliestClaimAt === null) continue;
-    const resumeMs = Date.parse(run.earliestClaimAt);
-    if (Number.isFinite(resumeMs) && resumeMs > baseMs) baseMs = resumeMs;
+    if (!SMS_SUPPRESSED_BACKSTOP_ACTIVE_RUN_STATUSES.has(run.status)) continue;
+    const anchors = [
+      run.status === "queued" ? run.earliestClaimAt : null,
+      run.claimedAt,
+      run.updatedAt
+    ];
+    for (const anchor of anchors) {
+      if (!anchor) continue;
+      const anchorMs = Date.parse(anchor);
+      if (Number.isFinite(anchorMs) && anchorMs > baseMs) baseMs = anchorMs;
+    }
   }
   return baseMs + SMS_SUPPRESSED_BACKSTOP_MAX_WAIT_MS;
 }

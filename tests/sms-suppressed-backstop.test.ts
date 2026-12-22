@@ -252,17 +252,169 @@ describe("decideSuppressedSmsBackstop", () => {
     });
   });
 
+  it("gives a just-claimed run a full handling window after a long park", () => {
+    // Decision 3 hours ago; the claim that woke the parked run cleared
+    // earliest_claim_at and stamped claimed_at/updated_at a minute ago.
+    // No false page right after the wake.
+    const old = candidate({
+      replyDecisionFinalAt: new Date(NOW - 3 * 60 * 60_000).toISOString()
+    });
+    const justClaimed = evidence({
+      runs: [
+        {
+          status: "running",
+          earliestClaimAt: null,
+          claimedAt: new Date(NOW - 60_000).toISOString(),
+          updatedAt: new Date(NOW - 60_000).toISOString()
+        }
+      ]
+    });
+    expect(decideSuppressedSmsBackstop(old, justClaimed, NOW)).toEqual({
+      action: "wait",
+      reason: "run_active"
+    });
+    // The recheck stays a bounded poll under the new deadline, and caps
+    // at claim plus max wait when that lands inside the poll interval.
+    expect(
+      suppressedSmsBackstopRecheckAtMs(
+        old,
+        { action: "wait", reason: "run_active" },
+        justClaimed,
+        NOW
+      )
+    ).toBe(NOW + SMS_SUPPRESSED_BACKSTOP_RECHECK_MS);
+    const nearDeadline = evidence({
+      runs: [
+        {
+          status: "running",
+          earliestClaimAt: null,
+          claimedAt: new Date(
+            NOW - SMS_SUPPRESSED_BACKSTOP_MAX_WAIT_MS + 60_000
+          ).toISOString(),
+          updatedAt: new Date(
+            NOW - SMS_SUPPRESSED_BACKSTOP_MAX_WAIT_MS + 60_000
+          ).toISOString()
+        }
+      ]
+    });
+    expect(decideSuppressedSmsBackstop(old, nearDeadline, NOW)).toEqual({
+      action: "wait",
+      reason: "run_active"
+    });
+    expect(
+      suppressedSmsBackstopRecheckAtMs(
+        old,
+        { action: "wait", reason: "run_active" },
+        nearDeadline,
+        NOW
+      )
+    ).toBe(NOW + 60_000);
+  });
+
+  it("times out a claimed run whose last change is past the max wait", () => {
+    // Claimed after the decision but stuck: claimed_at/updated_at aged
+    // past the window, so the timeout fires one max wait after the
+    // claim, not never.
+    const old = candidate({
+      replyDecisionFinalAt: new Date(NOW - 3 * 60 * 60_000).toISOString()
+    });
+    const stuck = evidence({
+      runs: [
+        {
+          status: "running",
+          earliestClaimAt: null,
+          claimedAt: new Date(
+            NOW - SMS_SUPPRESSED_BACKSTOP_MAX_WAIT_MS - 60_000
+          ).toISOString(),
+          updatedAt: new Date(
+            NOW - SMS_SUPPRESSED_BACKSTOP_MAX_WAIT_MS - 60_000
+          ).toISOString()
+        }
+      ]
+    });
+    expect(decideSuppressedSmsBackstop(old, stuck, NOW)).toEqual({
+      action: "alert",
+      reason: "run_active_timeout"
+    });
+  });
+
+  it("anchors an awaiting park on updated_at, which survives the park", () => {
+    // awaiting_call clears claimed_at and carries no schedule; only the
+    // trigger-stamped updated_at marks when it parked.
+    const old = candidate({
+      replyDecisionFinalAt: new Date(NOW - 3 * 60 * 60_000).toISOString()
+    });
+    const justParked = evidence({
+      runs: [
+        {
+          status: "awaiting_call",
+          earliestClaimAt: null,
+          claimedAt: null,
+          updatedAt: new Date(NOW - 60_000).toISOString()
+        }
+      ]
+    });
+    expect(decideSuppressedSmsBackstop(old, justParked, NOW)).toEqual({
+      action: "wait",
+      reason: "run_active"
+    });
+    const longParked = evidence({
+      runs: [
+        {
+          status: "awaiting_call",
+          earliestClaimAt: null,
+          claimedAt: null,
+          updatedAt: new Date(
+            NOW - SMS_SUPPRESSED_BACKSTOP_MAX_WAIT_MS - 60_000
+          ).toISOString()
+        }
+      ]
+    });
+    expect(decideSuppressedSmsBackstop(old, longParked, NOW)).toEqual({
+      action: "alert",
+      reason: "run_active_timeout"
+    });
+  });
+
+  it("ignores unparseable or stale claim anchors like a bad schedule", () => {
+    const old = candidate({
+      replyDecisionFinalAt: new Date(NOW - SMS_SUPPRESSED_BACKSTOP_MAX_WAIT_MS).toISOString()
+    });
+    for (const run of [
+      {
+        status: "running",
+        earliestClaimAt: null,
+        claimedAt: "not-a-date",
+        updatedAt: "not-a-date"
+      },
+      {
+        status: "running",
+        earliestClaimAt: null,
+        claimedAt: new Date(NOW - 2 * SMS_SUPPRESSED_BACKSTOP_MAX_WAIT_MS).toISOString(),
+        updatedAt: null
+      }
+    ]) {
+      expect(decideSuppressedSmsBackstop(old, evidence({ runs: [run] }), NOW)).toEqual({
+        action: "alert",
+        reason: "run_active_timeout"
+      });
+    }
+  });
+
   it("alerts run_terminal when a parked run later finishes without handling", () => {
     const old = candidate({
       replyDecisionFinalAt: new Date(NOW - 3 * 60 * 60_000).toISOString()
     });
-    // Terminal after the pause, even with a stale future schedule left
-    // on the row: the schedule never extends a terminal run.
+    // Terminal after the pause, even with a stale future schedule and a
+    // fresh claimed_at/updated_at left on the row: no anchor extends a
+    // terminal run.
     const done = evidence({
       runs: [
         {
           status: "done",
-          earliestClaimAt: new Date(NOW + 2 * 60 * 60_000).toISOString()
+          earliestClaimAt: new Date(NOW + 2 * 60 * 60_000).toISOString(),
+          claimedAt: new Date(NOW - 60_000).toISOString(),
+          updatedAt: new Date(NOW - 60_000).toISOString()
         }
       ]
     });
