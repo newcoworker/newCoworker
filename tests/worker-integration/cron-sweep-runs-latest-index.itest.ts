@@ -19,6 +19,15 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
  * window (about 11k rows). The guard is the deployed function's plan, not
  * the wall clock. It must probe cron_sweep_runs_nondirect_latest_idx once
  * per sweep (actual rows 1) and must not Sort, seq-scan, or spill.
+ *
+ * The UNION's other half is the failing-rows read: non-direct rows in the
+ * lookback with ok = false or error_count > 0, newest first, LIMIT 200.
+ * On 2026-12-22 production held about 115,510 rows in that 8-day window
+ * and only 6 failures. With no matching partial index the planner walked
+ * the window, and the Data API 8s statement timeout cancelled the
+ * watchdog on 6 of 7 nights. cron_sweep_runs_nondirect_failures_idx
+ * matches that predicate, so the failing half is an index scan of the
+ * failures themselves, not a filter of every recent row.
  */
 
 const SCALE_ROWS = 50_000;
@@ -266,8 +275,88 @@ describe("cron_sweep_runs latest-row index and retention", () => {
         expect(probe["Actual Rows"] ?? 999).toBeLessThanOrEqual(1);
         expect(probe["Rows Removed by Filter"] ?? 0).toBe(0);
       }
+
+      const failureProbes: PlanNode[] = [];
+      walk(plan, (node) => {
+        if (node["Index Name"] === "cron_sweep_runs_nondirect_failures_idx") {
+          failureProbes.push(node);
+        }
+      });
+      expect(failureProbes.length).toBeGreaterThan(0);
+      for (const probe of failureProbes) {
+        // LIMIT 200 on the failing half. A walk of the 8-day window would
+        // report thousands of actual rows here, which is the timeout.
+        expect(probe["Actual Rows"] ?? 999_999).toBeLessThanOrEqual(200);
+        expect(probe["Rows Removed by Filter"] ?? 0).toBe(0);
+      }
     } finally {
       await client.query("set statement_timeout = 0");
+    }
+  });
+
+  it("reads sparse failing rows from the failures partial index", async () => {
+    // Production shape on 2026-12-22: many recent ok rows, a handful of
+    // failures. Walking finished_at and filtering finds those 6 only after
+    // scanning the lookback. The partial index must return them directly.
+    await client.query("delete from public.cron_sweep_runs where sweep = 'itest-latest-sparse'");
+    await client.query(
+      `insert into public.cron_sweep_runs (
+         sweep, started_at, finished_at, duration_ms, ok, error_count, errors, summary, source
+       )
+       select
+         'itest-latest-sparse',
+         now() - (g * interval '1 minute'),
+         now() - (g * interval '1 minute'),
+         25,
+         g > 6,
+         case when g <= 6 then 1 else 0 end,
+         case when g <= 6 then '["sparse-boom"]'::jsonb else '[]'::jsonb end,
+         '{}'::jsonb,
+         'itest-bridge'
+       from generate_series(1, 20000) g`
+    );
+    await client.query("analyze public.cron_sweep_runs");
+
+    await client.query("set statement_timeout = '8s'");
+    await client.query("set work_mem = '1MB'");
+    try {
+      const explained = await client.query<{ "QUERY PLAN": unknown }>(
+        `explain (analyze, format json)
+         select r.sweep, r.finished_at, r.duration_ms, r.ok, r.error_count, r.errors
+         from public.cron_sweep_runs r
+         where r.source <> 'direct'
+           and r.finished_at > now() - make_interval(mins => $1)
+           and (r.ok = false or r.error_count > 0)
+         order by r.finished_at desc
+         limit 200`,
+        [LOOKBACK_MINUTES]
+      );
+      const plan = rootPlan(explained.rows[0]["QUERY PLAN"]);
+      expect(problems(plan)).toEqual([]);
+
+      const probes: PlanNode[] = [];
+      walk(plan, (node) => {
+        if (node["Index Name"] === "cron_sweep_runs_nondirect_failures_idx") {
+          probes.push(node);
+        }
+      });
+      expect(probes.length).toBeGreaterThan(0);
+      for (const probe of probes) {
+        expect(probe["Actual Rows"] ?? 999_999).toBeLessThanOrEqual(200);
+        expect(probe["Rows Removed by Filter"] ?? 0).toBe(0);
+      }
+
+      const found = await client.query<{ n: string }>(
+        `select count(*)::text as n
+         from public.cron_sweep_run_evidence($1)
+         where sweep = 'itest-latest-sparse'
+           and (ok = false or error_count > 0)`,
+        [LOOKBACK_MINUTES]
+      );
+      expect(Number(found.rows[0].n)).toBe(6);
+    } finally {
+      await client.query("set statement_timeout = 0");
+      await client.query("delete from public.cron_sweep_runs where sweep = 'itest-latest-sparse'");
     }
   });
 
@@ -330,6 +419,14 @@ describe("cron_sweep_runs latest-row index and retention", () => {
     expect(index.rows[0]?.indexdef ?? "").toContain("sweep");
     expect(index.rows[0]?.indexdef ?? "").toContain("finished_at");
     expect(index.rows[0]?.indexdef ?? "").toContain("direct");
+
+    const failuresIndex = await client.query<{ indexdef: string }>(
+      "select indexdef from pg_indexes where indexname = 'cron_sweep_runs_nondirect_failures_idx'"
+    );
+    expect(failuresIndex.rows[0]?.indexdef ?? "").toContain("finished_at");
+    expect(failuresIndex.rows[0]?.indexdef ?? "").toContain("direct");
+    expect(failuresIndex.rows[0]?.indexdef ?? "").toContain("ok");
+    expect(failuresIndex.rows[0]?.indexdef ?? "").toContain("error_count");
 
     const job = await client.query<{ schedule: string; command: string }>(
       "select schedule, command from cron.job where jobname = 'cron-sweep-runs-prune'"
