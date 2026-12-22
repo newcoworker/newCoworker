@@ -298,9 +298,12 @@ export async function refundSquarePayment(
 }
 
 /**
- * One page of GET /v2/payments (every payment on the merchant account,
- * POS included; needs PAYMENTS_READ). The caller threads `conn` through
- * pages like listSquareCatalog, so a refresh happens at most once.
+ * One page of GET /v2/payments (POS included; needs PAYMENTS_READ).
+ * Scoped to the connection's location when it has one, so a merchant
+ * shared with another business at a different location never lists
+ * that business's sales into this sync. The caller threads `conn`
+ * through pages like listSquareCatalog, so a refresh happens at most
+ * once.
  */
 export async function listSquarePaymentsPage(
   conn: SquareConnectionRow,
@@ -312,6 +315,7 @@ export async function listSquarePaymentsPage(
     sort_order: "ASC",
     limit: "100"
   });
+  if (conn.locationId) params.set("location_id", conn.locationId);
   if (input.cursor) params.set("cursor", input.cursor);
   const authorized = await squareAuthorized(
     conn,

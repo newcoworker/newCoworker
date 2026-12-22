@@ -24,7 +24,13 @@ import {
   listSquarePaymentsPage
 } from "@/lib/square/api";
 import type { SquareConnectionRow } from "@/lib/db/square-connections";
-import { upsertSquarePayments } from "@/lib/db/square-payment-ledger";
+import {
+  filterSquarePaymentsToCheckoutMatches,
+  listSquarePaymentOwnerBusinessIds,
+  listSquarePaymentsNeedingBuyerContact,
+  updateSquarePaymentBuyerContact,
+  upsertSquarePayments
+} from "@/lib/db/square-payment-ledger";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 
 const BIZ = "11111111-1111-4111-8111-111111111111";
@@ -186,10 +192,19 @@ describe("Square payments API calls", () => {
     expect(url).toContain("begin_time=2026-09-22T00%3A00%3A00.000Z");
     expect(url).toContain("sort_order=ASC");
     expect(url).toContain("cursor=c1");
+    expect(url).toContain("location_id=LOC");
 
     const first = vi.fn(async () => jsonResponse(200, { payments: [] }));
     await listSquarePaymentsPage(conn(), { beginTime: "2026-09-22T00:00:00.000Z", cursor: null }, first);
     expect(String((first.mock.calls[0] as unknown[])[0])).not.toContain("cursor=");
+
+    const unscoped = vi.fn(async () => jsonResponse(200, { payments: [] }));
+    await listSquarePaymentsPage(
+      conn({ locationId: "" }),
+      { beginTime: "2026-09-22T00:00:00.000Z", cursor: null },
+      unscoped
+    );
+    expect(String((unscoped.mock.calls[0] as unknown[])[0])).not.toContain("location_id=");
   });
 
   it("surfaces a 403 with its Square error entries", async () => {
@@ -234,7 +249,9 @@ type Result = { data: unknown; error: unknown };
 
 function chain(result: Result) {
   const c: Record<string, unknown> = {};
-  for (const m of ["select", "eq", "in"]) c[m] = vi.fn(() => c);
+  for (const m of ["select", "eq", "in", "not", "is", "order", "limit", "update"]) {
+    c[m] = vi.fn(() => c);
+  }
   c.upsert = vi.fn(() => Promise.resolve(result));
   (c as { then: unknown }).then = (
     resolve: (v: Result) => unknown,
@@ -243,8 +260,9 @@ function chain(result: Result) {
   return c as Record<string, ReturnType<typeof vi.fn>> & PromiseLike<Result>;
 }
 
-function mockDb(queue: Result[]) {
+function mockDb(queue: Result[], rpcQueue: Result[] = []) {
   const remaining = [...queue];
+  const rpcRemaining = [...rpcQueue];
   const chains: ReturnType<typeof chain>[] = [];
   const from = vi.fn(() => {
     const result = remaining.shift() ?? { data: null, error: { message: "no mock" } };
@@ -252,7 +270,10 @@ function mockDb(queue: Result[]) {
     chains.push(c);
     return c;
   });
-  return { from, chains };
+  const rpc = vi.fn(() =>
+    Promise.resolve(rpcRemaining.shift() ?? { data: null, error: null })
+  );
+  return { from, chains, rpc };
 }
 
 function record(over: Partial<SquarePaymentRecord> = {}): SquarePaymentRecord {
@@ -275,7 +296,7 @@ function record(over: Partial<SquarePaymentRecord> = {}): SquarePaymentRecord {
 }
 
 describe("upsertSquarePayments", () => {
-  it("classifies checkout rows by payment id, then order id, else POS", async () => {
+  it("classifies checkout rows by payment id, then order id, else POS, via the RPC", async () => {
     const db = mockDb([
       // checkout matches by square_payment_id
       {
@@ -289,11 +310,7 @@ describe("upsertSquarePayments", () => {
       {
         data: [{ id: "chk-2", square_payment_id: null, square_order_id: "ORD2" }],
         error: null
-      },
-      // existing ledger rows
-      { data: [], error: null },
-      // upsert
-      { data: null, error: null }
+      }
     ]);
     const written = await upsertSquarePayments(
       BIZ,
@@ -306,66 +323,36 @@ describe("upsertSquarePayments", () => {
       new Date("2026-12-21T00:00:00Z")
     );
     expect(written).toBe(3);
-    const upsertArg = db.chains[3].upsert.mock.calls[0][0] as Array<Record<string, unknown>>;
-    expect(upsertArg.map((r) => r.booking_payment_id)).toEqual(["chk-1", "chk-2", null]);
-    expect(db.chains[3].upsert.mock.calls[0][1]).toEqual({
-      onConflict: "business_id,square_payment_id"
-    });
-    expect(upsertArg[0]).toMatchObject({
-      business_id: BIZ,
+    expect(db.rpc).toHaveBeenCalledTimes(1);
+    expect(db.rpc.mock.calls[0][0]).toBe("upsert_square_payments");
+    const arg = db.rpc.mock.calls[0][1] as {
+      p_business_id: string;
+      p_rows: Array<Record<string, unknown>>;
+    };
+    expect(arg.p_business_id).toBe(BIZ);
+    expect(arg.p_rows.map((r) => r.booking_payment_id)).toEqual(["chk-1", "chk-2", null]);
+    expect(arg.p_rows[0]).toMatchObject({
       square_payment_id: "PAY1",
       amount_cents: 10000,
       created_at_square: "2026-12-20T18:00:00Z",
       synced_at: "2026-12-21T00:00:00.000Z"
     });
+    // No buyer_redacted in the payload: the RPC owns that column, so a
+    // concurrent erasure can never be cleared by an in-flight sync.
+    expect(arg.p_rows[0]).not.toHaveProperty("buyer_redacted");
+    expect(arg.p_rows[0]).not.toHaveProperty("business_id");
   });
 
-  it("preserves resolved contact channels and classification on re-upsert", async () => {
+  it("passes buyer identity through for the RPC to merge atomically", async () => {
+    // The stale-snapshot and concurrent-erasure merges live in the
+    // upsert_square_payments SQL (covered by the worker-integration
+    // itest); the wrapper contract is that identity fields ride along
+    // untouched and the row count comes back.
     const db = mockDb([
       { data: [], error: null },
-      { data: [], error: null },
-      {
-        data: [
-          {
-            square_payment_id: "PAY1",
-            buyer_email: "liz@example.com",
-            buyer_phone: "+14805550100",
-            buyer_redacted: false,
-            booking_payment_id: "chk-9"
-          }
-        ],
-        error: null
-      },
-      { data: null, error: null }
+      { data: [], error: null }
     ]);
-    await upsertSquarePayments(BIZ, [{ ...record(), buyerPhone: null }], db as never);
-    const row = (db.chains[3].upsert.mock.calls[0][0] as Array<Record<string, unknown>>)[0];
-    expect(row).toMatchObject({
-      buyer_email: "liz@example.com",
-      buyer_phone: "+14805550100",
-      booking_payment_id: "chk-9"
-    });
-  });
-
-  it("never re-populates a redacted buyer identity", async () => {
-    const db = mockDb([
-      { data: [], error: null },
-      { data: [], error: null },
-      {
-        data: [
-          {
-            square_payment_id: "PAY1",
-            buyer_email: null,
-            buyer_phone: null,
-            buyer_redacted: true,
-            booking_payment_id: null
-          }
-        ],
-        error: null
-      },
-      { data: null, error: null }
-    ]);
-    await upsertSquarePayments(
+    const written = await upsertSquarePayments(
       BIZ,
       [
         {
@@ -375,66 +362,195 @@ describe("upsertSquarePayments", () => {
       ],
       db as never
     );
-    const row = (db.chains[3].upsert.mock.calls[0][0] as Array<Record<string, unknown>>)[0];
-    expect(row).toMatchObject({
-      buyer_email: null,
-      buyer_phone: null,
-      customer_id: null,
-      buyer_redacted: true
+    expect(written).toBe(1);
+    const arg = db.rpc.mock.calls[0][1] as { p_rows: Array<Record<string, unknown>> };
+    expect(arg.p_rows[0]).toMatchObject({
+      customer_id: "C1",
+      buyer_email: "liz@example.com",
+      buyer_phone: "+14805550100"
     });
   });
 
   it("skips the order read when no payment has an order, and no-ops on empty", async () => {
-    const db = mockDb([
-      { data: null, error: null },
-      { data: null, error: null },
-      { data: null, error: null }
-    ]);
+    const db = mockDb([{ data: null, error: null }]);
     await expect(upsertSquarePayments(BIZ, [], db as never)).resolves.toBe(0);
     expect(db.from).not.toHaveBeenCalled();
+    expect(db.rpc).not.toHaveBeenCalled();
     await upsertSquarePayments(
       BIZ,
       [{ ...record({ orderId: null }), buyerPhone: null }],
       db as never
     );
-    // payment-id match read, existing read, upsert: no order read.
-    expect(db.from).toHaveBeenCalledTimes(3);
+    // Payment-id match read only: no order read, no existing-row read.
+    expect(db.from).toHaveBeenCalledTimes(1);
+    expect(db.rpc).toHaveBeenCalledTimes(1);
   });
 
-  it("throws on match, existing, and upsert failures; defaults the client", async () => {
+  it("throws on match and RPC failures; defaults the client", async () => {
     const matchFail = mockDb([{ data: null, error: { message: "match down" } }]);
     await expect(
       upsertSquarePayments(BIZ, [{ ...record(), buyerPhone: null }], matchFail as never)
     ).rejects.toThrow("upsertSquarePayments matches: match down");
 
-    const existingFail = mockDb([
-      { data: [], error: null },
-      { data: [], error: null },
-      { data: null, error: { message: "existing down" } }
-    ]);
+    const rpcFail = mockDb(
+      [
+        { data: [], error: null },
+        { data: [], error: null }
+      ],
+      [{ data: null, error: { message: "rpc down" } }]
+    );
     await expect(
-      upsertSquarePayments(BIZ, [{ ...record(), buyerPhone: null }], existingFail as never)
-    ).rejects.toThrow("upsertSquarePayments existing: existing down");
-
-    const upsertFail = mockDb([
-      { data: [], error: null },
-      { data: [], error: null },
-      { data: [], error: null },
-      { data: null, error: { message: "upsert down" } }
-    ]);
-    await expect(
-      upsertSquarePayments(BIZ, [{ ...record(), buyerPhone: null }], upsertFail as never)
-    ).rejects.toThrow("upsertSquarePayments: upsert down");
+      upsertSquarePayments(BIZ, [{ ...record(), buyerPhone: null }], rpcFail as never)
+    ).rejects.toThrow("upsertSquarePayments: rpc down");
 
     const db = mockDb([
       { data: [], error: null },
-      { data: [], error: null },
-      { data: [], error: null },
-      { data: null, error: null }
+      { data: [], error: null }
     ]);
     vi.mocked(createSupabaseServiceClient).mockResolvedValue(db as never);
     await expect(
       upsertSquarePayments(BIZ, [{ ...record(), buyerPhone: null }])
     ).resolves.toBe(1);
+  });
+});
+
+describe("ledger helpers", () => {
+  it("filters to checkout-matched payments only", async () => {
+    const db = mockDb([
+      {
+        data: [{ id: "chk-1", square_payment_id: "PAY1", square_order_id: null }],
+        error: null
+      },
+      {
+        data: [{ id: "chk-2", square_payment_id: null, square_order_id: "ORD2" }],
+        error: null
+      }
+    ]);
+    const kept = await filterSquarePaymentsToCheckoutMatches(
+      BIZ,
+      [
+        { ...record(), buyerPhone: null },
+        { ...record({ id: "PAY2", orderId: "ORD2" }), buyerPhone: null },
+        { ...record({ id: "PAY3", orderId: "ORD3" }), buyerPhone: null },
+        { ...record({ id: "PAY4", orderId: null }), buyerPhone: null }
+      ],
+      db as never
+    );
+    expect(kept.map((p) => p.id)).toEqual(["PAY1", "PAY2"]);
+
+    const empty = mockDb([]);
+    await expect(filterSquarePaymentsToCheckoutMatches(BIZ, [], empty as never)).resolves.toEqual(
+      []
+    );
+    expect(empty.from).not.toHaveBeenCalled();
+
+    const def = mockDb([{ data: [], error: null }]);
+    vi.mocked(createSupabaseServiceClient).mockResolvedValue(def as never);
+    await expect(
+      filterSquarePaymentsToCheckoutMatches(BIZ, [
+        { ...record({ orderId: null }), buyerPhone: null }
+      ])
+    ).resolves.toEqual([]);
+  });
+
+  it("lists distinct owner businesses for a payment", async () => {
+    const db = mockDb([
+      {
+        data: [{ business_id: "biz-a" }, { business_id: "biz-a" }, { business_id: "biz-b" }],
+        error: null
+      }
+    ]);
+    await expect(listSquarePaymentOwnerBusinessIds("PAY1", db as never)).resolves.toEqual([
+      "biz-a",
+      "biz-b"
+    ]);
+    expect(db.chains[0].eq).toHaveBeenCalledWith("square_payment_id", "PAY1");
+
+    const none = mockDb([{ data: null, error: null }]);
+    await expect(listSquarePaymentOwnerBusinessIds("PAY9", none as never)).resolves.toEqual([]);
+
+    const fail = mockDb([{ data: null, error: { message: "owners down" } }]);
+    await expect(listSquarePaymentOwnerBusinessIds("PAY1", fail as never)).rejects.toThrow(
+      "listSquarePaymentOwnerBusinessIds: owners down"
+    );
+
+    const def = mockDb([{ data: [], error: null }]);
+    vi.mocked(createSupabaseServiceClient).mockResolvedValue(def as never);
+    await expect(listSquarePaymentOwnerBusinessIds("PAY1")).resolves.toEqual([]);
+  });
+
+  it("lists rows needing buyer contact, newest first, capped", async () => {
+    const db = mockDb([
+      {
+        data: [
+          { square_payment_id: "PAY2", customer_id: "C2" },
+          { square_payment_id: "PAY1", customer_id: "C1" }
+        ],
+        error: null
+      }
+    ]);
+    await expect(listSquarePaymentsNeedingBuyerContact(BIZ, 50, db as never)).resolves.toEqual([
+      { squarePaymentId: "PAY2", customerId: "C2" },
+      { squarePaymentId: "PAY1", customerId: "C1" }
+    ]);
+    expect(db.chains[0].eq).toHaveBeenCalledWith("buyer_redacted", false);
+    expect(db.chains[0].not).toHaveBeenCalledWith("customer_id", "is", null);
+    expect(db.chains[0].is).toHaveBeenCalledWith("buyer_email", null);
+    expect(db.chains[0].is).toHaveBeenCalledWith("buyer_phone", null);
+    expect(db.chains[0].limit).toHaveBeenCalledWith(50);
+
+    const none = mockDb([{ data: null, error: null }]);
+    await expect(listSquarePaymentsNeedingBuyerContact(BIZ, 5, none as never)).resolves.toEqual(
+      []
+    );
+
+    const fail = mockDb([{ data: null, error: { message: "backlog down" } }]);
+    await expect(listSquarePaymentsNeedingBuyerContact(BIZ, 5, fail as never)).rejects.toThrow(
+      "listSquarePaymentsNeedingBuyerContact: backlog down"
+    );
+
+    const def = mockDb([{ data: [], error: null }]);
+    vi.mocked(createSupabaseServiceClient).mockResolvedValue(def as never);
+    await expect(listSquarePaymentsNeedingBuyerContact(BIZ, 5)).resolves.toEqual([]);
+  });
+
+  it("fills buyer contact only on a still-unredacted, still-empty row", async () => {
+    const db = mockDb([{ data: [{ id: "row-1" }], error: null }]);
+    await expect(
+      updateSquarePaymentBuyerContact(
+        BIZ,
+        "PAY1",
+        { email: "liz@example.com", phone: "+14805550100" },
+        db as never
+      )
+    ).resolves.toBe(true);
+    expect(db.chains[0].update).toHaveBeenCalledWith({
+      buyer_email: "liz@example.com",
+      buyer_phone: "+14805550100"
+    });
+    expect(db.chains[0].eq).toHaveBeenCalledWith("buyer_redacted", false);
+    expect(db.chains[0].is).toHaveBeenCalledWith("buyer_email", null);
+    expect(db.chains[0].is).toHaveBeenCalledWith("buyer_phone", null);
+
+    const raced = mockDb([{ data: [], error: null }]);
+    await expect(
+      updateSquarePaymentBuyerContact(BIZ, "PAY1", { email: null, phone: null }, raced as never)
+    ).resolves.toBe(false);
+
+    const nullData = mockDb([{ data: null, error: null }]);
+    await expect(
+      updateSquarePaymentBuyerContact(BIZ, "PAY1", { email: null, phone: null }, nullData as never)
+    ).resolves.toBe(false);
+
+    const fail = mockDb([{ data: null, error: { message: "fill down" } }]);
+    await expect(
+      updateSquarePaymentBuyerContact(BIZ, "PAY1", { email: null, phone: null }, fail as never)
+    ).rejects.toThrow("updateSquarePaymentBuyerContact: fill down");
+
+    const def = mockDb([{ data: [{ id: "row-1" }], error: null }]);
+    vi.mocked(createSupabaseServiceClient).mockResolvedValue(def as never);
+    await expect(
+      updateSquarePaymentBuyerContact(BIZ, "PAY1", { email: "a@b.co", phone: null })
+    ).resolves.toBe(true);
   });
 });
