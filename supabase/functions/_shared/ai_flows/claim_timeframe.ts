@@ -10,7 +10,6 @@
 import { bareApprovalDigit } from "./owner_approval_reply.ts";
 import {
   collapseOfferCandidates,
-  matchOfferByLeadName,
   normalizeLeadName,
   type OfferCandidate
 } from "./offer_identity.ts";
@@ -96,11 +95,14 @@ export function parseNameThenDigitOfferReply(
   body: string
 ): { digit: string; name: string } | null {
   const text = normalizeOfferReply(body).replace(/[.!]+$/, "").trim();
-  // Name words start with a letter and may carry apostrophes, hyphens, and
-  // periods ("Mary-Jane", "O'Brien", "J. Smith"); the separator is a comma
-  // with optional surrounding space, or plain whitespace.
+  // Name words start with a letter and may carry combining marks (NFD text,
+  // e.g. "Mun\u0303oz" typed as n + combining tilde), apostrophes, hyphens,
+  // and periods ("Mary-Jane", "O'Brien", "J. Smith"); the separator is a
+  // comma with optional surrounding space, or plain whitespace.
   const m =
-    /^(\p{L}[\p{L}'\u2019.-]*(?:\s+\p{L}[\p{L}'\u2019.-]*)*)(?:\s*,\s*|\s+)([12])$/u.exec(text);
+    /^(\p{L}[\p{L}\p{M}'\u2019.-]*(?:\s+\p{L}[\p{L}\p{M}'\u2019.-]*)*)(?:\s*,\s*|\s+)([12])$/u.exec(
+      text
+    );
   if (!m) return null;
   const name = m[1].trim();
   if (name.length > MAX_CLAIM_TIMEFRAME_LEN) return null;
@@ -120,13 +122,28 @@ export function parseNameThenDigitOfferReply(
  * the reply keeps today's path with no new ask-back. That live-candidate
  * match is the false-positive guard; a customer texting "Table 2" or a
  * teammate naming a lead they do not hold ("Zelda, 1") claims nothing.
+ *
+ * The reversed form matches WHOLE WORDS only, deliberately stricter than the
+ * digit-first matcher (matchOfferByLeadName, unchanged): the normalized
+ * typed name must equal the candidate's full normalized label or one whole
+ * whitespace token of it (first, middle, or surname), with the same accent
+ * and case folding. The bare-space separator makes this shape collide with
+ * ordinary text, so a substring or prefix fragment must never claim or pass:
+ * "am 1" is not Jamie, "on 1" / "so 1" / "And 2" are not Anderson, "or 1" is
+ * not Ortiz, "Park 2" is not Parker. Two or more whole-word candidates still
+ * feed the comma branch, whose matcher answers "Which one?".
  */
 export function resolveNameFirstOfferReply(
   parsed: { digit: string; name: string },
   candidates: readonly OfferCandidate[]
 ): { digit: string; timeframe: string } | null {
-  const match = matchOfferByLeadName(collapseOfferCandidates(candidates), parsed.name);
-  if (match.kind === "none") return null;
+  const query = normalizeLeadName(parsed.name);
+  if (!query) return null;
+  const hits = collapseOfferCandidates(candidates).filter((c) => {
+    const label = normalizeLeadName(c.leadLabel);
+    return label.length > 0 && (label === query || label.split(" ").includes(query));
+  });
+  if (hits.length === 0) return null;
   return { digit: parsed.digit, timeframe: parsed.name };
 }
 

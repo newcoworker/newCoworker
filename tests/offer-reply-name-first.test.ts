@@ -247,6 +247,118 @@ describe("resolveNameFirstOfferReply guards on the sender's live candidates", ()
   });
 });
 
+describe("resolveNameFirstOfferReply requires a whole-word name match", () => {
+  const jamie: OfferCandidate = {
+    runId: "run-jamie",
+    leadLabel: "Jamie Lee",
+    leadPhone: "+15551230005"
+  };
+  const anderson: OfferCandidate = {
+    runId: "run-anderson",
+    leadLabel: "Bob Anderson",
+    leadPhone: "+15551230006"
+  };
+  const ortiz: OfferCandidate = {
+    runId: "run-ortiz",
+    leadLabel: "Ana Ortiz",
+    leadPhone: "+15551230007"
+  };
+  const iris: OfferCandidate = {
+    runId: "run-iris",
+    leadLabel: "Iris Lee",
+    leadPhone: "+15551230008"
+  };
+
+  it("never claims or passes on a substring or prefix fragment", () => {
+    // The bare-space separator makes these read as ordinary text; none of
+    // them may enter the comma branch, so no claim, no pass, no ask-back.
+    expect(resolve("am 1", [jamie])).toBeNull();
+    expect(resolve("on 1", [anderson])).toBeNull();
+    expect(resolve("so 1", [anderson])).toBeNull();
+    expect(resolve("or 1", [ortiz])).toBeNull();
+    expect(resolve("Park 2", [glennOffer])).toBeNull();
+    expect(resolve("C,1", [carlosOffer])).toBeNull();
+    expect(resolve("Car 1", [carlosOffer])).toBeNull();
+  });
+
+  it("never asks back on a one-letter or prefix fragment either", () => {
+    expect(resolve("a 1", [anderson])).toBeNull();
+    expect(resolve("an 1", [anderson])).toBeNull();
+    expect(resolve("I 1", [iris])).toBeNull();
+    expect(resolve("And 2", [anderson])).toBeNull();
+  });
+
+  it("still resolves full labels and whole first, middle, and surname tokens", () => {
+    expect(resolve("Carlos,1", [carlosOffer])).toEqual({ digit: "1", timeframe: "Carlos" });
+    expect(resolve("Carlos 1", [carlosOffer])).toEqual({ digit: "1", timeframe: "Carlos" });
+    expect(resolve("Carlos Othon,1", [carlosOffer])).toEqual({
+      digit: "1",
+      timeframe: "Carlos Othon"
+    });
+    expect(resolve("Othon,1", [carlosOffer])).toEqual({ digit: "1", timeframe: "Othon" });
+    expect(resolve("Glenn,1", [glennOffer])).toEqual({ digit: "1", timeframe: "Glenn" });
+    expect(resolve("Lee,2", [jamie])).toEqual({ digit: "2", timeframe: "Lee" });
+    expect(resolve("*Carlos, 1*", [carlosOffer])).toEqual({ digit: "1", timeframe: "Carlos" });
+  });
+
+  it("ignores candidates with no captured name and unmatchable typed names", () => {
+    const unnamed: OfferCandidate = { runId: "run-unnamed", leadLabel: "", leadPhone: "" };
+    expect(resolve("Carlos, 1", [unnamed, carlosOffer])).toEqual({
+      digit: "1",
+      timeframe: "Carlos"
+    });
+    expect(resolve("Carlos, 1", [unnamed])).toBeNull();
+    expect(resolveNameFirstOfferReply({ digit: "1", name: "---" }, [carlosOffer])).toBeNull();
+  });
+
+  it("leaves digit-first partial matching unchanged", () => {
+    // "1, Carl" keeps the digit-first matcher's substring/prefix behavior;
+    // only the reversed form got stricter.
+    expect(parseClaimWithTimeframe("1, Carl")).toEqual({ digit: "1", timeframe: "Carl" });
+    expect(parseNameThenDigitOfferReply("1, Carl")).toBeNull();
+    expect(matchOfferByLeadName([carlosOffer], "Carl").kind).toBe("one");
+  });
+});
+
+describe("NFD accented names parse and resolve", () => {
+  const sofia: OfferCandidate = {
+    runId: "run-sofia-nfd",
+    leadLabel: "Sof\u00eda Mu\u00f1oz",
+    leadPhone: "+15551230009"
+  };
+
+  it("parses combining-mark (NFD) names", () => {
+    expect(parseNameThenDigitOfferReply("Mun\u0303oz, 1")).toEqual({
+      digit: "1",
+      name: "Mun\u0303oz"
+    });
+    expect(parseNameThenDigitOfferReply("Sofi\u0301a, 1")).toEqual({
+      digit: "1",
+      name: "Sofi\u0301a"
+    });
+  });
+
+  it("resolves NFD typed names against accented lead labels", () => {
+    expect(resolve("Mun\u0303oz, 1", [sofia])).toEqual({
+      digit: "1",
+      timeframe: "Mun\u0303oz"
+    });
+    expect(resolve("Sofi\u0301a, 1", [sofia])).toEqual({
+      digit: "1",
+      timeframe: "Sofi\u0301a"
+    });
+    expect(resolve("Sofi\u0301a Mun\u0303oz, 1", [sofia])).toEqual({
+      digit: "1",
+      timeframe: "Sofi\u0301a Mun\u0303oz"
+    });
+  });
+
+  it("still rejects a name that does not start with a letter", () => {
+    expect(parseNameThenDigitOfferReply("\u0303oz, 1")).toBeNull();
+    expect(parseNameThenDigitOfferReply("1Munoz, 1")).toBeNull();
+  });
+});
+
 describe("telnyx-sms-inbound wiring (source pins)", () => {
   const webhook = readFileSync("supabase/functions/telnyx-sms-inbound/index.ts", "utf8");
 
