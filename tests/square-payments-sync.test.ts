@@ -18,7 +18,11 @@ vi.mock("@/lib/db/square-connections", () => ({
   updateSquarePaymentsSyncState: vi.fn(async () => undefined)
 }));
 vi.mock("@/lib/db/square-payment-ledger", () => ({
-  upsertSquarePayments: vi.fn(async () => 1)
+  upsertSquarePayments: vi.fn(async () => 1),
+  filterSquarePaymentsToCheckoutMatches: vi.fn(async (_biz: string, payments: unknown[]) => payments),
+  listSquarePaymentOwnerBusinessIds: vi.fn(async () => []),
+  listSquarePaymentsNeedingBuyerContact: vi.fn(async () => []),
+  updateSquarePaymentBuyerContact: vi.fn(async () => true)
 }));
 vi.mock("@/lib/db/square-payments", () => ({
   findSquarePaymentForWebhook: vi.fn(),
@@ -41,7 +45,14 @@ import {
   listSquareConnectionsByMerchant,
   updateSquarePaymentsSyncState
 } from "@/lib/db/square-connections";
-import { upsertSquarePayments } from "@/lib/db/square-payment-ledger";
+import {
+  filterSquarePaymentsToCheckoutMatches,
+  listSquarePaymentOwnerBusinessIds,
+  listSquarePaymentsNeedingBuyerContact,
+  updateSquarePaymentBuyerContact,
+  upsertSquarePayments
+} from "@/lib/db/square-payment-ledger";
+import { logger } from "@/lib/logger";
 import {
   findSquarePaymentForWebhook,
   setSquarePaymentStatus
@@ -109,6 +120,12 @@ beforeEach(() => {
   vi.mocked(updateSquarePaymentsSyncState).mockResolvedValue(undefined);
   vi.mocked(upsertSquarePayments).mockResolvedValue(1);
   vi.mocked(listSquareConnectionsByMerchant).mockResolvedValue([]);
+  vi.mocked(filterSquarePaymentsToCheckoutMatches).mockImplementation(
+    async (_biz, payments) => payments
+  );
+  vi.mocked(listSquarePaymentOwnerBusinessIds).mockResolvedValue([]);
+  vi.mocked(listSquarePaymentsNeedingBuyerContact).mockResolvedValue([]);
+  vi.mocked(updateSquarePaymentBuyerContact).mockResolvedValue(true);
 });
 
 describe("syncSquarePaymentsForConnection", () => {
@@ -272,7 +289,6 @@ describe("syncSquarePaymentsForConnection", () => {
       cursor: null,
       conn: c
     });
-    vi.mocked(getSquareCustomerContact).mockRejectedValueOnce(new Error("nope"));
     const result = await syncSquarePaymentsForConnection(c, { now: NOW });
     expect(result.outcome).toBe("synced");
     expect(vi.mocked(upsertSquarePayments).mock.calls[0][1][0]).toMatchObject({
@@ -299,6 +315,259 @@ describe("syncSquarePaymentsForConnection", () => {
     vi.mocked(upsertSquarePayments).mockResolvedValueOnce(105);
     await syncSquarePaymentsForConnection(c, { now: NOW });
     expect(getSquareCustomerContact).toHaveBeenCalledTimes(100);
+  });
+
+  it("shared merchant, same location: ingests checkout-matched payments only", async () => {
+    const c = conn();
+    vi.mocked(listSquareConnectionsByMerchant).mockResolvedValue([
+      c,
+      conn({ business_id: "biz-b" })
+    ]);
+    const mine = payment({ id: "MINE" });
+    const theirs = payment({ id: "THEIRS", customerId: "C9", buyerEmail: "other@example.com" });
+    vi.mocked(listSquarePaymentsPage).mockResolvedValueOnce({
+      payments: [mine, theirs],
+      cursor: null,
+      conn: c
+    });
+    vi.mocked(filterSquarePaymentsToCheckoutMatches).mockImplementationOnce(
+      async (_biz, payments) => payments.filter((row) => row.id === "MINE")
+    );
+    vi.mocked(upsertSquarePayments).mockResolvedValueOnce(1);
+    const result = await syncSquarePaymentsForConnection(c, { now: NOW });
+    expect(result).toEqual({ businessId: BIZ, outcome: "synced", payments: 1 });
+    expect(filterSquarePaymentsToCheckoutMatches).toHaveBeenCalledWith(
+      BIZ,
+      expect.arrayContaining([expect.objectContaining({ id: "THEIRS" })])
+    );
+    const rows = vi.mocked(upsertSquarePayments).mock.calls[0][1];
+    expect(rows.map((row) => row.id)).toEqual(["MINE"]);
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.stringContaining("shared merchant"),
+      expect.objectContaining({ businessId: BIZ })
+    );
+  });
+
+  it("shared merchant, distinct locations: location guard drops other-location sales", async () => {
+    const c = conn();
+    vi.mocked(listSquareConnectionsByMerchant).mockResolvedValue([
+      c,
+      conn({ business_id: "biz-b", locationId: "LOC2" })
+    ]);
+    vi.mocked(listSquarePaymentsPage).mockResolvedValueOnce({
+      payments: [
+        payment({ id: "HERE" }),
+        payment({ id: "THERE", locationId: "LOC2" }),
+        payment({ id: "NOWHERE", locationId: null })
+      ],
+      cursor: null,
+      conn: c
+    });
+    vi.mocked(upsertSquarePayments).mockResolvedValueOnce(1);
+    await syncSquarePaymentsForConnection(c, { now: NOW });
+    expect(filterSquarePaymentsToCheckoutMatches).not.toHaveBeenCalled();
+    const rows = vi.mocked(upsertSquarePayments).mock.calls[0][1];
+    expect(rows.map((row) => row.id)).toEqual(["HERE"]);
+  });
+
+  it("shared merchant with a locationless connection is ambiguous", async () => {
+    const c = conn();
+    vi.mocked(listSquareConnectionsByMerchant).mockResolvedValue([
+      c,
+      conn({ business_id: "biz-b", locationId: "" })
+    ]);
+    vi.mocked(listSquarePaymentsPage).mockResolvedValueOnce({
+      payments: [payment()],
+      cursor: null,
+      conn: c
+    });
+    await syncSquarePaymentsForConnection(c, { now: NOW });
+    expect(filterSquarePaymentsToCheckoutMatches).toHaveBeenCalledTimes(1);
+
+    // This connection locationless, the other located: still ambiguous.
+    vi.clearAllMocks();
+    vi.mocked(updateSquarePaymentsSyncState).mockResolvedValue(undefined);
+    vi.mocked(upsertSquarePayments).mockResolvedValue(1);
+    vi.mocked(listSquarePaymentsNeedingBuyerContact).mockResolvedValue([]);
+    vi.mocked(filterSquarePaymentsToCheckoutMatches).mockImplementation(
+      async (_biz, payments) => payments
+    );
+    const bare = conn({ locationId: "" });
+    vi.mocked(listSquareConnectionsByMerchant).mockResolvedValue([
+      bare,
+      conn({ business_id: "biz-b" })
+    ]);
+    vi.mocked(listSquarePaymentsPage).mockResolvedValueOnce({
+      payments: [payment()],
+      cursor: null,
+      conn: bare
+    });
+    await syncSquarePaymentsForConnection(bare, { now: NOW });
+    expect(filterSquarePaymentsToCheckoutMatches).toHaveBeenCalledTimes(1);
+  });
+
+  it("inactive or tokenless sharers do not make the merchant ambiguous", async () => {
+    const c = conn();
+    vi.mocked(listSquareConnectionsByMerchant).mockResolvedValue([
+      c,
+      conn({ business_id: "biz-b", is_active: false }),
+      conn({ business_id: "biz-c", accessToken: "" })
+    ]);
+    vi.mocked(listSquarePaymentsPage).mockResolvedValueOnce({
+      payments: [payment()],
+      cursor: null,
+      conn: c
+    });
+    await syncSquarePaymentsForConnection(c, { now: NOW });
+    expect(filterSquarePaymentsToCheckoutMatches).not.toHaveBeenCalled();
+  });
+
+  it("a failed sharing check ingests checkout-matched payments only", async () => {
+    const c = conn();
+    vi.mocked(listSquareConnectionsByMerchant).mockRejectedValueOnce(new Error("db down"));
+    vi.mocked(listSquarePaymentsPage).mockResolvedValueOnce({
+      payments: [payment()],
+      cursor: null,
+      conn: c
+    });
+    const result = await syncSquarePaymentsForConnection(c, { now: NOW });
+    expect(result.outcome).toBe("synced");
+    expect(filterSquarePaymentsToCheckoutMatches).toHaveBeenCalledTimes(1);
+    expect(logger.warn).toHaveBeenCalledWith(
+      "square-payments-sync: merchant sharing check failed",
+      expect.objectContaining({ error: "db down" })
+    );
+
+    vi.mocked(listSquareConnectionsByMerchant).mockRejectedValueOnce("string failure");
+    vi.mocked(listSquarePaymentsPage).mockResolvedValueOnce({
+      payments: [],
+      cursor: null,
+      conn: c
+    });
+    await syncSquarePaymentsForConnection(c, { now: NOW });
+    expect(logger.warn).toHaveBeenCalledWith(
+      "square-payments-sync: merchant sharing check failed",
+      expect.objectContaining({ error: "string failure" })
+    );
+  });
+
+  it("drains the buyer-contact backlog with leftover lookup budget", async () => {
+    const c = conn();
+    vi.mocked(listSquarePaymentsPage).mockResolvedValueOnce({
+      payments: [payment({ id: "P1", customerId: "C1" })],
+      cursor: null,
+      conn: c
+    });
+    vi.mocked(getSquareCustomerContact)
+      .mockResolvedValueOnce({ email: "liz@example.com", phone: "+14805550100", conn: c })
+      .mockResolvedValueOnce({ email: null, phone: "+14805550101", conn: c })
+      .mockResolvedValueOnce({ email: null, phone: null, conn: c });
+    vi.mocked(listSquarePaymentsNeedingBuyerContact).mockResolvedValueOnce([
+      // C1 is already cached from the listing pass: no second lookup.
+      { squarePaymentId: "OLD1", customerId: "C1" },
+      { squarePaymentId: "OLD2", customerId: "C2" },
+      // Resolves to nothing: left for a later run, no write.
+      { squarePaymentId: "OLD3", customerId: "C3" }
+    ]);
+    const result = await syncSquarePaymentsForConnection(c, { now: NOW });
+    expect(result.outcome).toBe("synced");
+    expect(listSquarePaymentsNeedingBuyerContact).toHaveBeenCalledWith(BIZ, 99);
+    expect(getSquareCustomerContact).toHaveBeenCalledTimes(3);
+    expect(updateSquarePaymentBuyerContact).toHaveBeenCalledWith(BIZ, "OLD1", {
+      email: "liz@example.com",
+      phone: "+14805550100"
+    });
+    expect(updateSquarePaymentBuyerContact).toHaveBeenCalledWith(BIZ, "OLD2", {
+      email: null,
+      phone: "+14805550101"
+    });
+    expect(updateSquarePaymentBuyerContact).toHaveBeenCalledTimes(2);
+
+    // A failed backlog lookup leaves the row for a later run.
+    vi.mocked(listSquarePaymentsPage).mockResolvedValueOnce({
+      payments: [],
+      cursor: null,
+      conn: c
+    });
+    vi.mocked(listSquarePaymentsNeedingBuyerContact).mockResolvedValueOnce([
+      { squarePaymentId: "OLD9", customerId: "C9" }
+    ]);
+    vi.mocked(getSquareCustomerContact).mockRejectedValueOnce(new Error("nope"));
+    const again = await syncSquarePaymentsForConnection(c, { now: NOW });
+    expect(again.outcome).toBe("synced");
+    expect(updateSquarePaymentBuyerContact).toHaveBeenCalledTimes(2);
+  });
+
+  it("backlog stops at the budget, survives lookup and read failures", async () => {
+    const c = conn();
+    const many = Array.from({ length: 99 }, (_, i) =>
+      payment({ id: `P${i}`, customerId: `C${i}` })
+    );
+    vi.mocked(listSquarePaymentsPage).mockResolvedValueOnce({
+      payments: many,
+      cursor: null,
+      conn: c
+    });
+    vi.mocked(getSquareCustomerContact).mockResolvedValue({
+      email: null,
+      phone: null,
+      conn: c
+    });
+    // One lookup left; the backlog read returns more rows than that.
+    vi.mocked(listSquarePaymentsNeedingBuyerContact).mockResolvedValueOnce([
+      { squarePaymentId: "OLD1", customerId: "CX" },
+      { squarePaymentId: "OLD2", customerId: "CY" }
+    ]);
+    const result = await syncSquarePaymentsForConnection(c, { now: NOW });
+    expect(result.outcome).toBe("synced");
+    expect(updateSquarePaymentBuyerContact).not.toHaveBeenCalled();
+
+    // Backlog read failure: sync still succeeds, warning logged.
+    vi.mocked(listSquarePaymentsPage).mockResolvedValueOnce({
+      payments: [],
+      cursor: null,
+      conn: c
+    });
+    vi.mocked(listSquarePaymentsNeedingBuyerContact).mockRejectedValueOnce(
+      new Error("backlog down")
+    );
+    const again = await syncSquarePaymentsForConnection(c, { now: NOW });
+    expect(again.outcome).toBe("synced");
+    expect(logger.warn).toHaveBeenCalledWith(
+      "square-payments-sync: buyer contact backlog failed",
+      expect.objectContaining({ error: "backlog down" })
+    );
+
+    vi.mocked(listSquarePaymentsPage).mockResolvedValueOnce({
+      payments: [],
+      cursor: null,
+      conn: c
+    });
+    vi.mocked(listSquarePaymentsNeedingBuyerContact).mockRejectedValueOnce("string failure");
+    await syncSquarePaymentsForConnection(c, { now: NOW });
+    expect(logger.warn).toHaveBeenCalledWith(
+      "square-payments-sync: buyer contact backlog failed",
+      expect.objectContaining({ error: "string failure" })
+    );
+  });
+
+  it("skips the backlog entirely when the listing spent the budget", async () => {
+    const c = conn();
+    const many = Array.from({ length: 105 }, (_, i) =>
+      payment({ id: `P${i}`, customerId: `C${i}` })
+    );
+    vi.mocked(listSquarePaymentsPage).mockResolvedValueOnce({
+      payments: many,
+      cursor: null,
+      conn: c
+    });
+    vi.mocked(getSquareCustomerContact).mockResolvedValue({
+      email: "a@example.com",
+      phone: null,
+      conn: c
+    });
+    await syncSquarePaymentsForConnection(c, { now: NOW });
+    expect(listSquarePaymentsNeedingBuyerContact).not.toHaveBeenCalled();
   });
 });
 
@@ -375,6 +644,7 @@ describe("runSquarePaymentsSync", () => {
 
 const FULL_PAYMENT = {
   id: "PAY1",
+  location_id: "LOC",
   status: "COMPLETED",
   source_type: "CARD",
   amount_money: { amount: 10000, currency: "USD" },
@@ -574,5 +844,169 @@ describe("webhook ledger writes", () => {
         })
       ).resolves.toBe("ok");
     }
+  });
+
+  it("shared merchant: unique location attributes a POS payment", async () => {
+    vi.mocked(findSquarePaymentForWebhook).mockResolvedValueOnce(null);
+    vi.mocked(listSquareConnectionsByMerchant).mockResolvedValueOnce([
+      conn(),
+      conn({ business_id: "biz-b", locationId: "LOC2" })
+    ]);
+    await expect(
+      processSquareWebhook(paymentEvent({ ...FULL_PAYMENT, location_id: "LOC2" }))
+    ).resolves.toBe("ok");
+    expect(upsertSquarePayments).toHaveBeenCalledWith("biz-b", [
+      expect.objectContaining({ id: "PAY1" })
+    ]);
+    expect(listSquarePaymentOwnerBusinessIds).not.toHaveBeenCalled();
+  });
+
+  it("shared merchant: existing ledger row attributes a POS payment", async () => {
+    vi.mocked(findSquarePaymentForWebhook).mockResolvedValueOnce(null);
+    vi.mocked(listSquareConnectionsByMerchant).mockResolvedValueOnce([
+      conn(),
+      conn({ business_id: "biz-b" })
+    ]);
+    vi.mocked(listSquarePaymentOwnerBusinessIds).mockResolvedValueOnce(["biz-b"]);
+    await expect(processSquareWebhook(paymentEvent(FULL_PAYMENT))).resolves.toBe("ok");
+    expect(upsertSquarePayments).toHaveBeenCalledWith("biz-b", [
+      expect.objectContaining({ id: "PAY1" })
+    ]);
+
+    // No location on the payment either: owners still decide.
+    vi.mocked(findSquarePaymentForWebhook).mockResolvedValueOnce(null);
+    vi.mocked(listSquareConnectionsByMerchant).mockResolvedValueOnce([
+      conn(),
+      conn({ business_id: "biz-b", locationId: "LOC2" })
+    ]);
+    vi.mocked(listSquarePaymentOwnerBusinessIds).mockResolvedValueOnce([BIZ]);
+    const { location_id: _dropped, ...noLocation } = FULL_PAYMENT;
+    await expect(processSquareWebhook(paymentEvent(noLocation))).resolves.toBe("ok");
+    expect(upsertSquarePayments).toHaveBeenCalledWith(BIZ, [
+      expect.objectContaining({ id: "PAY1" })
+    ]);
+  });
+
+  it("sole connection at another location skips; locationless sole records", async () => {
+    vi.mocked(findSquarePaymentForWebhook).mockResolvedValueOnce(null);
+    vi.mocked(listSquareConnectionsByMerchant).mockResolvedValueOnce([conn()]);
+    await expect(
+      processSquareWebhook(paymentEvent({ ...FULL_PAYMENT, location_id: "LOC2" }))
+    ).resolves.toBe("ok");
+    expect(upsertSquarePayments).not.toHaveBeenCalled();
+
+    vi.mocked(findSquarePaymentForWebhook).mockResolvedValueOnce(null);
+    vi.mocked(listSquareConnectionsByMerchant).mockResolvedValueOnce([
+      conn({ locationId: "" })
+    ]);
+    await expect(
+      processSquareWebhook(paymentEvent({ ...FULL_PAYMENT, location_id: "LOC2" }))
+    ).resolves.toBe("ok");
+    expect(upsertSquarePayments).toHaveBeenCalledWith(BIZ, [
+      expect.objectContaining({ id: "PAY1" })
+    ]);
+  });
+
+  it("owner lookup failure asks Square to retry", async () => {
+    vi.mocked(findSquarePaymentForWebhook).mockResolvedValueOnce(null);
+    vi.mocked(listSquareConnectionsByMerchant).mockResolvedValueOnce([
+      conn(),
+      conn({ business_id: "biz-b" })
+    ]);
+    vi.mocked(listSquarePaymentOwnerBusinessIds).mockRejectedValueOnce(new Error("db down"));
+    await expect(processSquareWebhook(paymentEvent(FULL_PAYMENT))).resolves.toBe("retry");
+  });
+
+  it("shared merchant refund refreshes the owning business row, however old", async () => {
+    vi.mocked(findSquarePaymentForWebhook).mockResolvedValueOnce(null);
+    vi.mocked(listSquareConnectionsByMerchant).mockResolvedValueOnce([
+      conn(),
+      conn({ business_id: "biz-b" })
+    ]);
+    vi.mocked(listSquarePaymentOwnerBusinessIds).mockResolvedValueOnce(["biz-b"]);
+    vi.mocked(getSquarePayment).mockResolvedValueOnce({
+      payment: payment({ refundedCents: 10000 }),
+      conn: conn({ business_id: "biz-b" })
+    });
+    await expect(
+      processSquareWebhook({
+        type: "refund.updated",
+        merchant_id: "M1",
+        data: { object: { refund: { payment_id: "PAY1", status: "COMPLETED" } } }
+      })
+    ).resolves.toBe("ok");
+    expect(getSquarePayment).toHaveBeenCalledWith(
+      expect.objectContaining({ business_id: "biz-b" }),
+      "PAY1"
+    );
+    expect(upsertSquarePayments).toHaveBeenCalledWith("biz-b", [
+      expect.objectContaining({ id: "PAY1", refundedCents: 10000 })
+    ]);
+  });
+
+  it("shared merchant refund skips owners without a live connection", async () => {
+    vi.mocked(findSquarePaymentForWebhook).mockResolvedValueOnce(null);
+    vi.mocked(listSquareConnectionsByMerchant).mockResolvedValueOnce([
+      conn(),
+      conn({ business_id: "biz-b" })
+    ]);
+    vi.mocked(listSquarePaymentOwnerBusinessIds).mockResolvedValueOnce([
+      "biz-gone",
+      "biz-b"
+    ]);
+    vi.mocked(getSquarePayment).mockResolvedValueOnce({ payment: null, conn: conn() });
+    await expect(
+      processSquareWebhook({
+        type: "refund.updated",
+        merchant_id: "M1",
+        data: { object: { refund: { payment_id: "PAY1", status: "COMPLETED" } } }
+      })
+    ).resolves.toBe("ok");
+    expect(getSquarePayment).toHaveBeenCalledTimes(1);
+    expect(upsertSquarePayments).not.toHaveBeenCalled();
+  });
+
+  it("checkout refund re-reads through any live connection on the merchant", async () => {
+    vi.mocked(findSquarePaymentForWebhook).mockResolvedValueOnce({
+      id: "chk-1",
+      business_id: BIZ,
+      status: "refunded"
+    } as never);
+    vi.mocked(listSquareConnectionsByMerchant).mockResolvedValueOnce([
+      conn({ is_active: false }),
+      conn({ business_id: "biz-b" })
+    ]);
+    vi.mocked(getSquarePayment).mockResolvedValueOnce({
+      payment: payment({ refundedCents: 5000 }),
+      conn: conn({ business_id: "biz-b" })
+    });
+    await expect(
+      processSquareWebhook({
+        type: "refund.updated",
+        merchant_id: "M1",
+        data: { object: { refund: { payment_id: "PAY1", status: "COMPLETED" } } }
+      })
+    ).resolves.toBe("ok");
+    expect(upsertSquarePayments).toHaveBeenCalledWith(BIZ, [
+      expect.objectContaining({ refundedCents: 5000 })
+    ]);
+
+    // No live connection at all: nothing to re-read through.
+    vi.mocked(findSquarePaymentForWebhook).mockResolvedValueOnce({
+      id: "chk-1",
+      business_id: BIZ,
+      status: "refunded"
+    } as never);
+    vi.mocked(listSquareConnectionsByMerchant).mockResolvedValueOnce([
+      conn({ is_active: false })
+    ]);
+    await expect(
+      processSquareWebhook({
+        type: "refund.updated",
+        merchant_id: "M1",
+        data: { object: { refund: { payment_id: "PAY1", status: "COMPLETED" } } }
+      })
+    ).resolves.toBe("ok");
+    expect(getSquarePayment).toHaveBeenCalledTimes(1);
   });
 });

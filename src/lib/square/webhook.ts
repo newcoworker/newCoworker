@@ -11,12 +11,21 @@
  * card within seconds instead of waiting for the hourly sync. A refund
  * event carries only the refund, so the payment is re-read from Square to
  * get the cumulative refunded total. When several businesses share one
- * merchant and the payment matches no checkout row, the webhook cannot
- * tell whose sale it is; the per-connection sync attributes it instead.
+ * merchant and the payment matches no checkout row, attribution needs
+ * a unique signal: the payment's location_id matching exactly one live
+ * connection, or an existing ledger row naming the owning business.
+ * With neither, the webhook skips it rather than guess (the sync is
+ * equally conservative, so an unattributable shared-merchant POS sale
+ * is never ingested into the wrong tenant). Refunds of already-ingested
+ * payments always update their owning business, however old the
+ * payment is, because the hourly sync only re-lists a one-day overlap.
  */
 import { findSquarePaymentForWebhook, setSquarePaymentStatus } from "@/lib/db/square-payments";
 import { listSquareConnectionsByMerchant } from "@/lib/db/square-connections";
-import { upsertSquarePayments } from "@/lib/db/square-payment-ledger";
+import {
+  listSquarePaymentOwnerBusinessIds,
+  upsertSquarePayments
+} from "@/lib/db/square-payment-ledger";
 import { getSquarePayment } from "@/lib/square/api";
 import { SquareOAuthError } from "@/lib/square/errors";
 import { revokeSquareMerchant } from "@/lib/square/disconnect";
@@ -29,14 +38,38 @@ import {
 
 export type SquareWebhookOutcome = "ok" | "retry";
 
+type LiveConnection = Awaited<ReturnType<typeof listSquareConnectionsByMerchant>>[number];
+
+function liveConnections(rows: LiveConnection[]): LiveConnection[] {
+  return rows.filter((row) => row.is_active && row.accessToken.length > 0);
+}
+
 /**
- * The one live connection for a merchant, or null when there is none or
- * several businesses share it (attribution would be a guess).
+ * Businesses a payment event with no checkout row belongs to. A sole
+ * live connection owns it when the location agrees (or it has none
+ * recorded). On a shared merchant, a location_id matching exactly one
+ * live connection attributes it; failing that, the businesses already
+ * holding a ledger row for the payment (usually one) get the update.
+ * Empty when nothing attributes it: skip rather than leak across
+ * tenants.
  */
-async function soleMerchantConnection(merchantId: string) {
-  const rows = await listSquareConnectionsByMerchant(merchantId);
-  const live = rows.filter((row) => row.is_active && row.accessToken.length > 0);
-  return live.length === 1 ? live[0] : null;
+async function ledgerPaymentOwners(
+  merchantId: string,
+  payment: SquarePaymentRecord
+): Promise<string[]> {
+  const live = liveConnections(await listSquareConnectionsByMerchant(merchantId));
+  if (live.length === 1) {
+    const only = live[0];
+    if (!only.locationId || payment.locationId === only.locationId) {
+      return [only.business_id];
+    }
+    return [];
+  }
+  if (payment.locationId) {
+    const byLocation = live.filter((row) => row.locationId === payment.locationId);
+    if (byLocation.length === 1) return [byLocation[0].business_id];
+  }
+  return listSquarePaymentOwnerBusinessIds(payment.id);
 }
 
 /** Ledger write for a payment event; false asks Square to retry. */
@@ -47,9 +80,12 @@ async function recordLedgerPayment(
 ): Promise<boolean> {
   if (!payment) return true;
   try {
-    const owner = businessId ?? (await soleMerchantConnection(merchantId))?.business_id ?? null;
-    if (!owner) return true;
-    await upsertSquarePayments(owner, [{ ...payment, buyerPhone: null }]);
+    const owners = businessId
+      ? [businessId]
+      : await ledgerPaymentOwners(merchantId, payment);
+    for (const owner of owners) {
+      await upsertSquarePayments(owner, [{ ...payment, buyerPhone: null }]);
+    }
     return true;
   } catch {
     return false;
@@ -59,6 +95,11 @@ async function recordLedgerPayment(
 /**
  * Ledger refresh for a completed refund: re-read the payment so
  * refunded_cents is Square's cumulative total, not one partial refund.
+ * With a checkout row the owning business is known and any live
+ * connection on the merchant can re-read the payment. Without one, a
+ * sole connection owns it; on a shared merchant every business
+ * already holding a ledger row for the payment gets its row refreshed
+ * through its own connection, however old the payment is.
  */
 async function recordLedgerRefund(
   merchantId: string,
@@ -66,17 +107,33 @@ async function recordLedgerRefund(
   paymentId: string
 ): Promise<boolean> {
   try {
-    const rows = await listSquareConnectionsByMerchant(merchantId);
-    const live = rows.filter((row) => row.is_active && row.accessToken.length > 0);
-    const conn = businessId
-      ? (live.find((row) => row.business_id === businessId) ?? null)
-      : live.length === 1
-        ? live[0]
-        : null;
-    if (!conn) return true;
-    const { payment } = await getSquarePayment(conn, paymentId);
-    if (payment) {
-      await upsertSquarePayments(conn.business_id, [{ ...payment, buyerPhone: null }]);
+    const live = liveConnections(await listSquareConnectionsByMerchant(merchantId));
+    if (businessId) {
+      const conn = live.find((row) => row.business_id === businessId) ?? live[0] ?? null;
+      if (!conn) return true;
+      const { payment } = await getSquarePayment(conn, paymentId);
+      if (payment) {
+        await upsertSquarePayments(businessId, [{ ...payment, buyerPhone: null }]);
+      }
+      return true;
+    }
+    if (live.length === 1) {
+      const { payment } = await getSquarePayment(live[0], paymentId);
+      if (payment) {
+        await upsertSquarePayments(live[0].business_id, [
+          { ...payment, buyerPhone: null }
+        ]);
+      }
+      return true;
+    }
+    const owners = await listSquarePaymentOwnerBusinessIds(paymentId);
+    for (const owner of owners) {
+      const conn = live.find((row) => row.business_id === owner);
+      if (!conn) continue;
+      const { payment } = await getSquarePayment(conn, paymentId);
+      if (payment) {
+        await upsertSquarePayments(owner, [{ ...payment, buyerPhone: null }]);
+      }
     }
     return true;
   } catch (err) {

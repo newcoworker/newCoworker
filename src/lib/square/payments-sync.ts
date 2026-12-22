@@ -11,6 +11,16 @@
  * its cursor (with the begin_time it belongs to) and the next run
  * resumes that listing rather than restarting it.
  *
+ * Shared merchants: when several businesses authorized the same
+ * merchant and location does not separate them (same location_id, or
+ * a connection with none), an unmatched POS payment cannot be
+ * attributed without guessing, so only payments matching this
+ * business's own checkout rows are ingested and the rest are skipped
+ * with a warning. Guessing would leak another tenant's buyer email,
+ * phone, and customer id into this business's revenue. When locations
+ * do separate the tenants, the listing is scoped by location_id and
+ * re-checked client-side.
+ *
  * A grant that predates PAYMENTS_READ answers 403. That is not a sync
  * failure to page on: the connection records
  * payments_sync_error='insufficient_scopes' and the revenue card shows
@@ -25,9 +35,13 @@ import { SquareOAuthError } from "@/lib/square/errors";
 import type { SquareConnectionRow } from "@/lib/db/square-connections";
 import {
   listActiveSquareConnections,
+  listSquareConnectionsByMerchant,
   updateSquarePaymentsSyncState
 } from "@/lib/db/square-connections";
 import {
+  filterSquarePaymentsToCheckoutMatches,
+  listSquarePaymentsNeedingBuyerContact,
+  updateSquarePaymentBuyerContact,
   upsertSquarePayments,
   type SquareLedgerPayment
 } from "@/lib/db/square-payment-ledger";
@@ -82,6 +96,11 @@ function parseStoredCursor(raw: string | null): StoredCursor | null {
   }
 }
 
+type CustomerBudget = {
+  remaining: number;
+  cache: Map<string, { email: string | null; phone: string | null }>;
+};
+
 /**
  * Fill buyer email/phone from the Square customer profile for payments
  * that name a customer but carry no email (the usual POS shape).
@@ -92,7 +111,7 @@ function parseStoredCursor(raw: string | null): StoredCursor | null {
 async function enrichBuyerContact(
   conn: SquareConnectionRow,
   payments: SquareLedgerPayment[],
-  budget: { remaining: number; cache: Map<string, { email: string | null; phone: string | null }> },
+  budget: CustomerBudget,
   fetchImpl?: FetchImpl
 ): Promise<SquareConnectionRow> {
   let current = conn;
@@ -117,6 +136,83 @@ async function enrichBuyerContact(
   return current;
 }
 
+/**
+ * Drain the buyer-contact backlog with whatever lookup budget the
+ * listing pass left: rows written when an earlier run exhausted its
+ * budget (or a webhook wrote them) carry a customer id but no email or
+ * phone, and the incremental window never revisits them. Bounded by
+ * the same per-run cap, so a busy POS drains over successive hourly
+ * runs. Best-effort: a failure here never fails the sync that already
+ * listed payments; the next run retries the backlog.
+ */
+async function enrichBuyerContactBacklog(
+  conn: SquareConnectionRow,
+  budget: CustomerBudget,
+  fetchImpl?: FetchImpl
+): Promise<SquareConnectionRow> {
+  let current = conn;
+  if (budget.remaining <= 0) return current;
+  try {
+    const backlog = await listSquarePaymentsNeedingBuyerContact(
+      conn.business_id,
+      budget.remaining
+    );
+    for (const row of backlog) {
+      let contact = budget.cache.get(row.customerId);
+      if (!contact) {
+        if (budget.remaining <= 0) break;
+        budget.remaining -= 1;
+        try {
+          const result = await getSquareCustomerContact(current, row.customerId, fetchImpl);
+          current = result.conn;
+          contact = { email: result.email, phone: result.phone };
+        } catch {
+          contact = { email: null, phone: null };
+        }
+        budget.cache.set(row.customerId, contact);
+      }
+      if (contact.email || contact.phone) {
+        await updateSquarePaymentBuyerContact(conn.business_id, row.squarePaymentId, contact);
+      }
+    }
+  } catch (err) {
+    logger.warn("square-payments-sync: buyer contact backlog failed", {
+      businessId: conn.business_id,
+      error: err instanceof Error ? err.message : String(err)
+    });
+  }
+  return current;
+}
+
+/**
+ * True when another live business shares this merchant and location
+ * cannot tell their sales apart: either this connection has no
+ * location, or another live connection has no location or the same
+ * one. Distinct non-empty locations separate cleanly because the
+ * listing is scoped by location_id. A failed read answers true: when
+ * in doubt, ingest only checkout-matched payments rather than risk
+ * another tenant's revenue and buyer identity.
+ */
+async function sharedMerchantAmbiguous(conn: SquareConnectionRow): Promise<boolean> {
+  let rows: SquareConnectionRow[];
+  try {
+    rows = await listSquareConnectionsByMerchant(conn.merchant_id);
+  } catch (err) {
+    logger.warn("square-payments-sync: merchant sharing check failed", {
+      businessId: conn.business_id,
+      error: err instanceof Error ? err.message : String(err)
+    });
+    return true;
+  }
+  const others = rows.filter(
+    (row) =>
+      row.business_id !== conn.business_id && row.is_active && row.accessToken.length > 0
+  );
+  if (others.length === 0) return false;
+  if (!conn.locationId) return true;
+  return others.some((row) => !row.locationId || row.locationId === conn.locationId);
+}
+
 /** Sync one connection. Never throws: the outcome is the report. */
 export async function syncSquarePaymentsForConnection(
   conn: SquareConnectionRow,
@@ -137,6 +233,14 @@ export async function syncSquarePaymentsForConnection(
     cache: new Map<string, { email: string | null; phone: string | null }>()
   };
   try {
+    const ambiguousSharedMerchant = await sharedMerchantAmbiguous(conn);
+    if (ambiguousSharedMerchant) {
+      logger.warn(
+        "square-payments-sync: shared merchant without location separation, " +
+          "ingesting checkout-matched payments only",
+        { businessId: conn.business_id, merchantId: conn.merchant_id }
+      );
+    }
     for (let page = 0; page < SQUARE_PAYMENTS_MAX_PAGES; page += 1) {
       const result = await listSquarePaymentsPage(
         current,
@@ -144,14 +248,25 @@ export async function syncSquarePaymentsForConnection(
         opts.fetchImpl
       );
       current = result.conn;
-      const payments: SquareLedgerPayment[] = result.payments.map((payment) => ({
+      let payments: SquareLedgerPayment[] = result.payments.map((payment) => ({
         ...payment,
         buyerPhone: null
       }));
+      if (ambiguousSharedMerchant) {
+        // Only this business's own checkout payments are attributable;
+        // unmatched POS sales may belong to the other tenant.
+        payments = await filterSquarePaymentsToCheckoutMatches(conn.business_id, payments);
+      } else if (conn.locationId) {
+        // The listing already asked Square for this location; re-check
+        // client-side so a payment from another location on the same
+        // merchant never lands in this business's ledger.
+        payments = payments.filter((payment) => payment.locationId === conn.locationId);
+      }
       current = await enrichBuyerContact(current, payments, budget, opts.fetchImpl);
       written += await upsertSquarePayments(conn.business_id, payments, undefined, now);
       cursor = result.cursor;
       if (!cursor) {
+        current = await enrichBuyerContactBacklog(current, budget, opts.fetchImpl);
         await updateSquarePaymentsSyncState(conn.business_id, {
           syncedAt: now.toISOString(),
           cursor: null,
@@ -160,6 +275,7 @@ export async function syncSquarePaymentsForConnection(
         return { businessId: conn.business_id, outcome: "synced", payments: written };
       }
     }
+    current = await enrichBuyerContactBacklog(current, budget, opts.fetchImpl);
     // Page cap with more to list: persist the resume point. synced_at
     // stays put, so the listing this cursor belongs to is the one the
     // next run finishes before any incremental window starts.
