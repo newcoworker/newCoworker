@@ -13,7 +13,6 @@ vi.mock("@/lib/supabase/server", () => ({
 }));
 
 import {
-  normalizeSquarePhone,
   parseSquareCustomerContact,
   parseSquarePayment,
   parseSquarePaymentsList,
@@ -146,14 +145,16 @@ describe("parseSquarePayment", () => {
 
 describe("Square customer contact parsing", () => {
   it("normalizes phones to E.164", () => {
-    expect(normalizeSquarePhone(null)).toBeNull();
-    expect(normalizeSquarePhone("+1 (480) 555-0100")).toBe("+14805550100");
-    expect(normalizeSquarePhone("+44 20 7946 0958")).toBe("+442079460958");
-    expect(normalizeSquarePhone("+123")).toBeNull();
-    expect(normalizeSquarePhone("(480) 555-0100")).toBe("+14805550100");
-    expect(normalizeSquarePhone("1-480-555-0100")).toBe("+14805550100");
-    expect(normalizeSquarePhone("555-0100")).toBeNull();
-    expect(normalizeSquarePhone("23456789012")).toBeNull();
+    const phoneOf = (phone_number: string | null) =>
+      parseSquareCustomerContact({ customer: { phone_number } }).phone;
+    expect(phoneOf(null)).toBeNull();
+    expect(phoneOf("+1 (480) 555-0100")).toBe("+14805550100");
+    expect(phoneOf("+44 20 7946 0958")).toBe("+442079460958");
+    expect(phoneOf("+123")).toBeNull();
+    expect(phoneOf("(480) 555-0100")).toBe("+14805550100");
+    expect(phoneOf("1-480-555-0100")).toBe("+14805550100");
+    expect(phoneOf("555-0100")).toBeNull();
+    expect(phoneOf("23456789012")).toBeNull();
   });
 
   it("reads email and phone off a customer object", () => {
@@ -180,7 +181,7 @@ describe("Square payments API calls", () => {
     );
     expect(page.payments).toHaveLength(1);
     expect(page.cursor).toBe("c2");
-    const url = String(fetchImpl.mock.calls[0][0]);
+    const url = String((fetchImpl.mock.calls[0] as unknown[])[0]);
     expect(url).toContain("/v2/payments?");
     expect(url).toContain("begin_time=2026-09-22T00%3A00%3A00.000Z");
     expect(url).toContain("sort_order=ASC");
@@ -188,7 +189,7 @@ describe("Square payments API calls", () => {
 
     const first = vi.fn(async () => jsonResponse(200, { payments: [] }));
     await listSquarePaymentsPage(conn(), { beginTime: "2026-09-22T00:00:00.000Z", cursor: null }, first);
-    expect(String(first.mock.calls[0][0])).not.toContain("cursor=");
+    expect(String((first.mock.calls[0] as unknown[])[0])).not.toContain("cursor=");
   });
 
   it("surfaces a 403 with its Square error entries", async () => {
@@ -209,7 +210,7 @@ describe("Square payments API calls", () => {
     const paymentFetch = vi.fn(async () => jsonResponse(200, { payment: RAW_PAYMENT }));
     const got = await getSquarePayment(conn(), "PAY 1", paymentFetch);
     expect(got.payment?.id).toBe("PAY1");
-    expect(String(paymentFetch.mock.calls[0][0])).toContain("/v2/payments/PAY%201");
+    expect(String((paymentFetch.mock.calls[0] as unknown[])[0])).toContain("/v2/payments/PAY%201");
 
     const emptyFetch = vi.fn(async () => jsonResponse(200, undefined));
     await expect(getSquarePayment(conn(), "PAY1", emptyFetch)).resolves.toMatchObject({
@@ -225,7 +226,7 @@ describe("Square payments API calls", () => {
       email: "liz@example.com",
       phone: "+14805550100"
     });
-    expect(String(customerFetch.mock.calls[0][0])).toContain("/v2/customers/CUST1");
+    expect(String((customerFetch.mock.calls[0] as unknown[])[0])).toContain("/v2/customers/CUST1");
   });
 });
 

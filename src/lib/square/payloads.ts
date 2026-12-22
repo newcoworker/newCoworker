@@ -338,7 +338,7 @@ export function parseSquarePaymentsList(body: unknown): {
  * read as US and an 11-digit 1-prefixed number loses the trunk digit
  * into the country code. Anything else keeps its leading + or fails.
  */
-export function normalizeSquarePhone(raw: string | null): string | null {
+function normalizeSquarePhone(raw: string | null): string | null {
   if (!raw) return null;
   const trimmed = raw.trim();
   const digits = trimmed.replace(/\D/g, "");

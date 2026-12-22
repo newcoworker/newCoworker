@@ -18,6 +18,7 @@ import { findSquarePaymentForWebhook, setSquarePaymentStatus } from "@/lib/db/sq
 import { listSquareConnectionsByMerchant } from "@/lib/db/square-connections";
 import { upsertSquarePayments } from "@/lib/db/square-payment-ledger";
 import { getSquarePayment } from "@/lib/square/api";
+import { SquareOAuthError } from "@/lib/square/errors";
 import { revokeSquareMerchant } from "@/lib/square/disconnect";
 import { fulfillSquarePayment } from "@/lib/square/fulfill";
 import {
@@ -78,7 +79,13 @@ async function recordLedgerRefund(
       await upsertSquarePayments(conn.business_id, [{ ...payment, buyerPhone: null }]);
     }
     return true;
-  } catch {
+  } catch (err) {
+    // A grant that cannot read payments (403) or a payment Square no
+    // longer returns (404) will fail every retry the same way; the
+    // hourly sync records the scope state for the card instead.
+    if (err instanceof SquareOAuthError && (err.status === 403 || err.status === 404)) {
+      return true;
+    }
     return false;
   }
 }

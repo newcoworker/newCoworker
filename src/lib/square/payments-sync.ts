@@ -37,24 +37,24 @@ type FetchImpl = typeof fetch;
 
 const DAY_MS = 86_400_000;
 /** First-run lookback, so the card opens with a quarter of history. */
-export const SQUARE_PAYMENTS_FIRST_SYNC_DAYS = 90;
+const SQUARE_PAYMENTS_FIRST_SYNC_DAYS = 90;
 /** Re-listed tail on incremental runs (status/refund changes). */
-export const SQUARE_PAYMENTS_OVERLAP_MS = DAY_MS;
+const SQUARE_PAYMENTS_OVERLAP_MS = DAY_MS;
 /** 20 pages of 100 per connection per run; the cursor resumes the rest. */
-export const SQUARE_PAYMENTS_MAX_PAGES = 20;
+const SQUARE_PAYMENTS_MAX_PAGES = 20;
 /** Customer-profile lookups per connection per run (POS attribution). */
-export const SQUARE_PAYMENTS_MAX_CUSTOMER_LOOKUPS = 100;
+const SQUARE_PAYMENTS_MAX_CUSTOMER_LOOKUPS = 100;
 
 export const SQUARE_SYNC_ERROR_INSUFFICIENT_SCOPES = "insufficient_scopes";
-export const SQUARE_SYNC_ERROR_FAILED = "sync_failed";
+const SQUARE_SYNC_ERROR_FAILED = "sync_failed";
 
-export type SquarePaymentsSyncOutcome =
+type SquarePaymentsSyncOutcome =
   | "synced"
   | "partial"
   | "insufficient_scopes"
   | "failed";
 
-export type SquarePaymentsSyncResult = {
+type SquarePaymentsSyncResult = {
   businessId: string;
   outcome: SquarePaymentsSyncOutcome;
   payments: number;

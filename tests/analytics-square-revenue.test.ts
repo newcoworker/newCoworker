@@ -19,9 +19,10 @@ vi.mock("@/lib/supabase/server", () => ({
 
 import {
   buildSquareRevenueOverview,
-  getSquareRevenueOverview,
-  type RevenuePaymentRow
+  getSquareRevenueOverview
 } from "@/lib/analytics/square-revenue";
+
+type RevenuePaymentRow = Parameters<typeof buildSquareRevenueOverview>[0]["payments"][number];
 import { squareRevenueCsv } from "@/lib/analytics/export";
 import { SquareRevenueCard } from "@/components/dashboard/SquareRevenueCard";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";

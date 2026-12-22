@@ -53,8 +53,7 @@ import type { SquarePaymentRecord } from "@/lib/square/payloads";
 import {
   isInsufficientScopesError,
   runSquarePaymentsSync,
-  syncSquarePaymentsForConnection,
-  SQUARE_PAYMENTS_MAX_PAGES
+  syncSquarePaymentsForConnection
 } from "@/lib/square/payments-sync";
 import { processSquareWebhook } from "@/lib/square/webhook";
 
@@ -205,8 +204,8 @@ describe("syncSquarePaymentsForConnection", () => {
     });
     const result = await syncSquarePaymentsForConnection(c, { now: NOW });
     expect(result.outcome).toBe("partial");
-    expect(result.payments).toBe(SQUARE_PAYMENTS_MAX_PAGES);
-    expect(listSquarePaymentsPage).toHaveBeenCalledTimes(SQUARE_PAYMENTS_MAX_PAGES);
+    expect(result.payments).toBe(20);
+    expect(listSquarePaymentsPage).toHaveBeenCalledTimes(20);
     expect(updateSquarePaymentsSyncState).toHaveBeenCalledWith(BIZ, {
       cursor: JSON.stringify({ cursor: "more", beginTime: "2026-09-22T12:00:00.000Z" }),
       error: null
@@ -343,7 +342,7 @@ describe("runSquarePaymentsSync", () => {
       partial: 1,
       insufficientScopes: 1,
       failed: 1,
-      payments: 1 + SQUARE_PAYMENTS_MAX_PAGES
+      payments: 1 + 20
     });
   });
 
@@ -559,5 +558,21 @@ describe("webhook ledger writes", () => {
         data: { object: { refund: { payment_id: "PAY1", status: "PENDING" } } }
       })
     ).resolves.toBe("ok");
+
+    // Scope/not-found failures would fail every retry identically.
+    for (const status of [403, 404]) {
+      vi.mocked(findSquarePaymentForWebhook).mockResolvedValueOnce(null);
+      vi.mocked(listSquareConnectionsByMerchant).mockResolvedValueOnce([conn()]);
+      vi.mocked(getSquarePayment).mockRejectedValueOnce(
+        new SquareOAuthError("request_failed", "x", status)
+      );
+      await expect(
+        processSquareWebhook({
+          type: "refund.updated",
+          merchant_id: "M1",
+          data: { object: { refund: { payment_id: "PAY1", status: "COMPLETED" } } }
+        })
+      ).resolves.toBe("ok");
+    }
   });
 });

@@ -44,7 +44,7 @@ const IN_LIST_CHUNK = 200;
 const REVENUE_TAG_LIMIT = 15;
 const DAY_MS = 86_400_000;
 
-export type RevenuePaymentRow = {
+type RevenuePaymentRow = {
   square_payment_id: string;
   status: string;
   amount_cents: number;
@@ -57,13 +57,13 @@ export type RevenuePaymentRow = {
   created_at_square: string;
 };
 
-export type RevenueCheckoutRow = {
+type RevenueCheckoutRow = {
   id: string;
   kind: string;
   booked_event_id: string | null;
 };
 
-export type RevenueBookingRow = {
+type RevenueBookingRow = {
   event_id: string | null;
   attendee_key: string;
   attendee_email: string | null;
@@ -71,20 +71,20 @@ export type RevenueBookingRow = {
   start_at: string;
 };
 
-export type RevenueConnectionInfo = {
+type RevenueConnectionInfo = {
   payments_synced_at: string | null;
   payments_sync_error: string | null;
   needs_reauth: boolean;
 };
 
-export type RevenueChannelTotals = {
+type RevenueChannelTotals = {
   payments: number;
   grossCents: number;
   refundedCents: number;
   netCents: number;
 };
 
-export type RevenueCurrencyTotals = RevenueChannelTotals & {
+type RevenueCurrencyTotals = RevenueChannelTotals & {
   currency: string;
   tipCents: number;
   online: RevenueChannelTotals;

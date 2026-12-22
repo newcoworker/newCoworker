@@ -106,29 +106,32 @@ export async function upsertSquarePayments(
     }
   }
   const syncedAt = now.toISOString();
-  const rows = payments.map((payment) => ({
-    business_id: businessId,
-    square_payment_id: payment.id,
-    square_order_id: payment.orderId,
-    location_id: payment.locationId,
-    status: payment.status,
-    source_type: payment.sourceType,
-    amount_cents: payment.amountCents,
-    tip_cents: payment.tipCents,
-    refunded_cents: payment.refundedCents,
-    currency: payment.currency,
-    customer_id: payment.customerId,
-    buyer_email: payment.buyerEmail ?? existing.get(payment.id)?.buyer_email ?? null,
-    buyer_phone: payment.buyerPhone ?? existing.get(payment.id)?.buyer_phone ?? null,
-    booking_payment_id:
+  const rows = payments.map((payment) => {
+    const bookingPaymentId =
       matches.get(`pay:${payment.id}`) ??
-      (payment.orderId ? (matches.get(`ord:${payment.orderId}`) ?? null) : null) ??
+      (payment.orderId ? matches.get(`ord:${payment.orderId}`) : undefined) ??
       existing.get(payment.id)?.booking_payment_id ??
-      null,
-    created_at_square: payment.createdAt,
-    updated_at_square: payment.updatedAt,
-    synced_at: syncedAt
-  }));
+      null;
+    return {
+      business_id: businessId,
+      square_payment_id: payment.id,
+      square_order_id: payment.orderId,
+      location_id: payment.locationId,
+      status: payment.status,
+      source_type: payment.sourceType,
+      amount_cents: payment.amountCents,
+      tip_cents: payment.tipCents,
+      refunded_cents: payment.refundedCents,
+      currency: payment.currency,
+      customer_id: payment.customerId,
+      buyer_email: payment.buyerEmail ?? existing.get(payment.id)?.buyer_email ?? null,
+      buyer_phone: payment.buyerPhone ?? existing.get(payment.id)?.buyer_phone ?? null,
+      booking_payment_id: bookingPaymentId,
+      created_at_square: payment.createdAt,
+      updated_at_square: payment.updatedAt,
+      synced_at: syncedAt
+    };
+  });
   for (let i = 0; i < rows.length; i += CHUNK) {
     const { error } = await db
       .from("square_payments")
