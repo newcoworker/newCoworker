@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
 import {
   decideSuppressedSmsBackstop,
@@ -891,5 +892,56 @@ describe("sweepSuppressedSmsBackstop", () => {
     });
     const summary = await sweepSuppressedSmsBackstop(deps);
     expect(summary.alerted).toBe(1);
+  });
+});
+
+describe("park_resume_at migration contract", () => {
+  const sql = readFileSync(
+    new URL(
+      "../supabase/migrations/20261222200011_ai_flow_runs_park_resume_at.sql",
+      import.meta.url
+    ),
+    "utf8"
+  );
+
+  it("clamps a future boundary to the wake time on early wake", () => {
+    // Goal jump / teammate reopen clears earliest_claim_at while the
+    // scheduled resume is still future; the trigger must move the
+    // boundary to now on that one park-to-clear transition.
+    expect(sql).toContain("old.earliest_claim_at is not null");
+    expect(sql).toContain("new.earliest_claim_at is null");
+    expect(sql).toContain("old.park_resume_at > now()");
+    expect(sql).toContain("new.park_resume_at := now()");
+  });
+
+  it("backfills parked runs and stamps active runs once", () => {
+    expect(sql).toContain("set park_resume_at = earliest_claim_at");
+    expect(sql).toContain("set park_resume_at = now()");
+    expect(sql).toContain("'awaiting_call'");
+  });
+
+  it("an early-woken run times out from the clamped wake boundary", () => {
+    // Decision 3 hours ago; scheduled resume was 2 hours in the
+    // future, but the run woke early 61 minutes ago and the trigger
+    // clamped park_resume_at to the wake. The timeout must fire now,
+    // not wait for the skipped future resume plus the max wait.
+    const old = candidate({
+      replyDecisionFinalAt: new Date(NOW - 3 * 60 * 60_000).toISOString()
+    });
+    const earlyWoken = evidence({
+      runs: [
+        {
+          status: "running",
+          earliestClaimAt: null,
+          parkResumeAt: new Date(
+            NOW - SMS_SUPPRESSED_BACKSTOP_MAX_WAIT_MS - 60_000
+          ).toISOString()
+        }
+      ]
+    });
+    expect(decideSuppressedSmsBackstop(old, earlyWoken, NOW)).toEqual({
+      action: "alert",
+      reason: "run_active_timeout"
+    });
   });
 });
