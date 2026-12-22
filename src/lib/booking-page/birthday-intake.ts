@@ -24,7 +24,7 @@ type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
 const BIRTHDAY_LABEL_RE = /\b(birthday|birth ?date|date of birth|dob)\b/i;
 
 /** The visitor's answer to a birthday-labeled text question, if any. */
-export function birthdayIntakeAnswer(
+function birthdayIntakeAnswer(
   questions: BookingIntakeQuestion[],
   answers: IntakeAnswers
 ): string | null {
