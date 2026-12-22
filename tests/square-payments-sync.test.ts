@@ -259,6 +259,79 @@ describe("syncSquarePaymentsForConnection", () => {
     expect(again.outcome).toBe("failed");
   });
 
+  it("clears a stored cursor Square rejects, keeps it on transient failures", async () => {
+    const storedConn = () =>
+      conn({
+        payments_synced_at: "2026-12-01T00:00:00.000Z",
+        payments_sync_cursor: JSON.stringify({
+          cursor: "dead-cursor",
+          beginTime: "2026-11-30T00:00:00.000Z"
+        })
+      });
+    // Cursor rejections: the resume point is dropped so the next run
+    // restarts from payments_synced_at instead of looping forever.
+    for (const err of [
+      new SquareOAuthError("request_failed", "INVALID_CURSOR", 400, [
+        { code: "INVALID_CURSOR" }
+      ]),
+      new SquareOAuthError("request_failed", "INVALID_VALUE", 400, [
+        { code: "INVALID_VALUE", field: "cursor" }
+      ]),
+      new SquareOAuthError("request_failed", "INVALID_VALUE", 400, [
+        { code: "INVALID_VALUE", detail: "The cursor is no longer valid" }
+      ])
+    ]) {
+      vi.clearAllMocks();
+      vi.mocked(updateSquarePaymentsSyncState).mockResolvedValue(undefined);
+      vi.mocked(listSquareConnectionsByMerchant).mockResolvedValue([]);
+      vi.mocked(listSquarePaymentsPage).mockRejectedValueOnce(err);
+      const result = await syncSquarePaymentsForConnection(storedConn(), { now: NOW });
+      expect(result.outcome).toBe("failed");
+      expect(updateSquarePaymentsSyncState).toHaveBeenCalledWith(BIZ, {
+        cursor: null,
+        error: "sync_failed"
+      });
+    }
+    // Transient and unrelated failures leave the cursor for the retry.
+    for (const err of [
+      new SquareOAuthError("request_failed", "INTERNAL_SERVER_ERROR", 500, [
+        { code: "INTERNAL_SERVER_ERROR" }
+      ]),
+      new SquareOAuthError("request_failed", "RATE_LIMITED", 429, [
+        { code: "RATE_LIMITED" }
+      ]),
+      new SquareOAuthError("request_failed", "INVALID_VALUE", 400, [
+        { code: "INVALID_VALUE", field: "begin_time" }
+      ]),
+      new SquareOAuthError("request_failed", "boom", 500),
+      new Error("network down")
+    ]) {
+      vi.clearAllMocks();
+      vi.mocked(updateSquarePaymentsSyncState).mockResolvedValue(undefined);
+      vi.mocked(listSquareConnectionsByMerchant).mockResolvedValue([]);
+      vi.mocked(listSquarePaymentsPage).mockRejectedValueOnce(err);
+      const result = await syncSquarePaymentsForConnection(storedConn(), { now: NOW });
+      expect(result.outcome).toBe("failed");
+      expect(updateSquarePaymentsSyncState).toHaveBeenCalledWith(BIZ, {
+        error: "sync_failed"
+      });
+    }
+    // A scope refusal keeps the cursor too: reconnecting resumes it.
+    vi.clearAllMocks();
+    vi.mocked(updateSquarePaymentsSyncState).mockResolvedValue(undefined);
+    vi.mocked(listSquareConnectionsByMerchant).mockResolvedValue([]);
+    vi.mocked(listSquarePaymentsPage).mockRejectedValueOnce(
+      new SquareOAuthError("request_failed", "INSUFFICIENT_SCOPES", 403, [
+        { code: "INSUFFICIENT_SCOPES" }
+      ])
+    );
+    const scoped = await syncSquarePaymentsForConnection(storedConn(), { now: NOW });
+    expect(scoped.outcome).toBe("insufficient_scopes");
+    expect(updateSquarePaymentsSyncState).toHaveBeenCalledWith(BIZ, {
+      error: "insufficient_scopes"
+    });
+  });
+
   it("enriches POS buyer contact from the Square customer, cached per customer", async () => {
     const c = conn();
     vi.mocked(listSquarePaymentsPage).mockResolvedValueOnce({
@@ -465,7 +538,7 @@ describe("syncSquarePaymentsForConnection", () => {
     );
   });
 
-  it("a failed sharing check at the page cap keeps the cursor and the error", async () => {
+  it("a failed sharing check at the page cap clears the cursor, keeps the error", async () => {
     const c = conn();
     vi.mocked(listSquareConnectionsByMerchant).mockRejectedValueOnce(new Error("db down"));
     vi.mocked(listSquarePaymentsPage).mockResolvedValue({
@@ -475,11 +548,11 @@ describe("syncSquarePaymentsForConnection", () => {
     });
     const result = await syncSquarePaymentsForConnection(c, { now: NOW });
     expect(result.outcome).toBe("partial");
+    // No resume point: this listing skipped unmatched POS sales, so a
+    // later healthy run must re-list from the start of the window
+    // rather than resume past those pages.
     expect(updateSquarePaymentsSyncState).toHaveBeenCalledWith(BIZ, {
-      cursor: JSON.stringify({
-        cursor: "c-next",
-        beginTime: "2026-09-22T12:00:00.000Z"
-      }),
+      cursor: null,
       error: "sync_failed"
     });
   });
@@ -979,6 +1052,18 @@ describe("webhook ledger writes", () => {
     ).resolves.toBe("ok");
     expect(upsertSquarePayments).not.toHaveBeenCalled();
 
+    // An existing ledger row still gets the update on a mismatch.
+    vi.mocked(findSquarePaymentForWebhook).mockResolvedValueOnce(null);
+    vi.mocked(listSquareConnectionsByMerchant).mockResolvedValueOnce([conn()]);
+    vi.mocked(listSquarePaymentOwnerBusinessIds).mockResolvedValueOnce([BIZ]);
+    await expect(
+      processSquareWebhook(paymentEvent({ ...FULL_PAYMENT, location_id: "LOC2" }))
+    ).resolves.toBe("ok");
+    expect(upsertSquarePayments).toHaveBeenCalledWith(BIZ, [
+      expect.objectContaining({ id: "PAY1" })
+    ]);
+    vi.mocked(upsertSquarePayments).mockClear();
+
     vi.mocked(findSquarePaymentForWebhook).mockResolvedValueOnce(null);
     vi.mocked(listSquareConnectionsByMerchant).mockResolvedValueOnce([
       conn({ locationId: "" })
@@ -1035,6 +1120,26 @@ describe("webhook ledger writes", () => {
       })
     ).resolves.toBe("ok");
     expect(upsertSquarePayments).not.toHaveBeenCalled();
+
+    // But an existing ledger row for this business is refreshed.
+    vi.mocked(findSquarePaymentForWebhook).mockResolvedValueOnce(null);
+    vi.mocked(listSquareConnectionsByMerchant).mockResolvedValueOnce([conn()]);
+    vi.mocked(listSquarePaymentOwnerBusinessIds).mockResolvedValueOnce([BIZ]);
+    vi.mocked(getSquarePayment).mockResolvedValueOnce({
+      payment: payment({ locationId: "LOC2", refundedCents: 10000 }),
+      conn: conn()
+    });
+    await expect(
+      processSquareWebhook({
+        type: "refund.updated",
+        merchant_id: "M1",
+        data: { object: { refund: { payment_id: "PAY1", status: "COMPLETED" } } }
+      })
+    ).resolves.toBe("ok");
+    expect(upsertSquarePayments).toHaveBeenCalledWith(BIZ, [
+      expect.objectContaining({ id: "PAY1", refundedCents: 10000 })
+    ]);
+    vi.mocked(upsertSquarePayments).mockClear();
 
     // A locationless sole connection still records any location.
     vi.mocked(findSquarePaymentForWebhook).mockResolvedValueOnce(null);

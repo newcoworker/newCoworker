@@ -82,6 +82,23 @@ export function isInsufficientScopesError(err: unknown): boolean {
   return (err.squareErrors ?? []).some((entry) => entry.code === "INSUFFICIENT_SCOPES");
 }
 
+/**
+ * True when Square rejected the listing cursor itself (a 400 naming
+ * the cursor), as opposed to a transient failure worth retrying with
+ * the same cursor. A dead cursor never becomes valid again, so the
+ * stored resume point must be dropped or every hourly run fails on
+ * it forever; the next run restarts from payments_synced_at.
+ */
+function isInvalidCursorError(err: unknown): boolean {
+  if (!(err instanceof SquareOAuthError)) return false;
+  return (err.squareErrors ?? []).some(
+    (entry) =>
+      entry.code === "INVALID_CURSOR" ||
+      (entry.code === "INVALID_VALUE" &&
+        /cursor/i.test(`${entry.field ?? ""} ${entry.detail ?? ""}`))
+  );
+}
+
 type StoredCursor = { cursor: string; beginTime: string };
 
 function parseStoredCursor(raw: string | null): StoredCursor | null {
@@ -312,9 +329,13 @@ export async function syncSquarePaymentsForConnection(
     // Page cap with more to list: persist the resume point. synced_at
     // stays put, so the listing this cursor belongs to is the one the
     // next run finishes before any incremental window starts. A failed
-    // sharing check keeps its error recorded for the same reason.
+    // sharing check keeps its error recorded for the same reason, and
+    // drops the cursor instead: this listing only ingested
+    // checkout-matched payments, so resuming mid-listing on a later
+    // healthy run would advance synced_at past POS sales on the
+    // earlier pages that were never re-listed.
     await updateSquarePaymentsSyncState(conn.business_id, {
-      cursor: JSON.stringify({ cursor, beginTime }),
+      cursor: sharingCheckFailed ? null : JSON.stringify({ cursor, beginTime }),
       error: sharingCheckFailed ? SQUARE_SYNC_ERROR_FAILED : null
     });
     return { businessId: conn.business_id, outcome: "partial", payments: written };
@@ -326,6 +347,10 @@ export async function syncSquarePaymentsForConnection(
       error: err instanceof Error ? err.message : String(err)
     });
     await updateSquarePaymentsSyncState(conn.business_id, {
+      // A stored cursor Square now rejects is dead weight: clear it
+      // so the next run restarts from payments_synced_at. Transient
+      // failures and scope refusals keep the cursor for the retry.
+      ...(stored !== null && isInvalidCursorError(err) ? { cursor: null } : {}),
       error: insufficient
         ? SQUARE_SYNC_ERROR_INSUFFICIENT_SCOPES
         : SQUARE_SYNC_ERROR_FAILED

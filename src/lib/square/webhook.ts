@@ -65,7 +65,10 @@ async function ledgerPaymentOwners(
     if (!only.locationId || payment.locationId === only.locationId) {
       return [only.business_id];
     }
-    return [];
+    // Location mismatch: never insert this sale, but an existing
+    // ledger row (ingested before the location was recorded, say)
+    // still gets its update instead of going stale.
+    return listSquarePaymentOwnerBusinessIds(payment.id);
   }
   if (payment.locationId && live.every((row) => row.locationId)) {
     const byLocation = live.filter((row) => row.locationId === payment.locationId);
@@ -125,11 +128,21 @@ async function recordLedgerRefund(
       // Same location guard as the payment event: the upsert inserts
       // missing rows, so a refund at another location must not insert
       // that sale (and its buyer identity) after the payment event
-      // was rejected for the same mismatch.
-      if (payment && (!only.locationId || payment.locationId === only.locationId)) {
-        await upsertSquarePayments(only.business_id, [
-          { ...payment, buyerPhone: null }
-        ]);
+      // was rejected for the same mismatch. An existing ledger row
+      // for this business is the exception: refresh it in place.
+      if (payment) {
+        const locationOk =
+          !only.locationId || payment.locationId === only.locationId;
+        if (
+          locationOk ||
+          (await listSquarePaymentOwnerBusinessIds(paymentId)).includes(
+            only.business_id
+          )
+        ) {
+          await upsertSquarePayments(only.business_id, [
+            { ...payment, buyerPhone: null }
+          ]);
+        }
       }
       return true;
     }
