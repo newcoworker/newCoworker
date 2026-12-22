@@ -54,6 +54,7 @@ const customTableUndoArgsSchema = z.object({ changeId: z.number().int().positive
 import {
   appendCustomerPinnedNote,
   lookupCustomerByPhone,
+  setCustomerBirthday,
   setCustomerDisplayName,
   E164_RE
 } from "@/lib/customer-tools/handlers";
@@ -202,6 +203,10 @@ const signupPaymentLinkArgsSchema = z
   });
 const setNameArgsSchema = z.object({ displayName: z.string().min(1).max(200), phone: phoneSchema });
 const pinNoteArgsSchema = z.object({ note: z.string().min(1).max(1500), phone: phoneSchema });
+const setBirthdayArgsSchema = z.object({
+  birthday: z.string().min(1).max(64),
+  phone: phoneSchema
+});
 const sendSmsArgsSchema = z.object({
   toE164: phoneSchema,
   body: z.string().min(1).max(1600)
@@ -512,6 +517,18 @@ async function dispatch(businessId: string, name: string, args: unknown): Promis
         surface.channel,
         surface.stamp
       );
+    }
+    case "customer_set_birthday": {
+      const parsed = setBirthdayArgsSchema.safeParse(args);
+      if (!parsed.success) {
+        return { ok: false, detail: `invalid_args:${parsed.error.issues[0]?.message}` };
+      }
+      // No texter binding on this webhook (same trust model as
+      // customer_set_display_name): the model passes the texter number
+      // the SMS prompt states, phoneSchema refuses email keys and
+      // malformed numbers, and the core never overwrites a birthday
+      // already on file.
+      return setCustomerBirthday(businessId, parsed.data.phone, parsed.data.birthday, "sms");
     }
     case "business_knowledge_lookup": {
       const parsed = knowledgeArgsSchema.safeParse(args);

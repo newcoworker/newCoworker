@@ -468,6 +468,26 @@ export function buildVoiceToolDeclarations(opts?: {
       }
     },
     {
+      name: "customer_set_birthday",
+      description:
+        "Save the caller's birthday on their customer profile when they tell you it, so birthday automations can fire. Month and day alone is enough, pass it as they said it (for example March 5 or 1990-03-05). It only fills a birthday that is BLANK: if a DIFFERENT one is already on file the write is refused. Read the result message and say only what it supports, never claim you changed or corrected a birthday unless it says it was stored. Do not volunteer a birthday a lookup returned.",
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          birthday: {
+            type: Type.STRING,
+            description: "The caller's birthday as they said it. Month and day is enough."
+          },
+          phone: {
+            type: Type.STRING,
+            description:
+              "Ignored. The birthday is always saved for the current caller."
+          }
+        },
+        required: ["birthday"]
+      }
+    },
+    {
       // STAFF ONLY. The bridge withholds this declaration from customer callers
       // (STAFF_ONLY_TOOLS in gemini-telnyx-bridge.ts) and the handler
       // refuses it a second time, because "start interpreting" from a customer

@@ -475,6 +475,14 @@ export const AGENT_TOOL_REGISTRY: AgentDefinition[] = [
         configurable: true
       },
       {
+        toolKey: "customer_set_birthday",
+        label: "Save customer birthdays",
+        description:
+          "Remember a caller's birthday on their profile so birthday automations can fire. Never overwrites a different birthday already on file.",
+        defaultEnabled: true,
+        configurable: true
+      },
+      {
         toolKey: "document_share",
         label: "Share documents",
         description:
@@ -602,6 +610,14 @@ export const AGENT_TOOL_REGISTRY: AgentDefinition[] = [
         label: "Pin customer notes",
         description:
           "Pin permanent facts (preferences, constraints) to a customer's profile.",
+        defaultEnabled: true,
+        configurable: true
+      },
+      {
+        toolKey: "customer_set_birthday",
+        label: "Save customer birthdays",
+        description:
+          "Remember a texter's birthday on their profile so birthday automations can fire. Never overwrites a different birthday already on file.",
         defaultEnabled: true,
         configurable: true
       },

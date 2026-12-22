@@ -785,6 +785,7 @@ WORKFLOW_JSON=$(jq -nc \
         "customer_lookup_by_phone",
         "customer_set_display_name",
         "customer_append_pinned_note",
+        "customer_set_birthday",
         "business_knowledge_lookup",
         "calendar_find_slots",
         "calendar_search_events",
@@ -824,6 +825,7 @@ WORKFLOW_JSON=$(jq -nc \
         "customer_lookup_by_phone",
         "customer_set_display_name",
         "customer_append_pinned_note",
+        "customer_set_birthday",
         "business_knowledge_lookup",
         "calendar_find_slots",
         "calendar_search_events",
@@ -1076,6 +1078,25 @@ WORKFLOW_JSON=$(jq -nc \
           }
         },
         required: ["note", "phone"]
+      }
+    },
+    {
+      name: "customer_set_birthday",
+      description: "Save the customer birthday on their profile when they tell you it, so birthday automations can fire. Month and day alone is enough, pass it as they said it. Will not overwrite a different birthday already on file. Read the result message and never claim you changed or corrected a birthday unless it says it was stored. Do not volunteer a birthday a lookup returned.",
+      isWebhook: $toolsAreReal,
+      parameters: {
+        type: "object",
+        properties: {
+          birthday: {
+            type: "string",
+            description: "The customer birthday as they said it, for example March 5 or 1990-03-05."
+          },
+          phone: {
+            type: "string",
+            description: "E.164 phone to attribute the birthday to."
+          }
+        },
+        required: ["birthday", "phone"]
       }
     },
     {

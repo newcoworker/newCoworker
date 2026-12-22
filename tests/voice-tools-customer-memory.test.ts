@@ -37,6 +37,7 @@ vi.mock("@/lib/db/agent-tool-settings", () => ({
 import { POST as lookupPOST } from "@/app/api/voice/tools/customer-lookup/route";
 import { POST as setNamePOST } from "@/app/api/voice/tools/customer-set-display-name/route";
 import { POST as appendNotePOST } from "@/app/api/voice/tools/customer-append-pinned-note/route";
+import { POST as setBirthdayPOST } from "@/app/api/voice/tools/customer-set-birthday/route";
 import {
   getCustomerMemory,
   recordInteractionAndIncrement,
@@ -595,5 +596,56 @@ describe("POST /api/voice/tools/customer-append-pinned-note", () => {
       })
     );
     expect(res.status).toBe(500);
+  });
+});
+
+describe("POST /api/voice/tools/customer-set-birthday", () => {
+  it("saves against the caller number, ignoring any phone arg", async () => {
+    vi.mocked(getCustomerMemory).mockResolvedValue(memory());
+    const res = await setBirthdayPOST(
+      makeReq("/api/voice/tools/customer-set-birthday", {
+        businessId: BIZ,
+        callerE164: PHONE,
+        args: { birthday: "March 5", phone: "+15559998888" }
+      })
+    );
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body).toMatchObject({ ok: true, data: { updated: true, birthday: "1600-03-05" } });
+    // The other number was never read or written.
+    expect(getCustomerMemory).toHaveBeenCalledWith(BIZ, PHONE);
+    expect(updateCustomerOwnerFields).toHaveBeenCalledWith(BIZ, PHONE, {
+      birthday: "1600-03-05"
+    });
+    expect(vi.mocked(isAgentToolEnabled)).toHaveBeenCalledWith(
+      BIZ,
+      "voice",
+      "customer_set_birthday"
+    );
+  });
+
+  it("returns tool_disabled when the owner turned it off", async () => {
+    vi.mocked(isAgentToolEnabled).mockResolvedValue(false);
+    const res = await setBirthdayPOST(
+      makeReq("/api/voice/tools/customer-set-birthday", {
+        businessId: BIZ,
+        callerE164: PHONE,
+        args: { birthday: "March 5" }
+      })
+    );
+    expect(await res.json()).toEqual({ ok: false, detail: "tool_disabled" });
+    expect(updateCustomerOwnerFields).not.toHaveBeenCalled();
+  });
+
+  it("400s without a usable caller number", async () => {
+    const res = await setBirthdayPOST(
+      makeReq("/api/voice/tools/customer-set-birthday", {
+        businessId: BIZ,
+        callerE164: "anonymous",
+        args: { birthday: "March 5", phone: PHONE }
+      })
+    );
+    expect(res.status).toBe(400);
+    expect(updateCustomerOwnerFields).not.toHaveBeenCalled();
   });
 });

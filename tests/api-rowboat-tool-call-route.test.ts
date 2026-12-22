@@ -36,6 +36,7 @@ vi.mock("@/lib/customer-tools/handlers", async (importOriginal) => {
     E164_RE: actual.E164_RE,
     lookupCustomerByPhone: vi.fn(),
     setCustomerDisplayName: vi.fn(),
+    setCustomerBirthday: vi.fn(),
     appendCustomerPinnedNote: vi.fn()
   };
 });
@@ -166,6 +167,7 @@ import { isAgentToolEnabled } from "@/lib/db/agent-tool-settings";
 import {
   appendCustomerPinnedNote,
   lookupCustomerByPhone,
+  setCustomerBirthday,
   setCustomerDisplayName
 } from "@/lib/customer-tools/handlers";
 import { getTelnyxMessagingForBusiness, sendTelnyxSms } from "@/lib/telnyx/messaging";
@@ -1948,5 +1950,53 @@ describe("POST /api/rowboat/tool-call update_notification_preferences (texting c
     const res = await POST(makeRequest(content));
     expect((await res.json()).detail).toBe("tool_disabled");
     expect(vi.mocked(applyNotificationPreferenceToggles)).not.toHaveBeenCalled();
+  });
+});
+
+describe("POST /api/rowboat/tool-call customer_set_birthday", () => {
+  it("dispatches on the sms toggle with the texter phone", async () => {
+    vi.mocked(setCustomerBirthday).mockResolvedValue({
+      ok: true,
+      data: { updated: true, birthday: "1600-03-05" }
+    });
+    const content = makeContent("customer_set_birthday", {
+      birthday: "March 5",
+      phone: "+15551230000"
+    });
+    vi.mocked(verifyRowboatWebhookJwt).mockReturnValue(claimsFor(content));
+    const res = await POST(makeRequest(content));
+    expect((await res.json()).ok).toBe(true);
+    expect(vi.mocked(isAgentToolEnabled)).toHaveBeenCalledWith(
+      BIZ,
+      "sms",
+      "customer_set_birthday"
+    );
+    expect(vi.mocked(setCustomerBirthday)).toHaveBeenCalledWith(
+      BIZ,
+      "+15551230000",
+      "March 5",
+      "sms"
+    );
+  });
+
+  it("refuses email-keyed and malformed phones at arg validation", async () => {
+    for (const phone of ["email:jane@example.com", "5551230000"]) {
+      const content = makeContent("customer_set_birthday", { birthday: "March 5", phone });
+      vi.mocked(verifyRowboatWebhookJwt).mockReturnValue(claimsFor(content));
+      const res = await POST(makeRequest(content));
+      expect((await res.json()).detail).toMatch(/^invalid_args:/);
+    }
+    expect(vi.mocked(setCustomerBirthday)).not.toHaveBeenCalled();
+  });
+
+  it("has no dashboard_ twin (unknown tool, fails closed)", async () => {
+    const content = makeContent("dashboard_customer_set_birthday", {
+      birthday: "March 5",
+      phone: "+15551230000"
+    });
+    vi.mocked(verifyRowboatWebhookJwt).mockReturnValue(claimsFor(content));
+    const res = await POST(makeRequest(content));
+    expect(await res.json()).toEqual({ ok: false, detail: "unknown_tool" });
+    expect(vi.mocked(setCustomerBirthday)).not.toHaveBeenCalled();
   });
 });
