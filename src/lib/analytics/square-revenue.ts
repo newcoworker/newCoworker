@@ -190,12 +190,21 @@ export function buildSquareRevenueOverview(input: {
     phone: string | null,
     paymentMs: number
   ): RevenueBookingRow | null => {
+    // The buyer may pay from an alias number while the booking carries
+    // the contact's primary number (or the reverse): compare resolved
+    // contacts, not just the raw channels.
+    const buyerContact = contactFor(phone, email);
     let best: RevenueBookingRow | null = null;
     let bestMs = -Infinity;
     for (const booking of input.bookings) {
+      const bookingContact = contactFor(
+        bookingAttendeePhone(booking),
+        bookingAttendeeEmail(booking)
+      );
       const matches =
         (email !== null && bookingAttendeeEmail(booking) === email) ||
-        (phone !== null && bookingAttendeePhone(booking) === phone);
+        (phone !== null && bookingAttendeePhone(booking) === phone) ||
+        (buyerContact !== undefined && buyerContact === bookingContact);
       if (!matches) continue;
       const startMs = Date.parse(booking.start_at);
       if (startMs < paymentMs - 90 * DAY_MS || startMs > paymentMs + DAY_MS) continue;
@@ -383,6 +392,31 @@ export async function getSquareRevenueOverview(
     const allBookings = (bookingsRes.data as unknown as RevenueBookingRow[] | null) ?? [];
     if (allBookings.length > limit) clipped = true;
     bookings = allBookings.slice(0, limit);
+
+    // A checkout can point at a booking farther out than the window
+    // scan above (an advance deposit): fetch those booked events
+    // directly so their ref and contact attribution still lands.
+    const knownEventIds = new Set(
+      bookings.map((booking) => booking.event_id).filter((id): id is string => Boolean(id))
+    );
+    const missingEventIds = [
+      ...new Set(
+        checkouts
+          .map((checkout) => checkout.booked_event_id)
+          .filter((id): id is string => Boolean(id) && !knownEventIds.has(id as string))
+      )
+    ];
+    for (let i = 0; i < missingEventIds.length; i += IN_LIST_CHUNK) {
+      const { data, error } = await db
+        .from("calendar_booking_dedupe")
+        .select("event_id,attendee_key,attendee_email,booking_ref,start_at")
+        .eq("business_id", businessId)
+        .in("event_id", missingEventIds.slice(i, i + IN_LIST_CHUNK));
+      if (error) {
+        throw new Error(`getSquareRevenueOverview bookings: ${error.message}`);
+      }
+      bookings.push(...((data as RevenueBookingRow[] | null) ?? []));
+    }
   }
 
   const phones = [

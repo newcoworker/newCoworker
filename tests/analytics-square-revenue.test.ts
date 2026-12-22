@@ -257,6 +257,40 @@ describe("buildSquareRevenueOverview", () => {
     ]);
   });
 
+  it("matches a POS payment from an alias phone to the primary-number booking", () => {
+    const view = build({
+      payments: [
+        payment({
+          square_payment_id: "POS1",
+          // Alias number: the booking carries the primary.
+          buyer_phone: "+14805550199",
+          amount_cents: 8000,
+          created_at_square: "2026-12-20T18:00:00Z"
+        })
+      ],
+      bookings: [
+        {
+          event_id: "evt-1",
+          attendee_key: "phone:+14805550100",
+          attendee_email: null,
+          booking_ref: "alias-ref",
+          start_at: "2026-12-20T17:00:00Z"
+        }
+      ],
+      contacts: [
+        {
+          customer_e164: "+14805550100",
+          alias_e164s: ["+14805550199"],
+          email: null,
+          tags: ["Regular"]
+        }
+      ]
+    });
+    expect(view.byRef.map((r) => r.label)).toEqual(["alias-ref"]);
+    expect(view.byTag.map((r) => r.label)).toEqual(["Regular"]);
+    expect(view.unattributed).toEqual([]);
+  });
+
   it("falls back to the contact directly, then to unattributed", () => {
     const view = build({
       payments: [
@@ -525,6 +559,73 @@ describe("getSquareRevenueOverview", () => {
     await expect(
       getSquareRevenueOverview(BIZ, { client: bookingFail as never, now: NOW })
     ).rejects.toThrow("getSquareRevenueOverview bookings: booking down");
+  });
+
+  it("fetches advance bookings beyond the window for checkout attribution", async () => {
+    const db = mockDb([
+      { data: CONNECTION, error: null },
+      {
+        data: [payment({ booking_payment_id: "chk-1", buyer_email: "liz@example.com" })],
+        error: null
+      },
+      { data: [{ id: "chk-1", kind: "deposit", booked_event_id: "evt-far" }], error: null },
+      // Window bookings: the advance booking starts >30 days out, absent.
+      { data: [], error: null },
+      // Advance booking fetched by event id.
+      {
+        data: [
+          {
+            event_id: "evt-far",
+            attendee_key: "phone:+14805550100",
+            attendee_email: "liz@example.com",
+            booking_ref: "advance-ref",
+            start_at: "2027-03-01T17:00:00Z"
+          }
+        ],
+        error: null
+      },
+      // contacts by phone, then by email
+      {
+        data: [
+          {
+            customer_e164: "+14805550100",
+            alias_e164s: null,
+            email: "liz@example.com",
+            tags: ["VIP"]
+          }
+        ],
+        error: null
+      },
+      { data: [], error: null }
+    ]);
+    const view = await getSquareRevenueOverview(BIZ, { client: db as never, now: NOW });
+    expect(view?.currencies[0].deposits.payments).toBe(1);
+    expect(view?.byRef[0].label).toBe("advance-ref");
+    expect(view?.byTag[0].label).toBe("VIP");
+    expect(db.tables.filter((t) => t === "calendar_booking_dedupe")).toHaveLength(2);
+
+    // Advance fetch returning null data, and failing, are both handled.
+    const nullAdvance = mockDb([
+      { data: CONNECTION, error: null },
+      { data: [payment({ booking_payment_id: "chk-1" })], error: null },
+      { data: [{ id: "chk-1", kind: "deposit", booked_event_id: "evt-far" }], error: null },
+      { data: [], error: null },
+      { data: null, error: null }
+    ]);
+    await expect(
+      getSquareRevenueOverview(BIZ, { client: nullAdvance as never, now: NOW })
+    ).resolves.toMatchObject({ paymentCount: 1 });
+
+    const advanceFail = mockDb([
+      { data: CONNECTION, error: null },
+      { data: [payment({ booking_payment_id: "chk-1" })], error: null },
+      { data: [{ id: "chk-1", kind: "deposit", booked_event_id: "evt-far" }], error: null },
+      { data: [], error: null },
+      { data: null, error: { message: "advance down" } }
+    ]);
+    await expect(
+      getSquareRevenueOverview(BIZ, { client: advanceFail as never, now: NOW })
+    ).rejects.toThrow("getSquareRevenueOverview bookings: advance down");
   });
 
   it("defaults the client, now, and window", async () => {
