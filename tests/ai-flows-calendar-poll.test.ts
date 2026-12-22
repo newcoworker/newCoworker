@@ -66,6 +66,9 @@ vi.mock("@/lib/ai-flows/calendar-account", () => ({
 vi.mock("@/lib/db/contact-emails", () => ({
   findContactsByEmails: vi.fn(async () => new Map())
 }));
+vi.mock("@/lib/db/workspace-oauth-connections", () => ({
+  getWorkspaceOAuthConnectionByNangoIds: vi.fn()
+}));
 
 import {
   CALENDAR_CREATED_LOOKBACK_MINUTES,
@@ -124,9 +127,14 @@ import {
   resolvePinnedCalendarAccount
 } from "@/lib/ai-flows/calendar-account";
 import { findContactsByEmails } from "@/lib/db/contact-emails";
+import { getWorkspaceOAuthConnectionByNangoIds } from "@/lib/db/workspace-oauth-connections";
 
 const BIZ = "11111111-1111-4111-8111-111111111111";
 const PINNED_ROW = "33333333-3333-4333-8333-333333333333";
+/** workspace_oauth_connections.id: the UUID health rows are keyed by. */
+const GOOGLE_ROW_ID = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+/** workspace_oauth_connections.connection_id: the proxy id, not a UUID. */
+const DIRECT_GOOGLE_CONNECTION_ID = "direct:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 
 function resetGuestAccountMocks() {
   vi.mocked(resolvePinnedCalendarAccount).mockReset();
@@ -524,6 +532,9 @@ describe("pollCalendarTriggers", () => {
     });
     vi.mocked(stampCalendlyConnectionHealthy).mockResolvedValue(undefined);
     vi.mocked(listCalendlyCalendarConnections).mockResolvedValue([]);
+    vi.mocked(getWorkspaceOAuthConnectionByNangoIds).mockResolvedValue({
+      id: GOOGLE_ROW_ID
+    } as never);
   });
 
   it("throws on a flows query error", async () => {
@@ -1497,6 +1508,99 @@ describe("pollCalendarTriggers", () => {
     );
   });
 
+  it("Google: health tracking uses the workspace row UUID, not the direct: connection id", async () => {
+    const directGoogleConn = {
+      provider: "google" as const,
+      providerConfigKey: "google-calendar",
+      connectionId: DIRECT_GOOGLE_CONNECTION_ID
+    };
+    vi.mocked(resolveCalendarConnection).mockResolvedValue(directGoogleConn as never);
+    vi.mocked(getWorkspaceOAuthConnectionByNangoIds).mockResolvedValue({
+      id: GOOGLE_ROW_ID
+    } as never);
+
+    vi.mocked(providerCallBlocked).mockResolvedValueOnce(true); // pragma: allowlist secret
+    await pollCalendarTriggers(dbWith([flowRow("f1", createdTrigger())]));
+    expect(getWorkspaceOAuthConnectionByNangoIds).toHaveBeenCalledWith(
+      BIZ,
+      "google-calendar",
+      DIRECT_GOOGLE_CONNECTION_ID,
+      expect.anything()
+    );
+    expect(providerCallBlocked).toHaveBeenCalledWith("google", GOOGLE_ROW_ID);
+    expect(providerCallBlocked).not.toHaveBeenCalledWith("google", DIRECT_GOOGLE_CONNECTION_ID);
+    expect(workspaceProxyForBusiness).not.toHaveBeenCalled();
+
+    vi.mocked(providerCallBlocked).mockResolvedValue(false);
+    vi.mocked(workspaceProxyForBusiness).mockRejectedValue(
+      new Error("Provider request failed (503)")
+    );
+    await pollCalendarTriggers(dbWith([flowRow("f1", createdTrigger())]));
+    expect(recordProviderSignal).toHaveBeenCalledWith(
+      expect.objectContaining({
+        provider: "google",
+        connectionId: GOOGLE_ROW_ID,
+        status: "degraded",
+        httpStatus: 503
+      })
+    );
+    expect(recordProviderSignal).not.toHaveBeenCalledWith(
+      expect.objectContaining({ connectionId: DIRECT_GOOGLE_CONNECTION_ID })
+    );
+
+    vi.mocked(workspaceProxyForBusiness).mockResolvedValue({
+      data: { items: [{ id: "ev-ok", summary: "Session", created: isoIn(-1) }] }
+    } as never);
+    await pollCalendarTriggers(dbWith([flowRow("f1", createdTrigger())]));
+    expect(recordProviderSignal).toHaveBeenCalledWith(
+      expect.objectContaining({
+        provider: "google",
+        connectionId: GOOGLE_ROW_ID,
+        status: "healthy"
+      })
+    );
+    expect(workspaceProxyForBusiness).toHaveBeenCalledWith(
+      BIZ,
+      {
+        connectionId: DIRECT_GOOGLE_CONNECTION_ID,
+        providerConfigKey: "google-calendar"
+      },
+      expect.anything()
+    );
+  });
+
+  it("Google: a missing workspace row skips health tracking and still polls", async () => {
+    vi.mocked(resolveCalendarConnection).mockResolvedValue({
+      provider: "google",
+      providerConfigKey: "google-calendar",
+      connectionId: DIRECT_GOOGLE_CONNECTION_ID
+    } as never);
+    vi.mocked(getWorkspaceOAuthConnectionByNangoIds).mockResolvedValue(null);
+    vi.mocked(workspaceProxyForBusiness).mockResolvedValue({
+      data: { items: [{ id: "ev-ok", summary: "Session", created: isoIn(-1) }] }
+    } as never);
+    await pollCalendarTriggers(dbWith([flowRow("f1", createdTrigger())]));
+    expect(providerCallBlocked).not.toHaveBeenCalled();
+    expect(recordProviderSignal).not.toHaveBeenCalled();
+    expect(workspaceProxyForBusiness).toHaveBeenCalled();
+  });
+
+  it("Google: a health-row lookup failure still polls and does not pass the direct: id", async () => {
+    vi.mocked(resolveCalendarConnection).mockResolvedValue({
+      provider: "google",
+      providerConfigKey: "google",
+      connectionId: DIRECT_GOOGLE_CONNECTION_ID
+    } as never);
+    vi.mocked(getWorkspaceOAuthConnectionByNangoIds).mockRejectedValue(new Error("lookup down"));
+    vi.mocked(workspaceProxyForBusiness).mockRejectedValue(
+      new Error("Provider request failed (503)")
+    );
+    await pollCalendarTriggers(dbWith([flowRow("f1", createdTrigger())]));
+    expect(providerCallBlocked).not.toHaveBeenCalled();
+    expect(recordProviderSignal).not.toHaveBeenCalled();
+    expect(workspaceProxyForBusiness).toHaveBeenCalled();
+  });
+
   it("Calendly: a 503 notes the transient failure and a note error does not stop the tick", async () => {
     vi.mocked(resolveCalendarConnection).mockResolvedValue({
       provider: "calendly",
@@ -2355,6 +2459,9 @@ describe("calendar account pin and per-guest fan-out", () => {
     vi.clearAllMocks();
     resetGuestAccountMocks();
     vi.mocked(resolveCalendarConnection).mockResolvedValue(googleConn);
+    vi.mocked(getWorkspaceOAuthConnectionByNangoIds).mockResolvedValue({
+      id: GOOGLE_ROW_ID
+    } as never);
     vi.mocked(getSharedCalendar).mockResolvedValue(null);
     vi.mocked(enqueueAiFlowRun).mockResolvedValue({ id: "run-1" } as never);
     vi.mocked(calendlyCalendarPauseState).mockResolvedValue({
@@ -2547,6 +2654,42 @@ describe("calendar account pin and per-guest fan-out", () => {
     expect(workspaceProxyForBusiness).toHaveBeenCalledTimes(1);
     expect(vi.mocked(workspaceProxyForBusiness).mock.calls[0][1]).toEqual({
       connectionId: "provider-conn-pinned",
+      providerConfigKey: "google-calendar"
+    });
+  });
+
+  it("polls a pinned direct Google account and tracks health by the row UUID", async () => {
+    vi.mocked(resolvePinnedCalendarAccount).mockResolvedValue({
+      provider: "google",
+      providerConfigKey: "google-calendar",
+      connectionId: DIRECT_GOOGLE_CONNECTION_ID
+    });
+    vi.mocked(getWorkspaceOAuthConnectionByNangoIds).mockResolvedValue({
+      id: PINNED_ROW
+    } as never);
+    vi.mocked(workspaceProxyForBusiness).mockResolvedValue({
+      data: { items: [{ id: "ev1", summary: "Session", created: isoIn(-2) }] }
+    } as never);
+    await pollCalendarTriggers(
+      dbWith([flowRow("f1", createdTrigger({ connectionId: PINNED_ROW }))])
+    );
+    expect(getWorkspaceOAuthConnectionByNangoIds).toHaveBeenCalledWith(
+      BIZ,
+      "google-calendar",
+      DIRECT_GOOGLE_CONNECTION_ID,
+      expect.anything()
+    );
+    expect(providerCallBlocked).toHaveBeenCalledWith("google", PINNED_ROW);
+    expect(providerCallBlocked).not.toHaveBeenCalledWith("google", DIRECT_GOOGLE_CONNECTION_ID);
+    expect(recordProviderSignal).toHaveBeenCalledWith(
+      expect.objectContaining({
+        provider: "google",
+        connectionId: PINNED_ROW,
+        status: "healthy"
+      })
+    );
+    expect(vi.mocked(workspaceProxyForBusiness).mock.calls[0][1]).toEqual({
+      connectionId: DIRECT_GOOGLE_CONNECTION_ID,
       providerConfigKey: "google-calendar"
     });
   });
