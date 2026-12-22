@@ -30,6 +30,9 @@ type StoredSquareConnectionRow = {
   environment: SquareEnvironment;
   is_active: boolean;
   needs_reauth: boolean;
+  payments_synced_at: string | null;
+  payments_sync_cursor: string | null;
+  payments_sync_error: string | null;
   created_at: string;
   updated_at: string;
 };
@@ -51,7 +54,8 @@ export type PublicSquareConnectionRow = Omit<
 const ALL_COLUMNS =
   "id,business_id,merchant_id,merchant_name,location_id,location_name,currency," +
   "access_token_encrypted,refresh_token_encrypted,token_expires_at,scopes,environment," +
-  "is_active,needs_reauth,created_at,updated_at";
+  "is_active,needs_reauth,payments_synced_at,payments_sync_cursor,payments_sync_error," +
+  "created_at,updated_at";
 
 function toDecryptedRow(row: StoredSquareConnectionRow): SquareConnectionRow {
   const { access_token_encrypted: encAccess, refresh_token_encrypted: encRefresh, location_id, ...rest } =
@@ -151,6 +155,8 @@ export async function upsertSquareConnection(
     environment: input.environment,
     is_active: true,
     needs_reauth: false,
+    payments_sync_cursor: null as string | null,
+    payments_sync_error: null as string | null,
     updated_at: new Date().toISOString()
   };
   const { data: existing, error: readError } = await db
@@ -237,4 +243,51 @@ export async function deleteSquareConnection(
   const db = client ?? (await createSupabaseServiceClient());
   const { error } = await db.from("square_connections").delete().eq("business_id", businessId);
   if (error) throw new Error(`deleteSquareConnection: ${error.message}`);
+}
+
+/**
+ * Every live grant the payments sync should list: active, not awaiting
+ * reauth, tokens present. A wiped pair decrypts to empty strings, so the
+ * token check is what actually skips a revoked merchant.
+ */
+export async function listActiveSquareConnections(
+  client?: SupabaseClient
+): Promise<SquareConnectionRow[]> {
+  const db = client ?? (await createSupabaseServiceClient());
+  const { data, error } = await db
+    .from("square_connections")
+    .select(ALL_COLUMNS)
+    .eq("is_active", true)
+    .eq("needs_reauth", false);
+  if (error) throw new Error(`listActiveSquareConnections: ${error.message}`);
+  return ((data ?? []) as unknown as StoredSquareConnectionRow[])
+    .map(toDecryptedRow)
+    .filter((row) => row.accessToken.length > 0);
+}
+
+/**
+ * Payments-sync bookkeeping on the connection row. Only the fields the
+ * caller names move, so a failed run can record its error without
+ * touching the last good synced_at (the next run re-lists from there).
+ */
+export async function updateSquarePaymentsSyncState(
+  businessId: string,
+  state: {
+    syncedAt?: string | null;
+    cursor?: string | null;
+    error?: string | null;
+  },
+  client?: SupabaseClient
+): Promise<void> {
+  const db = client ?? (await createSupabaseServiceClient());
+  const { error } = await db
+    .from("square_connections")
+    .update({
+      ...(state.syncedAt !== undefined ? { payments_synced_at: state.syncedAt } : {}),
+      ...(state.cursor !== undefined ? { payments_sync_cursor: state.cursor } : {}),
+      ...(state.error !== undefined ? { payments_sync_error: state.error } : {}),
+      updated_at: new Date().toISOString()
+    })
+    .eq("business_id", businessId);
+  if (error) throw new Error(`updateSquarePaymentsSyncState: ${error.message}`);
 }

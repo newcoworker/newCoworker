@@ -88,6 +88,9 @@ verify_jwt = false
 [functions.analytics-snapshot-sweep]
 verify_jwt = false
 
+[functions.square-payments-sync]
+verify_jwt = false
+
 [functions.chat-spend-velocity-alerts]
 verify_jwt = false
 

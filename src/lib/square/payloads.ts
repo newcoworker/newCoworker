@@ -163,6 +163,20 @@ export function firstCustomerId(body: unknown): string | null {
   return typeof id === "string" && id.length > 0 ? id : null;
 }
 
+/** Every customer id in a /v2/customers/search response. */
+export function parseCustomerIds(body: unknown): string[] {
+  if (typeof body !== "object" || body === null) return [];
+  const customers = (body as { customers?: unknown }).customers;
+  if (!Array.isArray(customers)) return [];
+  const ids: string[] = [];
+  for (const customer of customers) {
+    if (typeof customer !== "object" || customer === null) continue;
+    const id = (customer as { id?: unknown }).id;
+    if (typeof id === "string" && id.length > 0) ids.push(id);
+  }
+  return ids;
+}
+
 export function parseCreatedCustomerId(body: unknown): string | null {
   if (typeof body !== "object" || body === null) return null;
   const customer = (body as { customer?: unknown }).customer;
@@ -249,6 +263,121 @@ export function paymentLinkBody(input: {
   };
 }
 
+/**
+ * One Square Payment, reduced to the revenue-ledger fields. Amounts are
+ * Square's own split: amountCents excludes tip, gross is amount + tip,
+ * refundedCents is refunded_money so far.
+ */
+export type SquarePaymentRecord = {
+  id: string;
+  orderId: string | null;
+  locationId: string | null;
+  status: string;
+  sourceType: string | null;
+  amountCents: number;
+  tipCents: number;
+  refundedCents: number;
+  currency: string;
+  customerId: string | null;
+  buyerEmail: string | null;
+  createdAt: string;
+  updatedAt: string | null;
+};
+
+function moneyField(row: Record<string, unknown>, key: string): { amount: number; currency: string | null } {
+  const money = row[key];
+  if (typeof money !== "object" || money === null) return { amount: 0, currency: null };
+  const amount = (money as { amount?: unknown }).amount;
+  const currency = (money as { currency?: unknown }).currency;
+  return {
+    amount: typeof amount === "number" && Number.isInteger(amount) && amount > 0 ? amount : 0,
+    currency: typeof currency === "string" && currency.length > 0 ? currency : null
+  };
+}
+
+function stringField(row: Record<string, unknown>, key: string): string | null {
+  const value = row[key];
+  return typeof value === "string" && value.length > 0 ? value : null;
+}
+
+/** A Square Payment object, or null when it cannot key a ledger row. */
+export function parseSquarePayment(raw: unknown): SquarePaymentRecord | null {
+  if (typeof raw !== "object" || raw === null) return null;
+  const row = raw as Record<string, unknown>;
+  const id = stringField(row, "id");
+  const status = stringField(row, "status");
+  const createdAt = stringField(row, "created_at");
+  if (!id || !status || !createdAt || Number.isNaN(Date.parse(createdAt))) return null;
+  const amount = moneyField(row, "amount_money");
+  const tip = moneyField(row, "tip_money");
+  const refunded = moneyField(row, "refunded_money");
+  const buyerEmail = stringField(row, "buyer_email_address");
+  return {
+    id,
+    orderId: stringField(row, "order_id"),
+    locationId: stringField(row, "location_id"),
+    status,
+    sourceType: stringField(row, "source_type"),
+    amountCents: amount.amount,
+    tipCents: tip.amount,
+    refundedCents: refunded.amount,
+    currency: squareCurrency(amount.currency ?? tip.currency ?? refunded.currency ?? "USD"),
+    customerId: stringField(row, "customer_id"),
+    buyerEmail: buyerEmail ? buyerEmail.trim().toLowerCase() : null,
+    createdAt,
+    updatedAt: stringField(row, "updated_at")
+  };
+}
+
+/** GET /v2/payments page: the parseable payments plus the next cursor. */
+export function parseSquarePaymentsList(body: unknown): {
+  payments: SquarePaymentRecord[];
+  cursor: string | null;
+} {
+  if (typeof body !== "object" || body === null) return { payments: [], cursor: null };
+  const row = body as { payments?: unknown; cursor?: unknown };
+  const cursor = typeof row.cursor === "string" && row.cursor.length > 0 ? row.cursor : null;
+  if (!Array.isArray(row.payments)) return { payments: [], cursor };
+  const payments: SquarePaymentRecord[] = [];
+  for (const raw of row.payments) {
+    const payment = parseSquarePayment(raw);
+    if (payment) payments.push(payment);
+  }
+  return { payments, cursor };
+}
+
+/**
+ * A Square customer phone as E.164, or null. Square stores whatever the
+ * merchant typed; contacts key on E.164, so a bare 10-digit number is
+ * read as US and an 11-digit 1-prefixed number loses the trunk digit
+ * into the country code. Anything else keeps its leading + or fails.
+ */
+function normalizeSquarePhone(raw: string | null): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  const digits = trimmed.replace(/\D/g, "");
+  if (trimmed.startsWith("+")) return digits.length >= 7 ? `+${digits}` : null;
+  if (digits.length === 10) return `+1${digits}`;
+  if (digits.length === 11 && digits.startsWith("1")) return `+${digits}`;
+  return null;
+}
+
+/** GET /v2/customers/{id}: the contact channels POS attribution matches on. */
+export function parseSquareCustomerContact(body: unknown): {
+  email: string | null;
+  phone: string | null;
+} {
+  if (typeof body !== "object" || body === null) return { email: null, phone: null };
+  const customer = (body as { customer?: unknown }).customer;
+  if (typeof customer !== "object" || customer === null) return { email: null, phone: null };
+  const row = customer as Record<string, unknown>;
+  const email = stringField(row, "email_address");
+  return {
+    email: email ? email.trim().toLowerCase() : null,
+    phone: normalizeSquarePhone(stringField(row, "phone_number"))
+  };
+}
+
 /** Square payment.updated (and payment.created) object, or null. */
 export function parseSquarePaymentEvent(body: unknown): {
   type: string;
@@ -258,6 +387,8 @@ export function parseSquarePaymentEvent(body: unknown): {
   referenceId: string | null;
   paymentStatus: string | null;
   refundStatus: string | null;
+  /** The full Payment object when the event carries a parseable one. */
+  payment: SquarePaymentRecord | null;
 } | null {
   if (typeof body !== "object" || body === null) return null;
   const row = body as Record<string, unknown>;
@@ -273,7 +404,8 @@ export function parseSquarePaymentEvent(body: unknown): {
       orderId: null,
       referenceId: null,
       paymentStatus: null,
-      refundStatus: null
+      refundStatus: null,
+      payment: null
     };
   }
   const object = (data as { object?: unknown }).object;
@@ -285,7 +417,8 @@ export function parseSquarePaymentEvent(body: unknown): {
       orderId: null,
       referenceId: null,
       paymentStatus: null,
-      refundStatus: null
+      refundStatus: null,
+      payment: null
     };
   }
   const payment = (object as { payment?: unknown }).payment;
@@ -305,7 +438,8 @@ export function parseSquarePaymentEvent(body: unknown): {
     referenceId:
       paymentRow && typeof paymentRow.reference_id === "string" ? paymentRow.reference_id : null,
     paymentStatus: paymentRow && typeof paymentRow.status === "string" ? paymentRow.status : null,
-    refundStatus: refundRow && typeof refundRow.status === "string" ? refundRow.status : null
+    refundStatus: refundRow && typeof refundRow.status === "string" ? refundRow.status : null,
+    payment: parseSquarePayment(payment)
   };
 }
 

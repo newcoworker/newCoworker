@@ -85,6 +85,8 @@ import { getRetentionOverview } from "@/lib/analytics/retention";
 import { getMonthlySummary } from "@/lib/analytics/monthly-summary";
 import { getQuoteFunnel } from "@/lib/analytics/quote-funnel";
 import { getBookingAnalytics } from "@/lib/analytics/booking-analytics";
+import { getSquareRevenueOverview } from "@/lib/analytics/square-revenue";
+import { SquareRevenueCard } from "@/components/dashboard/SquareRevenueCard";
 import {
   BookingAttributionCard,
   BookingBreakdownsCard,
@@ -247,6 +249,7 @@ export default async function DashboardAnalyticsPage(props: {
     monthlySummary,
     quoteFunnel,
     bookingAnalytics,
+    squareRevenue,
     dayDetail,
     sentimentDetail,
     hourDetail
@@ -292,6 +295,11 @@ export default async function DashboardAnalyticsPage(props: {
       getQuoteFunnel(business.id, { client: db }).catch(() => null),
       // Booking outcomes, breakdowns, and attribution; a blip hides them.
       getBookingAnalytics(business.id, { client: db, now }).catch(() => null),
+      // Owner-only Square revenue (money), never even fetched for team
+      // viewers; null hides the card when Square is not connected.
+      isOwnerViewer
+        ? getSquareRevenueOverview(business.id, { client: db, now }).catch(() => null)
+        : Promise.resolve(null),
       selectedDay
         ? getAnalyticsDayDetail(business.id, selectedDay, { client: db }).catch(() => null)
         : Promise.resolve(null),
@@ -562,6 +570,17 @@ export default async function DashboardAnalyticsPage(props: {
         >
           promo tags
         </a>
+        {squareRevenue && (
+          <>
+            {" · "}
+            <a
+              href={`/api/dashboard/analytics/export?businessId=${business.id}&kind=revenue`}
+              className="text-signal-teal hover:underline"
+            >
+              Square revenue
+            </a>
+          </>
+        )}
       </p>
 
       {callStats && (
@@ -599,6 +618,8 @@ export default async function DashboardAnalyticsPage(props: {
       {bookingAnalytics && <BookingOutcomesCard view={bookingAnalytics} />}
       {bookingAnalytics && <BookingBreakdownsCard view={bookingAnalytics} />}
       {bookingAnalytics && <BookingAttributionCard view={bookingAnalytics} />}
+
+      {squareRevenue && <SquareRevenueCard view={squareRevenue} />}
 
       {monthlySummary &&
         (monthlySummary.current.coveredDays > 0 || monthlySummary.previous.coveredDays > 0) && (

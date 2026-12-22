@@ -386,6 +386,7 @@ src/lib/analytics/snapshots.ts :: DailySnapshot
 src/lib/analytics/snapshots.ts :: SNAPSHOT_BACKFILL_DAYS
 src/lib/analytics/snapshots.ts :: computeDailySnapshot
 src/lib/analytics/snapshots.ts :: upsertDailySnapshot
+src/lib/analytics/square-revenue.ts :: buildSquareRevenueOverview
 src/lib/auth/account-gate.ts :: ORPHAN_DELETE_WINDOW_MS
 src/lib/auth/account-gate.ts :: hasNewCoworkerAccount
 src/lib/auth/account-gate.ts :: isFreshlyMintedUser
@@ -1591,6 +1592,8 @@ src/lib/social/publish.ts :: SOCIAL_RECHECK_BATCH
 src/lib/social/publish.ts :: SOCIAL_RECHECK_INTERVAL_HOURS
 src/lib/social/publish.ts :: SOCIAL_RECHECK_WINDOW_DAYS
 src/lib/social/publish.ts :: UPLOADED_MEDIA_SIGNED_URL_TTL_S
+src/lib/square/payments-sync.ts :: isInsufficientScopesError
+src/lib/square/payments-sync.ts :: syncSquarePaymentsForConnection
 src/lib/stripe/client.ts :: resolveRenewalPriceId
 src/lib/stripe/promotions.ts :: resolveMembershipProductIds
 src/lib/stripe/subscription-discount.ts :: planProductIdFromSubscription

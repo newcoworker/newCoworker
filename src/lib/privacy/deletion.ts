@@ -31,6 +31,8 @@ import { residencyModeFor } from "@/lib/residency/read";
 import { syncVaultToVps, type VaultSyncResult } from "@/lib/vps/sync-vault";
 import { logger } from "@/lib/logger";
 import { connectorLogIds } from "@/lib/privacy/connector-log-ids";
+import { getActiveSquareConnection } from "@/lib/db/square-connections";
+import { findSquareCustomerIds } from "@/lib/square/api";
 import { isPlausibleEmail } from "../../../supabase/functions/_shared/email_shape";
 
 type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
@@ -1446,6 +1448,30 @@ export async function deleteEndUserData(
     results.push({ table: "calendar_booking_dedupe", central, box: null });
   }
 
+  // Square customer ids tied to this person, collected across both
+  // Square blocks below: a POS ledger row can store customer_id before
+  // buyer email/phone resolve (lookup budget, transient error, a
+  // webhook-only write), so matching square_payments by email/phone
+  // alone would leave that row unredacted and a later sync would write
+  // the identity back. The checkout deletes return their
+  // square_customer_id, the ledger pre-reads return customer_id on
+  // email/phone-matched rows, and a best-effort Square customer search
+  // by the linked emails/phones covers the case with no local
+  // email/phone row at all. Residual gap: if the Square search cannot
+  // run (no live connection, search failure) and no local row links
+  // the customer_id, a customer-only row whose Square profile carries
+  // the erased email/phone stays unredacted until a sync resolves it
+  // and a re-run erasure catches it by email/phone.
+  const squareCustomerIds = new Set<string>();
+  const collectSquareCustomerIds = (rows: unknown, column: string): void => {
+    for (const row of (Array.isArray(rows) ? rows : []) as Array<
+      Record<string, unknown>
+    >) {
+      const id = row[column];
+      if (typeof id === "string" && id.length > 0) squareCustomerIds.add(id);
+    }
+  };
+
   // ── square_booking_payments (checkout hold tied to one visitor) ─────────
   // attendee_email is the address they booked with. The phone is the E.164
   // stored on the booking intent, which is the only phone column this row has.
@@ -1457,10 +1483,11 @@ export async function deleteEndUserData(
         .delete()
         .eq("business_id", businessId)
         .in("intent->>phone", [...linkedNumbers])
-        .select("id");
+        .select("id,square_customer_id");
       if (error) {
         throw new EndUserDeletionError(`square_booking_payments (phone): ${error.message}`);
       }
+      collectSquareCustomerIds(data, "square_customer_id");
       central += count(data);
     }
     for (const em of linkedEmails) {
@@ -1469,13 +1496,113 @@ export async function deleteEndUserData(
         .delete()
         .eq("business_id", businessId)
         .ilike("attendee_email", escapeLikeLiteral(em))
-        .select("id");
+        .select("id,square_customer_id");
       if (error) {
         throw new EndUserDeletionError(`square_booking_payments (email): ${error.message}`);
       }
+      collectSquareCustomerIds(data, "square_customer_id");
       central += count(data);
     }
     results.push({ table: "square_booking_payments", central, box: null });
+  }
+
+  // ── square_payments (synced Square ledger: REDACT, never delete) ───────
+  // The row is the merchant's revenue record, so amounts stay; the buyer
+  // identity goes. buyer_redacted stops the hourly sync (and payment
+  // webhooks) from re-populating email/phone/customer from Square.
+  // Customer ids are collected BEFORE redacting (the update nulls
+  // customer_id), then every row carrying one of those ids is redacted
+  // too, including customer-only rows with no email/phone on file.
+  {
+    const redaction = {
+      buyer_email: null,
+      buyer_phone: null,
+      customer_id: null,
+      buyer_redacted: true
+    };
+    if (linkedNumbers.size > 0) {
+      const { data, error } = await db
+        .from("square_payments")
+        .select("customer_id")
+        .eq("business_id", businessId)
+        .in("buyer_phone", [...linkedNumbers]);
+      if (error) {
+        throw new EndUserDeletionError(`square_payments (phone): ${error.message}`);
+      }
+      collectSquareCustomerIds(data, "customer_id");
+    }
+    for (const em of linkedEmails) {
+      const { data, error } = await db
+        .from("square_payments")
+        .select("customer_id")
+        .eq("business_id", businessId)
+        .ilike("buyer_email", escapeLikeLiteral(em));
+      if (error) {
+        throw new EndUserDeletionError(`square_payments (email): ${error.message}`);
+      }
+      collectSquareCustomerIds(data, "customer_id");
+    }
+    // Best-effort Square profile search for customer-only rows with no
+    // local email/phone link. Failure never blocks the local erasure;
+    // it is logged so the residual gap above is visible.
+    try {
+      const conn = await getActiveSquareConnection(businessId, db);
+      if (conn) {
+        const found = await findSquareCustomerIds(conn, {
+          emails: [...linkedEmails],
+          phones: [...linkedNumbers]
+        });
+        for (const id of found.customerIds) squareCustomerIds.add(id);
+      }
+    } catch (err) {
+      logger.warn("privacy deletion: Square customer search failed", {
+        businessId,
+        error: err instanceof Error ? err.message : String(err)
+      });
+    }
+
+    let central = 0;
+    if (linkedNumbers.size > 0) {
+      const { data, error } = await db
+        .from("square_payments")
+        .update(redaction)
+        .eq("business_id", businessId)
+        .eq("buyer_redacted", false)
+        .in("buyer_phone", [...linkedNumbers])
+        .select("id");
+      if (error) {
+        throw new EndUserDeletionError(`square_payments (phone): ${error.message}`);
+      }
+      central += count(data);
+    }
+    for (const em of linkedEmails) {
+      const { data, error } = await db
+        .from("square_payments")
+        .update(redaction)
+        .eq("business_id", businessId)
+        .eq("buyer_redacted", false)
+        .ilike("buyer_email", escapeLikeLiteral(em))
+        .select("id");
+      if (error) {
+        throw new EndUserDeletionError(`square_payments (email): ${error.message}`);
+      }
+      central += count(data);
+    }
+    const customerIds = [...squareCustomerIds];
+    for (let i = 0; i < customerIds.length; i += 200) {
+      const { data, error } = await db
+        .from("square_payments")
+        .update(redaction)
+        .eq("business_id", businessId)
+        .eq("buyer_redacted", false)
+        .in("customer_id", customerIds.slice(i, i + 200))
+        .select("id");
+      if (error) {
+        throw new EndUserDeletionError(`square_payments (customer): ${error.message}`);
+      }
+      central += count(data);
+    }
+    results.push({ table: "square_payments", central, box: null });
   }
 
   // ── email_coworker_threads (AI mailbox thread map) ──────────────────────

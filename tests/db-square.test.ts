@@ -21,8 +21,10 @@ import {
   getActiveSquareConnection,
   getPublicSquareConnection,
   getSquareConnection,
+  listActiveSquareConnections,
   listSquareConnectionsByMerchant,
   markSquareNeedsReauth,
+  updateSquarePaymentsSyncState,
   updateSquareTokens,
   upsertSquareConnection
 } from "@/lib/db/square-connections";
@@ -79,6 +81,9 @@ const STORED = {
   environment: "production",
   is_active: true,
   needs_reauth: false,
+  payments_synced_at: null,
+  payments_sync_cursor: null,
+  payments_sync_error: null,
   created_at: "2026-01-01T00:00:00.000Z",
   updated_at: "2026-01-01T00:00:00.000Z"
 };
@@ -304,6 +309,49 @@ describe("square connections", () => {
     await expect(deleteSquareConnection(BIZ)).rejects.toThrow(/deleteSquareConnection/);
     use({ error: null });
     await expect(deleteSquareConnection(BIZ)).resolves.toBeUndefined();
+  });
+
+  it("lists active connections for the payments sync, skipping wiped pairs", async () => {
+    use({ data: null, error: { message: "down" } });
+    await expect(listActiveSquareConnections()).rejects.toThrow(/listActiveSquareConnections: down/);
+    use({ data: null, error: null });
+    await expect(listActiveSquareConnections()).resolves.toEqual([]);
+    use({
+      data: [
+        STORED,
+        { ...STORED, id: "sq-2", access_token_encrypted: "", refresh_token_encrypted: "" }
+      ],
+      error: null
+    });
+    const rows = await listActiveSquareConnections();
+    expect(rows.map((r) => r.id)).toEqual(["sq-1"]);
+  });
+
+  it("updates only the named payments-sync state fields", async () => {
+    const chains = use({ error: null });
+    await updateSquarePaymentsSyncState(BIZ, {
+      syncedAt: "2026-12-21T11:17:00.000Z",
+      cursor: null,
+      error: null
+    });
+    expect(chains[0].update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        payments_synced_at: "2026-12-21T11:17:00.000Z",
+        payments_sync_cursor: null,
+        payments_sync_error: null
+      })
+    );
+    const errorOnly = use({ error: null });
+    await updateSquarePaymentsSyncState(BIZ, { error: "insufficient_scopes" });
+    const updateArg = (errorOnly[0].update as ReturnType<typeof vi.fn>).mock.calls[0][0];
+    expect(updateArg).toMatchObject({ payments_sync_error: "insufficient_scopes" });
+    expect(updateArg).not.toHaveProperty("payments_synced_at");
+    use({ error: null });
+    await updateSquarePaymentsSyncState(BIZ, { syncedAt: null });
+    use({ error: { message: "down" } });
+    await expect(updateSquarePaymentsSyncState(BIZ, { error: null })).rejects.toThrow(
+      /updateSquarePaymentsSyncState: down/
+    );
   });
 });
 
