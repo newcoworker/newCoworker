@@ -320,6 +320,74 @@ describe("resolveNameFirstOfferReply requires a whole-word name match", () => {
   });
 });
 
+describe("punctuated names match as whole whitespace words", () => {
+  const maryJane: OfferCandidate = {
+    runId: "run-mary-jane",
+    leadLabel: "Mary-Jane Smith",
+    leadPhone: "+15551230010"
+  };
+  const obrien: OfferCandidate = {
+    runId: "run-obrien",
+    leadLabel: "Liam O'Brien",
+    leadPhone: "+15551230011"
+  };
+  const jSmith: OfferCandidate = {
+    runId: "run-j-smith",
+    leadLabel: "J. Smith",
+    leadPhone: "+15551230012"
+  };
+  const bobs: OfferCandidate = {
+    runId: "run-bobs",
+    leadLabel: "Bob's Diner",
+    leadPhone: "+15551230013"
+  };
+
+  it("resolves a hyphenated or apostrophe name inside a longer label", () => {
+    // Splitting on whitespace before punctuation handling keeps the
+    // internal hyphen/apostrophe part of its word.
+    expect(resolve("Mary-Jane, 1", [maryJane])).toEqual({ digit: "1", timeframe: "Mary-Jane" });
+    expect(resolve("Mary-Jane 2", [maryJane])).toEqual({ digit: "2", timeframe: "Mary-Jane" });
+    expect(resolve("O'Brien, 1", [obrien])).toEqual({ digit: "1", timeframe: "O'Brien" });
+    expect(resolve("O\u2019Brien, 1", [obrien])).toEqual({
+      digit: "1",
+      timeframe: "O\u2019Brien"
+    });
+    expect(resolve("Smith, 1", [maryJane])).toEqual({ digit: "1", timeframe: "Smith" });
+    expect(resolve("Mary-Jane Smith, 1", [maryJane])).toEqual({
+      digit: "1",
+      timeframe: "Mary-Jane Smith"
+    });
+    expect(resolve("J. Smith, 1", [jSmith])).toEqual({ digit: "1", timeframe: "J. Smith" });
+  });
+
+  it("never resolves a single-letter punctuation fragment", () => {
+    // Flattening punctuation to spaces used to invent these tokens; none
+    // may claim, pass, or ask back.
+    expect(resolve("O, 1", [obrien])).toBeNull();
+    expect(resolve("J, 1", [jSmith])).toBeNull();
+    expect(resolve("S, 1", [bobs])).toBeNull();
+    expect(resolve("S 2", [bobs])).toBeNull();
+    expect(resolve("Brien, 1", [obrien])).toBeNull();
+    expect(resolve("Jane, 1", [maryJane])).toBeNull();
+    expect(resolve("Mary, 1", [maryJane])).toBeNull();
+  });
+
+  it("trims edge punctuation on label words without splitting them", () => {
+    const wrapped: OfferCandidate = {
+      runId: "run-wrapped",
+      leadLabel: "(Carlos) --- Othon",
+      leadPhone: "+15551230014"
+    };
+    expect(resolve("Carlos, 1", [wrapped])).toEqual({ digit: "1", timeframe: "Carlos" });
+    expect(resolve("Othon, 1", [wrapped])).toEqual({ digit: "1", timeframe: "Othon" });
+  });
+
+  it("requires a multi-word typed name to equal the full label", () => {
+    expect(resolve("Carlos Reyes, 1", [carlosOffer])).toBeNull();
+    expect(resolve("Carlos Othon Reyes, 1", [carlosOffer])).toBeNull();
+  });
+});
+
 describe("NFD accented names parse and resolve", () => {
   const sofia: OfferCandidate = {
     runId: "run-sofia-nfd",

@@ -124,24 +124,52 @@ export function parseNameThenDigitOfferReply(
  * teammate naming a lead they do not hold ("Zelda, 1") claims nothing.
  *
  * The reversed form matches WHOLE WORDS only, deliberately stricter than the
- * digit-first matcher (matchOfferByLeadName, unchanged): the normalized
- * typed name must equal the candidate's full normalized label or one whole
- * whitespace token of it (first, middle, or surname), with the same accent
- * and case folding. The bare-space separator makes this shape collide with
- * ordinary text, so a substring or prefix fragment must never claim or pass:
- * "am 1" is not Jamie, "on 1" / "so 1" / "And 2" are not Anderson, "or 1" is
- * not Ortiz, "Park 2" is not Parker. Two or more whole-word candidates still
+ * digit-first matcher (matchOfferByLeadName, unchanged): the typed name
+ * must equal the candidate's full label or one whole whitespace word of it
+ * (first, middle, or surname), with accent and case folding. Words are
+ * split on whitespace BEFORE any punctuation handling, so internal
+ * punctuation stays part of its word: "Mary-Jane, 1" matches "Mary-Jane
+ * Smith" and "O'Brien, 1" matches "Liam O'Brien". Flattening punctuation to
+ * spaces first (normalizeLeadName) both broke those and invented
+ * single-letter fragments ("o" from O'Brien, "j" from J. Smith, "s" from
+ * Bob's) that passed as whole tokens. A lone single letter never matches,
+ * even a label word that really is one ("J, 1" is not J. Smith). The
+ * bare-space separator makes this shape collide with ordinary text, so a
+ * substring or prefix fragment must never claim or pass either: "am 1" is
+ * not Jamie, "on 1" / "so 1" / "And 2" are not Anderson, "or 1" is not
+ * Ortiz, "Park 2" is not Parker. Two or more whole-word candidates still
  * feed the comma branch, whose matcher answers "Which one?".
  */
+function wholeNameWords(value: string): string[] {
+  return value
+    .trim()
+    .split(/\s+/)
+    .map((piece) =>
+      piece
+        // Trim punctuation stuck to the edges ("Smith," / "(Carlos)" /
+        // "J.") but keep internal hyphens, apostrophes, and dots, which
+        // are part of the name word itself.
+        .replace(/^[^\p{L}\p{M}\p{N}]+|[^\p{L}\p{M}\p{N}]+$/gu, "")
+        .normalize("NFD")
+        .replace(/[\u0300-\u036f]/g, "")
+        .toLowerCase()
+        .replace(/\u2019/g, "'")
+    )
+    .filter((word) => word.length > 0);
+}
+
 export function resolveNameFirstOfferReply(
   parsed: { digit: string; name: string },
   candidates: readonly OfferCandidate[]
 ): { digit: string; timeframe: string } | null {
-  const query = normalizeLeadName(parsed.name);
-  if (!query) return null;
+  const query = wholeNameWords(parsed.name);
+  if (query.length === 0) return null;
+  if (query.length === 1 && query[0].length === 1) return null;
   const hits = collapseOfferCandidates(candidates).filter((c) => {
-    const label = normalizeLeadName(c.leadLabel);
-    return label.length > 0 && (label === query || label.split(" ").includes(query));
+    const label = wholeNameWords(c.leadLabel);
+    if (label.length === 0) return false;
+    if (query.length === 1) return label.includes(query[0]);
+    return label.length === query.length && label.every((word, i) => word === query[i]);
   });
   if (hits.length === 0) return null;
   return { digit: parsed.digit, timeframe: parsed.name };
