@@ -309,11 +309,8 @@ export async function dropLiveTransferredSettlements(
     if (liveHandoff && !(firstSignalMs < backstopMs)) return false;
     if (state.singleLegTransferAt !== null && state.singleLegTransferEndedAt === null) {
       const markerMs = Date.parse(state.singleLegTransferAt);
-      if (Number.isFinite(markerMs)) {
-        const anchorMs = Number.isFinite(firstSignalMs)
-          ? Math.max(markerMs, firstSignalMs)
-          : markerMs;
-        if (anchorMs >= backstopMs) return false;
+      if (Number.isFinite(markerMs) && Math.max(markerMs, firstSignalMs) >= backstopMs) {
+        return false;
       }
     }
     return true;
