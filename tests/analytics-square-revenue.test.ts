@@ -558,6 +558,34 @@ describe("squareRevenueCsv", () => {
     expect(csv).toContain("most recent activity only");
   });
 
+  it("exports contact tag attribution rows", () => {
+    const view = build({
+      payments: [
+        payment({ booking_payment_id: "chk-1", amount_cents: 10000, refunded_cents: 1000 })
+      ],
+      checkouts: [{ id: "chk-1", kind: "full", booked_event_id: "evt-1" }],
+      bookings: [
+        {
+          event_id: "evt-1",
+          attendee_key: "email:liz@example.com",
+          attendee_email: "liz@example.com",
+          booking_ref: "fall-promo",
+          start_at: "2026-12-20T17:00:00Z"
+        }
+      ],
+      contacts: [
+        {
+          customer_e164: "+14805550100",
+          alias_e164s: null,
+          email: "liz@example.com",
+          tags: ["VIP"]
+        }
+      ]
+    });
+    const csv = squareRevenueCsv(view);
+    expect(csv).toContain("contact_tag,VIP,USD,1,10000,1000,9000");
+  });
+
   it("exports headers only for a null view", () => {
     expect(squareRevenueCsv(null)).toBe(
       "section,label,currency,payments,gross_cents,refunded_cents,net_cents"
