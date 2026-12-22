@@ -145,6 +145,11 @@ function breakdown(
   for (const row of rows) {
     const label = labelOf(row);
     if (label === null) continue;
+    // Match the overview's accounting: booked/cancelled count starts up to
+    // now, upcoming counts future live starts, and a future-cancelled row
+    // counts nowhere (and must not create an all-zero bucket).
+    const isFuture = Date.parse(row.start_at) > nowMs;
+    if (isFuture && isCancelled(row)) continue;
     const bucket = buckets.get(label) ?? {
       label,
       booked: 0,
@@ -153,11 +158,13 @@ function breakdown(
       cancelled: 0,
       upcoming: 0
     };
-    bucket.booked += 1;
-    if (isCancelled(row)) bucket.cancelled += 1;
-    else if (Date.parse(row.start_at) > nowMs) bucket.upcoming += 1;
-    else if (row.attendance_status === "attended") bucket.attended += 1;
-    else if (row.attendance_status === "no_show") bucket.noShow += 1;
+    if (isFuture) bucket.upcoming += 1;
+    else {
+      bucket.booked += 1;
+      if (isCancelled(row)) bucket.cancelled += 1;
+      else if (row.attendance_status === "attended") bucket.attended += 1;
+      else if (row.attendance_status === "no_show") bucket.noShow += 1;
+    }
     buckets.set(label, bucket);
   }
   return [...buckets.values()].sort(

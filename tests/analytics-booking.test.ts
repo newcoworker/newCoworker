@@ -141,16 +141,63 @@ describe("buildBookingAnalytics outcomes and breakdowns", () => {
       { label: "Spring Page", booked: 3, attended: 1, noShow: 1, cancelled: 1, upcoming: 0 },
       { label: "Booking page", booked: 1, attended: 0, noShow: 0, cancelled: 0, upcoming: 0 }
     ]);
-    expect(view.bySource.map((r) => r.label)).toEqual([
-      "Booking page",
-      "Assistant / external",
-      "Dashboard"
+    expect(view.bySource).toEqual([
+      { label: "Booking page", booked: 3, attended: 1, noShow: 1, cancelled: 1, upcoming: 0 },
+      { label: "Dashboard", booked: 1, attended: 0, noShow: 0, cancelled: 0, upcoming: 0 },
+      { label: "Assistant / external", booked: 0, attended: 0, noShow: 0, cancelled: 0, upcoming: 1 }
     ]);
     expect(view.byAssignee.map((r) => r.label)).toEqual(["Ana", "Former teammate", "Unassigned"]);
     expect(view.byRef).toEqual([
       { label: "spring-promo", booked: 3, attended: 1, noShow: 1, cancelled: 1, upcoming: 0 },
       { label: "other-ref", booked: 1, attended: 0, noShow: 0, cancelled: 0, upcoming: 0 }
     ]);
+  });
+
+  it("breakdown totals match overview with upcoming and future-cancelled rows", () => {
+    const view = buildBookingAnalytics(
+      inputs({
+        rows: [
+          row({ id: "past", attendance_status: "attended" }),
+          row({
+            id: "past-tie",
+            attendee_key: "phone:+14805550104",
+            event_id: "evt-past-tie",
+            booking_ref: "aaa-ref"
+          }),
+          row({
+            id: "future",
+            attendee_key: "phone:+14805550101",
+            start_at: "2026-12-25T15:00:00.000Z",
+            event_id: "evt-future"
+          }),
+          row({
+            id: "future-cancelled",
+            attendee_key: "phone:+14805550102",
+            start_at: "2026-12-26T15:00:00.000Z",
+            event_id: "evt-future-cancelled",
+            cancelled_at: "2026-12-21T10:00:00.000Z",
+            cancelled_source: "manage_link",
+            booking_ref: "cancelled-only-ref"
+          })
+        ]
+      })
+    );
+    expect(view.booked).toBe(2);
+    expect(view.cancelled).toBe(0);
+    expect(view.upcoming).toBe(1);
+    // Upcoming counts in breakdown upcoming only, never breakdown booked;
+    // the future-cancelled row counts nowhere and its ref gets no bucket.
+    expect(view.byRef).toEqual([
+      { label: "aaa-ref", booked: 1, attended: 0, noShow: 0, cancelled: 0, upcoming: 0 },
+      { label: "spring-promo", booked: 1, attended: 1, noShow: 0, cancelled: 0, upcoming: 1 }
+    ]);
+    for (const rows of [view.byPage, view.bySource, view.byAssignee]) {
+      expect(rows.reduce((n, r) => n + r.booked, 0)).toBe(view.booked);
+      expect(rows.reduce((n, r) => n + r.cancelled, 0)).toBe(view.cancelled);
+      expect(rows.reduce((n, r) => n + r.upcoming, 0)).toBe(view.upcoming);
+      expect(rows.reduce((n, r) => n + r.attended, 0)).toBe(view.attended);
+      expect(rows.reduce((n, r) => n + r.noShow, 0)).toBe(view.noShow);
+    }
   });
 
   it("empty population: zeroed, null rate, no hint", () => {
