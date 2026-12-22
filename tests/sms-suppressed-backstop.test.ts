@@ -325,6 +325,44 @@ describe("decideSuppressedSmsBackstop", () => {
     ).toEqual({ action: "alert", reason: "no_owner_recorded" });
   });
 
+  it("anchors the parked wait on insert when the decision never went final", () => {
+    const fallback = candidate({
+      replyDecisionFinalAt: null,
+      createdAt: new Date(NOW - SMS_SUPPRESSED_BACKSTOP_MAX_WAIT_MS).toISOString()
+    });
+    expect(
+      decideSuppressedSmsBackstop(
+        fallback,
+        evidence({
+          runs: [
+            {
+              status: "queued",
+              earliestClaimAt: new Date(NOW + 2 * 60 * 60_000).toISOString()
+            }
+          ]
+        }),
+        NOW
+      )
+    ).toEqual({ action: "wait", reason: "run_active" });
+  });
+
+  it("alerts on an unparseable decision stamp even with a parked run", () => {
+    expect(
+      decideSuppressedSmsBackstop(
+        candidate({ replyDecisionFinalAt: "not-a-date" }),
+        evidence({
+          runs: [
+            {
+              status: "queued",
+              earliestClaimAt: new Date(NOW + 2 * 60 * 60_000).toISOString()
+            }
+          ]
+        }),
+        NOW
+      )
+    ).toEqual({ action: "alert", reason: "run_active_timeout" });
+  });
+
   it("alerts on an unparseable decision stamp rather than swallowing", () => {
     expect(
       decideSuppressedSmsBackstop(
