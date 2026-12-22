@@ -170,7 +170,7 @@ const CREATION_TOOLS: GeminiFunctionDeclaration[] = [
   {
     name: "create_aiflow",
     description:
-      "Draft a new AiFlow automation from a plain-English description. Use ONLY when the owner asks to create/build an automation, workflow, or AiFlow. Write a complete, specific description including: what starts it (a text, an email, a webhook, a schedule), every step in order, and any exact message wording the owner gave. The platform compiles and validates it into a draft the owner reviews in the AiFlows builder, it is NOT activated automatically.",
+      "Draft a new AiFlow automation from a plain-English description. Use ONLY when the owner asks to create/build an automation, workflow, or AiFlow. Write a complete, specific description including: what starts it (an inbound text, an email, a webhook lead, a schedule, a contact birthday, a tag being added or removed, a contact being created, or a calendar event being created, starting, ending, or canceled), every step in order (including any goal step that should jump the run ahead when its event happens), and any exact message wording the owner gave. A birthday trigger needs the birthday saved on the contact. The platform compiles and validates it into a draft the owner reviews in the AiFlows builder, it is NOT activated automatically.",
     parameters: {
       type: "object",
       properties: {

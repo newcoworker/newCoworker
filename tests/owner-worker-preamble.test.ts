@@ -93,3 +93,29 @@ describe("OWNER_WORKER_PREAMBLE names only the tools the worker declares", () =>
     );
   });
 });
+
+describe("owner preamble capability awareness (both variants)", () => {
+  it.each([
+    ["inline", OWNER_PREAMBLE],
+    ["worker", OWNER_WORKER_PREAMBLE]
+  ])("%s preamble names the full trigger and capability set", (_name, preamble) => {
+    const automations = section(preamble, "AUTOMATIONS (AIFLOWS)");
+    for (const phrase of [
+      "contact's birthday",
+      "tag being added or removed",
+      "contact being created",
+      "calendar event being created, starting, ending",
+      "minutes after the end",
+      "goal steps",
+      "birthday column in the contacts CSV import",
+      "Smart Lists",
+      "scheduled email campaigns live under Marketing",
+      "tracked links whose clicks show in analytics",
+      "get_contact and update_contact"
+    ]) {
+      expect(automations).toContain(phrase);
+    }
+    // Edit/undo two-call wording survives the extension.
+    expect(automations).toContain("confirmationToken");
+  });
+});
