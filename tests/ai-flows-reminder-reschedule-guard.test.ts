@@ -7,12 +7,14 @@
  * confirmations and generic booking links never hold, and lookup
  * failure is the caller's fail-open path.
  */
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
   REMINDER_CANCELLED_SKIP,
   REMINDER_GUARD_FALLBACK_WINDOW_MS,
   REMINDER_HELD_LOG_EVENT,
   REMINDER_RESCHEDULE_SKIP,
+  bookingRowMatchesRecipient,
   decideReminderRescheduleGuard,
   evaluateReminderRescheduleGuard,
   extractPerBookingLinks,
@@ -24,6 +26,7 @@ import {
   messagePerBookingLink,
   reminderGuardMarkerVar,
   reminderHeldOwnerMessage,
+  resolveInviteeContact,
   smsShortLinkCodes,
   type ReminderGuardInput,
   type ReminderGuardMessage
@@ -160,6 +163,47 @@ describe("extractPerBookingLinks", () => {
     ]);
   });
 
+  it("a generic labelled segment matches by exact URL only, never by prose", () => {
+    const links = extractPerBookingLinks(
+      [
+        "reschedule link: https://unknown.example.com/reschedule",
+        "cancel link: https://unknown.example.com/appointment",
+        "reschedule link: https://unknown.example.com/manage_booking_page",
+        "reschedule link: https://unknown.example.com/free-strategy-call",
+        "https://provider.example.com/cancel/appointment",
+        "reschedule link: https://unknown.example.com"
+      ].join("\n")
+    );
+    expect(links.map((link) => link.id)).toEqual(links.map((link) => link.url));
+    expect(
+      messagePerBookingLink(
+        { body: "please reschedule your appointment, manage_booking_page free-strategy-call" },
+        links
+      )
+    ).toBeNull();
+    expect(
+      messagePerBookingLink({ body: "use https://unknown.example.com/reschedule" }, links)?.kind
+    ).toBe("reschedule");
+  });
+
+  it("id-shaped labelled segments still match by bare id", () => {
+    const links = extractPerBookingLinks(
+      [
+        "reschedule link: https://unknown.example.com/x/123456",
+        "reschedule link: https://unknown.example.com/x/AbCdEfGhIjKlMnOp",
+        "reschedule link: https://unknown.example.com/x/ncbm_abcdefghijkl",
+        "reschedule link: https://unknown.example.com/x/abcdefghijklmnop"
+      ].join("\n")
+    );
+    expect(links.map((link) => link.id)).toEqual([
+      "123456",
+      "AbCdEfGhIjKlMnOp",
+      "ncbm_abcdefghijkl",
+      "https://unknown.example.com/x/abcdefghijklmnop"
+    ]);
+    expect(messagePerBookingLink({ body: "your code is 123456" }, links)?.id).toBe("123456");
+  });
+
   it("dedupes repeated links and skips unparseable URLs", () => {
     const text = `${RESCHEDULE_URL} ${RESCHEDULE_URL} https://[broken`;
     expect(extractPerBookingLinks(text)).toHaveLength(1);
@@ -231,6 +275,49 @@ describe("humanMoveRequestKind", () => {
     expect(humanMoveRequestKind("\n\n")).toBeNull();
   });
 
+  it("a genuine late-notice statement containing if still counts", () => {
+    expect(
+      humanMoveRequestKind("Sorry for the late notice, if it is okay we need to move our call.")
+    ).toBe("reschedule");
+    expect(
+      humanMoveRequestKind("Running late. If possible, we need to reschedule to Friday.")
+    ).toBe("reschedule");
+    expect(humanMoveRequestKind("If we move our call to Friday, does that work?")).toBe(
+      "reschedule"
+    );
+    expect(humanMoveRequestKind("Something came up, if you can, please cancel tomorrow.")).toBe(
+      "cancelled"
+    );
+  });
+
+  it("hypothetical if-you-need/want framing stays excluded", () => {
+    expect(humanMoveRequestKind("If you want to reschedule, use this link.")).toBeNull();
+    expect(humanMoveRequestKind("If you need a new time, let us know.")).toBeNull();
+    expect(humanMoveRequestKind("Should you need to cancel, reply here.")).toBeNull();
+    expect(humanMoveRequestKind("Whenever you need to move it, here is a link.")).toBeNull();
+    expect(humanMoveRequestKind("If rescheduling is easier, use this link.")).toBeNull();
+    expect(humanMoveRequestKind("If we have to cancel, I will let you know.")).toBeNull();
+    expect(
+      humanMoveRequestKind("If something came up and you need to reschedule, let us know.")
+    ).toBeNull();
+    expect(humanMoveRequestKind("If you would like to move it, reply here.")).toBeNull();
+  });
+
+  it("negation scopes to its verb phrase and never hides a later clause", () => {
+    expect(
+      humanMoveRequestKind("I am unable to keep our time and need to reschedule.")
+    ).toBe("reschedule");
+    expect(
+      humanMoveRequestKind("I am not able to keep our time and need to reschedule.")
+    ).toBe("reschedule");
+    expect(
+      humanMoveRequestKind("Your appointment is not cancelled and we will reschedule it.")
+    ).toBe("reschedule");
+    expect(humanMoveRequestKind("No need to cancel or reschedule, see you Tuesday.")).toBeNull();
+    expect(humanMoveRequestKind("We will not be moving your appointment.")).toBeNull();
+    expect(humanMoveRequestKind("We do not need to reschedule.")).toBeNull();
+  });
+
   it("a real move statement counts beside a conditional offer", () => {
     expect(
       humanMoveRequestKind(
@@ -270,7 +357,8 @@ describe("inviteeIdentityFromWindowText", () => {
     expect(inviteeIdentityFromWindowText(WINDOW_TEXT)).toEqual({
       phones: [PHONE],
       emails: [EMAIL],
-      organizerEmail: "owner@example.com"
+      organizerEmail: "owner@example.com",
+      pairs: [{ phone: PHONE, email: EMAIL }]
     });
   });
 
@@ -278,6 +366,7 @@ describe("inviteeIdentityFromWindowText", () => {
     const text = [
       "organizer: not-an-email",
       "attendee: Owner <owner@example.com>",
+      "attendee: Owner Again <OWNER@example.com>",
       "attendee: no email here",
       "invitee email: pat@example.com",
       "invitee email: PAT@example.com",
@@ -288,12 +377,17 @@ describe("inviteeIdentityFromWindowText", () => {
     expect(inviteeIdentityFromWindowText(text)).toEqual({
       phones: [PHONE],
       emails: ["owner@example.com", "pat@example.com"],
-      organizerEmail: null
+      organizerEmail: null,
+      pairs: [
+        { phone: PHONE, email: "pat@example.com" },
+        { phone: null, email: "owner@example.com" }
+      ]
     });
     expect(inviteeIdentityFromWindowText("title: x")).toEqual({
       phones: [],
       emails: [],
-      organizerEmail: null
+      organizerEmail: null,
+      pairs: []
     });
   });
 });
@@ -539,6 +633,30 @@ describe("decideReminderRescheduleGuard", () => {
       })
     );
     expect(decision).toEqual({ action: "send" });
+  });
+
+  it("a later confirmation never revives a cancelled booking", () => {
+    for (const body of ["See you Tuesday.", "Looking forward to seeing you then."]) {
+      const decision = decideReminderRescheduleGuard(
+        input({
+          cancelledAt: "2026-12-22T18:00:00.000Z",
+          cancelledId: "booking-row-1",
+          messages: [
+            sms({
+              id: "sms-confirm",
+              source: "owner_manual",
+              body,
+              createdAt: "2026-12-22T19:00:00.000Z"
+            })
+          ]
+        })
+      );
+      expect(decision).toMatchObject({
+        action: "skip",
+        skipReason: REMINDER_CANCELLED_SKIP,
+        signal: "cancelled_booking"
+      });
+    }
   });
 
   it("a confirmation before a later signal does not supersede it", () => {
@@ -861,5 +979,287 @@ describe("marker and owner wording", () => {
     expect(
       reminderHeldOwnerMessage({ who: "Pat", kind: "reschedule", startsAtLabel: null })
     ).toContain("Reminder held for Pat:");
+  });
+});
+
+describe("resolveInviteeContact", () => {
+  const otherPhone = "+14805550199";
+  const otherEmail = "other@example.com";
+  const pairs = [
+    { phone: PHONE, email: EMAIL },
+    { phone: otherPhone, email: otherEmail }
+  ];
+  const known = { knownPhones: [PHONE, otherPhone], knownEmails: [EMAIL, otherEmail] };
+
+  it("an SMS recipient gets only the email paired with their phone", () => {
+    expect(resolveInviteeContact({ recipientPhone: otherPhone, pairs, ...known })).toEqual({
+      phone: otherPhone,
+      email: otherEmail
+    });
+    expect(resolveInviteeContact({ recipientPhone: PHONE, pairs, ...known })).toEqual({
+      phone: PHONE,
+      email: EMAIL
+    });
+  });
+
+  it("an SMS recipient with no paired email stays unset in a multi-guest run", () => {
+    expect(
+      resolveInviteeContact({
+        recipientPhone: otherPhone,
+        pairs: [{ phone: PHONE, email: EMAIL }],
+        ...known
+      })
+    ).toEqual({ phone: otherPhone, email: null });
+    expect(
+      resolveInviteeContact({
+        recipientPhone: otherPhone,
+        pairs: [{ phone: otherPhone, email: null }],
+        ...known
+      })
+    ).toEqual({ phone: otherPhone, email: null });
+  });
+
+  it("a paired email outside the known set is not attached", () => {
+    expect(
+      resolveInviteeContact({
+        recipientPhone: PHONE,
+        pairs: [{ phone: PHONE, email: "organizer@example.com" }],
+        knownPhones: [PHONE, otherPhone],
+        knownEmails: [EMAIL, otherEmail]
+      })
+    ).toEqual({ phone: PHONE, email: null });
+  });
+
+  it("the sole known phone and email pair together", () => {
+    expect(
+      resolveInviteeContact({
+        recipientPhone: PHONE,
+        pairs: [],
+        knownPhones: [PHONE],
+        knownEmails: [EMAIL]
+      })
+    ).toEqual({ phone: PHONE, email: EMAIL });
+    expect(
+      resolveInviteeContact({
+        recipientPhone: otherPhone,
+        pairs: [],
+        knownPhones: [PHONE],
+        knownEmails: [EMAIL]
+      })
+    ).toEqual({ phone: otherPhone, email: null });
+  });
+
+  it("a single known identity on the other channel pairs with the recipient", () => {
+    expect(
+      resolveInviteeContact({
+        recipientPhone: otherPhone,
+        pairs: [{ phone: null, email: EMAIL }],
+        knownPhones: [],
+        knownEmails: [EMAIL]
+      })
+    ).toEqual({ phone: otherPhone, email: EMAIL });
+    expect(
+      resolveInviteeContact({
+        recipientPhone: otherPhone,
+        pairs: [],
+        knownPhones: [],
+        knownEmails: [EMAIL, otherEmail]
+      })
+    ).toEqual({ phone: otherPhone, email: null });
+    expect(
+      resolveInviteeContact({
+        recipientEmail: otherEmail,
+        pairs: [{ phone: PHONE, email: null }],
+        knownPhones: [PHONE],
+        knownEmails: []
+      })
+    ).toEqual({ phone: PHONE, email: otherEmail });
+    expect(
+      resolveInviteeContact({
+        recipientEmail: otherEmail,
+        pairs: [],
+        knownPhones: [PHONE, otherPhone],
+        knownEmails: []
+      })
+    ).toEqual({ phone: null, email: otherEmail });
+  });
+
+  it("an email recipient gets only the phone paired with their email", () => {
+    expect(resolveInviteeContact({ recipientEmail: otherEmail, pairs, ...known })).toEqual({
+      phone: otherPhone,
+      email: otherEmail
+    });
+    expect(
+      resolveInviteeContact({
+        recipientEmail: otherEmail,
+        pairs: [{ phone: PHONE, email: EMAIL }],
+        ...known
+      })
+    ).toEqual({ phone: null, email: otherEmail });
+    expect(
+      resolveInviteeContact({
+        recipientEmail: otherEmail,
+        pairs: [{ phone: null, email: otherEmail }],
+        ...known
+      })
+    ).toEqual({ phone: null, email: otherEmail });
+    expect(
+      resolveInviteeContact({
+        recipientEmail: EMAIL,
+        pairs: [{ phone: otherPhone, email: EMAIL }],
+        knownPhones: [PHONE],
+        knownEmails: [EMAIL, otherEmail]
+      })
+    ).toEqual({ phone: null, email: EMAIL });
+    expect(
+      resolveInviteeContact({
+        recipientEmail: EMAIL,
+        pairs: [],
+        knownPhones: [PHONE],
+        knownEmails: [EMAIL]
+      })
+    ).toEqual({ phone: PHONE, email: EMAIL });
+    expect(
+      resolveInviteeContact({
+        recipientEmail: otherEmail,
+        pairs: [],
+        knownPhones: [PHONE],
+        knownEmails: [EMAIL]
+      })
+    ).toEqual({ phone: null, email: otherEmail });
+  });
+
+  it("a pair counts when no known set constrains it, and raw values normalize", () => {
+    expect(
+      resolveInviteeContact({
+        recipientPhone: "480-555-0177",
+        pairs: [{ phone: PHONE, email: "INVITEE@example.com" }],
+        knownPhones: [],
+        knownEmails: []
+      })
+    ).toEqual({ phone: PHONE, email: EMAIL });
+    expect(
+      resolveInviteeContact({
+        recipientEmail: "INVITEE@example.com",
+        pairs: [{ phone: "480-555-0177", email: EMAIL }],
+        knownPhones: [],
+        knownEmails: []
+      })
+    ).toEqual({ phone: PHONE, email: EMAIL });
+  });
+
+  it("both channels set pass through, neither or invalid stays unset", () => {
+    expect(
+      resolveInviteeContact({
+        recipientPhone: PHONE,
+        recipientEmail: EMAIL,
+        pairs: [],
+        knownPhones: [],
+        knownEmails: []
+      })
+    ).toEqual({ phone: PHONE, email: EMAIL });
+    expect(
+      resolveInviteeContact({
+        recipientPhone: "123",
+        recipientEmail: "not-an-email",
+        pairs: [{ phone: "123", email: "junk" }],
+        knownPhones: ["123"],
+        knownEmails: ["junk"]
+      })
+    ).toEqual({ phone: null, email: null });
+    expect(
+      resolveInviteeContact({ pairs: [], knownPhones: [], knownEmails: [] })
+    ).toEqual({ phone: null, email: null });
+  });
+});
+
+describe("bookingRowMatchesRecipient", () => {
+  it("matches by phone attendee_key", () => {
+    expect(
+      bookingRowMatchesRecipient({ attendeeKey: `phone:${PHONE}` }, PHONE, EMAIL)
+    ).toBe(true);
+    expect(
+      bookingRowMatchesRecipient({ attendeeKey: "phone:+14805550199" }, PHONE, null)
+    ).toBe(false);
+  });
+
+  it("matches by email attendee_key and attendee_email", () => {
+    expect(
+      bookingRowMatchesRecipient({ attendeeKey: `email:${EMAIL}` }, null, EMAIL)
+    ).toBe(true);
+    expect(
+      bookingRowMatchesRecipient(
+        { attendeeKey: "phone:+14805550199", attendeeEmail: "INVITEE@example.com" },
+        PHONE,
+        EMAIL
+      )
+    ).toBe(true);
+    expect(
+      bookingRowMatchesRecipient(
+        { attendeeKey: "email:other@example.com", attendeeEmail: "other@example.com" },
+        PHONE,
+        EMAIL
+      )
+    ).toBe(false);
+  });
+
+  it("another guest's row and identity-less rows never match", () => {
+    expect(
+      bookingRowMatchesRecipient(
+        { attendeeKey: "phone:+14805550199", attendeeEmail: "other@example.com" },
+        PHONE,
+        EMAIL
+      )
+    ).toBe(false);
+    expect(bookingRowMatchesRecipient({ attendeeKey: "name:pat" }, PHONE, EMAIL)).toBe(false);
+    expect(bookingRowMatchesRecipient({}, PHONE, EMAIL)).toBe(false);
+    expect(
+      bookingRowMatchesRecipient({ attendeeKey: `phone:${PHONE}` }, null, null)
+    ).toBe(false);
+    expect(
+      bookingRowMatchesRecipient({ attendeeKey: `email:${EMAIL}` }, "123", "junk")
+    ).toBe(false);
+  });
+});
+
+describe("worker wiring pins", () => {
+  const worker = readFileSync("supabase/functions/ai-flow-worker/index.ts", "utf8");
+  const guardFn = worker.slice(
+    worker.indexOf("async function reminderGuardStepSkip"),
+    worker.indexOf("/** The pre-send gate must answer")
+  );
+
+  it("post-decision persistence runs outside the fail-open catch", () => {
+    const skipStamp = guardFn.indexOf("scope.vars[markerVar] = decision.skipReason;");
+    expect(skipStamp).toBeGreaterThan(-1);
+    const lookupSection = guardFn.slice(0, skipStamp);
+    const postDecision = guardFn.slice(skipStamp);
+    // The fail-open send stamp lives in the lookup catch, before the
+    // skip stamp; nothing after the skip stamp may stamp send again.
+    expect(lookupSection).toContain("reminder reschedule guard lookup failed");
+    expect(postDecision).not.toContain("REMINDER_GUARD_SEND");
+    expect(postDecision).toContain("appendActionTaken(");
+    expect(postDecision).toContain("await systemLog(supabase, {");
+    expect(postDecision).toContain("await telemetryRecord(supabase, REMINDER_HELD_LOG_EVENT");
+    expect(postDecision).toContain("await notifyOwnerStep(supabase, run, index, {");
+    expect(postDecision).toContain("reminder stays held");
+  });
+
+  it("cancelled_at is scoped to the recipient's booking row", () => {
+    expect(worker).toContain("attendee_key,attendee_email");
+    expect(worker).toContain("bookingRowMatchesRecipient(");
+    const anchor = worker.slice(
+      worker.indexOf("const loadAnchor"),
+      worker.indexOf("const loadMessages")
+    );
+    expect(anchor.indexOf("bookingRowMatchesRecipient(")).toBeLessThan(
+      anchor.indexOf("considerCancelled(row.cancelled_at, row.id)")
+    );
+  });
+
+  it("the invitee contact resolves by pairing, never first collected", () => {
+    expect(worker).toContain("resolveInviteeContact({");
+    expect(worker).not.toContain("[...emails][0]");
+    expect(worker).not.toContain("[...phones][0]");
   });
 });

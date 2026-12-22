@@ -39,13 +39,16 @@ import {
   SKIP_IF_BOOKED_RECOVERY_VAR
 } from "../_shared/ai_flows/skip_if_booked.ts";
 import {
+  bookingRowMatchesRecipient,
   evaluateReminderRescheduleGuard,
   inviteeIdentityFromWindowText,
   isEventStartDedupeKey,
   reminderGuardMarkerVar,
   reminderHeldOwnerMessage,
+  resolveInviteeContact,
   smsShortLinkCodes,
   REMINDER_HELD_LOG_EVENT,
+  type InviteeContactPair,
   type ReminderGuardLookups,
   type ReminderGuardMessage
 } from "../_shared/ai_flows/reminder_reschedule_guard.ts";
@@ -4109,14 +4112,25 @@ function reminderGuardInvitee(scope: Scope, recipient: ReminderGuardRecipient): 
   const perGuest =
     (typeof guestEmail === "string" && guestEmail.includes("@")) ||
     (typeof guestPhone === "string" && normalizeE164(guestPhone) !== null);
+  const pairs: InviteeContactPair[] = [];
+  const addPair = (phone: unknown, email: unknown): void => {
+    pairs.push({
+      phone: typeof phone === "string" ? phone : null,
+      email: typeof email === "string" ? email : null
+    });
+  };
   if (perGuest) {
     addEmail(guestEmail);
     addPhone(guestPhone);
+    addPair(guestPhone, guestEmail);
   } else {
     for (const phone of fromText.phones) phones.add(phone);
     for (const email of fromText.emails) emails.add(email);
+    for (const pair of fromText.pairs) pairs.push(pair);
     for (const key of ["lead_phone", "invitee_phone"]) addPhone(scope.vars[key]);
     for (const key of ["lead_email", "invitee_email"]) addEmail(scope.vars[key]);
+    addPair(scope.vars.lead_phone, scope.vars.lead_email);
+    addPair(scope.vars.invitee_phone, scope.vars.invitee_email);
   }
   if (fromText.organizerEmail !== null) emails.delete(fromText.organizerEmail);
   const coworkerEmail = scope.coworker?.email?.trim().toLowerCase() ?? "";
@@ -4135,9 +4149,19 @@ function reminderGuardInvitee(scope: Scope, recipient: ReminderGuardRecipient): 
     scope.vars.client_first_name;
   const who =
     typeof nameRaw === "string" && nameRaw.trim().length > 0 ? nameRaw.trim() : recipient.key;
+  // The other channel only when paired with this recipient: an SMS
+  // recipient in a multi-guest run never inherits the first collected
+  // email (another guest's), and vice versa. Unpaired stays unset.
+  const contact = resolveInviteeContact({
+    recipientPhone: recipient.phone,
+    recipientEmail: recipient.email,
+    pairs,
+    knownPhones: [...phones],
+    knownEmails: [...emails]
+  });
   return {
-    phone: recipient.phone ?? [...phones][0] ?? null,
-    email: recipient.email ?? [...emails][0] ?? null,
+    phone: contact.phone,
+    email: contact.email,
     who,
     isInvitee,
     phoneKnownInvitee
@@ -4211,7 +4235,8 @@ function reminderGuardLookups(
         if (typeof row.id === "string") bookingRows.set(row.id, row);
       }
     };
-    const bookingColumns = "id,created_at,cancelled_at,manage_token,event_id,start_at";
+    const bookingColumns =
+      "id,created_at,cancelled_at,manage_token,event_id,start_at,attendee_key,attendee_email";
     if (eventId !== null) {
       await collectBookings(
         supabase
@@ -4235,7 +4260,21 @@ function reminderGuardLookups(
     }
     for (const row of bookingRows.values()) {
       considerAnchor(row.created_at);
-      considerCancelled(row.cancelled_at, row.id);
+      // cancelled_at counts only on this recipient's own row: a
+      // multi-guest event carries one ledger row per guest, and
+      // another guest's cancellation must not hold this reminder.
+      if (
+        bookingRowMatchesRecipient(
+          {
+            attendeeKey: typeof row.attendee_key === "string" ? row.attendee_key : null,
+            attendeeEmail: typeof row.attendee_email === "string" ? row.attendee_email : null
+          },
+          invitee.phone,
+          invitee.email
+        )
+      ) {
+        considerCancelled(row.cancelled_at, row.id);
+      }
       if (manageToken === null && typeof row.manage_token === "string" && row.manage_token) {
         manageToken = row.manage_token;
       }
@@ -4450,6 +4489,11 @@ async function reminderGuardStepSkip(
   const stamped = scope.vars[markerVar];
   if (stamped === REMINDER_GUARD_SEND) return null;
   if (typeof stamped === "string" && stamped.length > 0) return stamped;
+  // The fail-open catch covers the LOOKUP only. Once the decision is
+  // skip, post-decision persistence and telemetry run outside it,
+  // guarded separately, so a logging or write error can never
+  // overwrite the skip marker with send and release a held reminder.
+  let decision: Awaited<ReturnType<typeof evaluateReminderRescheduleGuard>>;
   try {
     if (recipient.phone !== null && !invitee.phoneKnownInvitee) {
       const staff = await staffNumberCheck(supabase, run.business_id, [recipient.phone], null);
@@ -4460,7 +4504,7 @@ async function reminderGuardStepSkip(
       scope.vars[markerVar] = REMINDER_GUARD_SEND;
       return null;
     }
-    const decision = await evaluateReminderRescheduleGuard(
+    decision = await evaluateReminderRescheduleGuard(
       {
         windowText: triggerString(scope, "windowText") ?? "",
         eventId: triggerString(scope, "event_id"),
@@ -4471,17 +4515,46 @@ async function reminderGuardStepSkip(
       },
       reminderGuardLookups(supabase, run, scope, invitee)
     );
-    if (decision.action === "send") {
-      scope.vars[markerVar] = REMINDER_GUARD_SEND;
-      return null;
+  } catch (e) {
+    scope.vars[markerVar] = REMINDER_GUARD_SEND;
+    const detail = e instanceof Error ? e.message : String(e);
+    console.error("reminder reschedule guard lookup failed (sending as normal)", e);
+    try {
+      await systemLog(supabase, {
+        businessId: run.business_id,
+        source: "aiflow",
+        level: "warn",
+        event: "ai_flow_reminder_guard_lookup_failed",
+        message: "Reminder reschedule guard lookup failed, so the reminder was sent as normal",
+        payload: {
+          run_id: run.id,
+          flow_id: run.flow_id,
+          step_index: index,
+          recipient: recipient.key,
+          detail
+        }
+      });
+    } catch (logError) {
+      console.error("reminder guard lookup-failure log failed", logError);
     }
-    scope.vars[markerVar] = decision.skipReason;
+    return null;
+  }
+  if (decision.action === "send") {
+    scope.vars[markerVar] = REMINDER_GUARD_SEND;
+    return null;
+  }
+  scope.vars[markerVar] = decision.skipReason;
+  try {
     appendActionTaken(
       scope,
       decision.kind === "cancelled"
         ? "skipped the appointment reminder, the booking was cancelled (owner notified)"
         : "skipped the appointment reminder, a reschedule was already requested for this booking (owner notified)"
     );
+  } catch (e) {
+    console.error("reminder guard action-taken note failed (reminder stays held)", e);
+  }
+  try {
     await systemLog(supabase, {
       businessId: run.business_id,
       source: "aiflow",
@@ -4510,18 +4583,22 @@ async function reminderGuardStepSkip(
       flow_id: run.flow_id,
       signal: decision.signal
     });
+  } catch (e) {
+    console.error("reminder guard held log/telemetry failed (reminder stays held)", e);
+  }
+  try {
+    await notifyOwnerStep(supabase, run, index, {
+      kind: "notify_owner",
+      message: reminderHeldOwnerMessage({
+        who: invitee.who,
+        kind: decision.kind,
+        startsAtLabel: triggerString(scope, "event_title")
+      })
+    });
+  } catch (e) {
+    const detail = e instanceof Error ? e.message : String(e);
+    console.error("reminder guard owner notify failed", detail);
     try {
-      await notifyOwnerStep(supabase, run, index, {
-        kind: "notify_owner",
-        message: reminderHeldOwnerMessage({
-          who: invitee.who,
-          kind: decision.kind,
-          startsAtLabel: triggerString(scope, "event_title")
-        })
-      });
-    } catch (e) {
-      const detail = e instanceof Error ? e.message : String(e);
-      console.error("reminder guard owner notify failed", detail);
       await systemLog(supabase, {
         businessId: run.business_id,
         source: "aiflow",
@@ -4530,28 +4607,11 @@ async function reminderGuardStepSkip(
         message: `Owner notice for a held appointment reminder failed: ${detail}`,
         payload: { run_id: run.id, flow_id: run.flow_id, step_index: index, detail }
       });
+    } catch (logError) {
+      console.error("reminder guard owner-notify failure log failed", logError);
     }
-    return decision.skipReason;
-  } catch (e) {
-    scope.vars[markerVar] = REMINDER_GUARD_SEND;
-    const detail = e instanceof Error ? e.message : String(e);
-    console.error("reminder reschedule guard lookup failed (sending as normal)", e);
-    await systemLog(supabase, {
-      businessId: run.business_id,
-      source: "aiflow",
-      level: "warn",
-      event: "ai_flow_reminder_guard_lookup_failed",
-      message: "Reminder reschedule guard lookup failed, so the reminder was sent as normal",
-      payload: {
-        run_id: run.id,
-        flow_id: run.flow_id,
-        step_index: index,
-        recipient: recipient.key,
-        detail
-      }
-    });
-    return null;
   }
+  return decision.skipReason;
 }
 
 /** The pre-send gate must answer well inside a tick. Past this, the read is unread and the send waits. */

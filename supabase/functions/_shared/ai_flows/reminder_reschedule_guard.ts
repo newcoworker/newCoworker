@@ -42,7 +42,9 @@
  * ties it to this booking) and signal C is skipped.
  *
  * Superseded: a human confirmation of this appointment after the match
- * means send normally. A later booking for the same attendee also
+ * means send normally, except a cancelled booking (signal B): a later
+ * "see you" or "looking forward" never revives a booking whose
+ * cancelled_at is still set. A later booking for the same attendee also
  * supersedes a phrase-only (signal C) match, which may have been about
  * a prior appointment, and a later booking for the same start slot. A
  * later rebooking does NOT supersede a link-tied match for this
@@ -164,6 +166,49 @@ export type PerBookingLink = {
 };
 
 const URL_RE = /https?:\/\/[^\s<>"')\]]+/gi;
+
+/** Ordinary words that are never a per-booking id on their own. */
+const GENERIC_LINK_SEGMENTS: ReadonlySet<string> = new Set([
+  "appointment",
+  "appointments",
+  "booking",
+  "calendar",
+  "cancel",
+  "cancellation",
+  "cancellations",
+  "change",
+  "confirm",
+  "confirmation",
+  "manage",
+  "manage_booking_page",
+  "reschedule",
+  "rescheduling",
+  "reschedulings"
+]);
+
+/**
+ * Whether a URL segment looks like a per-booking id (a UUID, a numeric
+ * id, mixed alphanumeric, or a long mixed-case / underscored token)
+ * rather than an ordinary word. Only id-shaped segments may match a
+ * message by bare substring; a generic segment such as "reschedule"
+ * appears in ordinary prose, so a link carrying one matches by its
+ * exact URL only.
+ */
+function isIdShapedSegment(segment: string): boolean {
+  if (segment.length < 6) return false;
+  if (GENERIC_LINK_SEGMENTS.has(segment.toLowerCase())) return false;
+  if (/^\d+$/.test(segment)) return true;
+  if (/\d/.test(segment) && /[a-z]/i.test(segment)) return true;
+  return (
+    segment.length >= 16 &&
+    ((/[a-z]/.test(segment) && /[A-Z]/.test(segment)) || segment.includes("_"))
+  );
+}
+
+/** The substring-match id for a link segment, or the exact URL. */
+function linkIdForSegment(url: string, segment: string): string {
+  return isIdShapedSegment(segment) ? segment : url;
+}
 const TRAILING_PUNCT_RE = /[.,;:!?]+$/;
 
 function trimUrl(raw: string): string {
@@ -200,7 +245,7 @@ function classifyPerBookingLink(
     segments[1] !== undefined &&
     segments[1].length >= 6
   ) {
-    return { url, id: segments[1], kind: kindFor(lower[0]) };
+    return { url, id: linkIdForSegment(url, segments[1]), kind: kindFor(lower[0]) };
   }
   // Booking-page manage link: /book/manage/<token>.
   const manageAt = lower.indexOf("manage");
@@ -210,7 +255,7 @@ function classifyPerBookingLink(
     segments[manageAt + 1] !== undefined &&
     segments[manageAt + 1].length >= 6
   ) {
-    return { url, id: segments[manageAt + 1], kind: "reschedule" };
+    return { url, id: linkIdForSegment(url, segments[manageAt + 1]), kind: "reschedule" };
   }
   // Other providers: a reschedule/cancel/manage segment followed by a
   // per-booking id segment.
@@ -225,12 +270,16 @@ function classifyPerBookingLink(
       segments[i + 1] !== undefined &&
       segments[i + 1].length >= 6
     ) {
-      return { url, id: segments[i + 1], kind: kindFor(segment) };
+      return { url, id: linkIdForSegment(url, segments[i + 1]), kind: kindFor(segment) };
     }
   }
   if (labelledKind !== null) {
     const last = segments[segments.length - 1];
-    return { url, id: last !== undefined && last.length >= 6 ? last : url, kind: labelledKind };
+    return {
+      url,
+      id: last !== undefined ? linkIdForSegment(url, last) : url,
+      kind: labelledKind
+    };
   }
   return null;
 }
@@ -296,8 +345,15 @@ export function smsShortLinkCodes(body: string): string[] {
   return codes;
 }
 
-const MOVE_VERB_RE =
-  /\b(move|moving|moved|reschedule|rescheduling|rescheduled|cancel|cancelling|canceling|cancelled|canceled|postpone|postponing|postponed|push back|shift|shifting|shifted)\b/;
+/**
+ * Hypothetical move framing in one clause: "if you need to reschedule",
+ * "in case you want to cancel", "should you need a new time". A genuine
+ * late-notice statement that merely contains "if" ("if it is okay, we
+ * need to move our call") is not hypothetical: the comma ends the
+ * clause, and the move statement stands on its own.
+ */
+const HYPOTHETICAL_MOVE_RE =
+  /\b(if|in case|whenever|anytime)\s+(you|we|i)?\s*(need|want|wish|would like|like|prefer|have) to (move|reschedule|cancel|postpone|change|shift)\b|\bshould you (need|want|wish|have) to (move|reschedule|cancel|postpone|change|shift)\b|\bif\b[^,;:]*\byou (need|want|wish|would like|like|prefer|have) to (move|reschedule|cancel|postpone|change|shift)\b|\b(if|in case)\s+(you\s+)?(need|want) (a )?(new|different) (time|day)\b|\bif\b[^,;:]*\b(rescheduling|cancelling|canceling|moving) (is|would be) (easier|better|needed|necessary)\b/;
 const CANCEL_VERB_RE = /\b(cancel|cancelling|canceling|cancelled|canceled)\b/;
 const RESCHEDULE_VERB_RE =
   /\b(move|moving|moved|reschedule|rescheduling|rescheduled|postpone|postponing|postponed|push back|shift|shifting|shifted)\b/;
@@ -308,10 +364,7 @@ const RESCHEDULE_VERB_RE =
  * cancel"), never a statement that the business is moving it.
  */
 function isConditionalSentence(sentence: string): boolean {
-  if (/\bif\b/.test(sentence) && MOVE_VERB_RE.test(sentence)) return true;
-  if (/\b(in case|should you|whenever|anytime)\b/.test(sentence) && MOVE_VERB_RE.test(sentence)) {
-    return true;
-  }
+  if (HYPOTHETICAL_MOVE_RE.test(sentence)) return true;
   if (/\b(want|wish|like|prefer) to (move|reschedule|cancel|postpone|change)\b/.test(sentence)) {
     return true;
   }
@@ -325,11 +378,38 @@ function isConditionalSentence(sentence: string): boolean {
   return false;
 }
 
-/** Negated move in one sentence ("no need to cancel, see you Tuesday"). */
+const NEGATION_RE =
+  /\b(no need|not|never|don't|do not|won't|will not|isn't|aren't|unable)\b/;
+const MOVE_WORD_RE =
+  /\b(move|moving|moved|reschedule|rescheduling|rescheduled|cancel|cancelling|canceling|cancelled|canceled|postpone|postponing|postponed|change|shift|shifting|shifted)\b/g;
+
+/**
+ * Negated move in one sentence ("no need to cancel, see you Tuesday").
+ * The negation scopes to the immediate verb phrase only: every move
+ * word in the sentence must carry a negation within the few words
+ * before it in its own clause. A negation earlier in the sentence
+ * never hides a real move in a later clause ("I am not able to keep
+ * our time and need to reschedule" counts).
+ */
 function isNegatedMoveSentence(sentence: string): boolean {
-  return /\b(no need|not|never|don't|do not|won't|will not|isn't|aren't)\b[^,;:]*\b(move|reschedule|cancel|postpone|change)\b/.test(
-    sentence
-  );
+  const verbs = [...sentence.matchAll(MOVE_WORD_RE)];
+  if (verbs.length === 0) return false;
+  return verbs.every((verb) => {
+    const before = sentence.slice(0, verb.index);
+    const clauseStart = Math.max(
+      before.lastIndexOf(","),
+      before.lastIndexOf(";"),
+      before.lastIndexOf(":"),
+      before.lastIndexOf(" and "),
+      before.lastIndexOf(" but ")
+    );
+    const words = before
+      .slice(clauseStart + 1)
+      .trim()
+      .split(/\s+/)
+      .filter((word) => word.length > 0);
+    return NEGATION_RE.test(words.slice(-5).join(" "));
+  });
 }
 
 const HUMAN_MOVE_PATTERNS: RegExp[] = [
@@ -397,11 +477,28 @@ export function isHumanGuardSource(channel: "sms" | "email", source: string): bo
     : REMINDER_GUARD_HUMAN_EMAIL_SOURCES.has(source);
 }
 
+export type InviteeContactPair = {
+  phone: string | null;
+  email: string | null;
+};
+
 export type InviteeIdentity = {
   phones: string[];
   emails: string[];
   organizerEmail: string | null;
+  /**
+   * Phone/email pairs known to belong to one person: the Calendly
+   * invitee lines pair together, attendee lines carry email only.
+   * Multi-guest runs use the pairs so one guest's email is never
+   * attached to another guest's phone.
+   */
+  pairs: InviteeContactPair[];
 };
+
+function normalizeEmail(raw: string | null | undefined): string | null {
+  const email = (raw ?? "").trim().toLowerCase();
+  return email.includes("@") ? email : null;
+}
 
 /**
  * Invitee identity carried by the calendar trigger text: Calendly
@@ -411,6 +508,9 @@ export type InviteeIdentity = {
 export function inviteeIdentityFromWindowText(windowText: string): InviteeIdentity {
   const phones: string[] = [];
   const emails: string[] = [];
+  const attendeeEmails: string[] = [];
+  let inviteePhone: string | null = null;
+  let inviteeEmail: string | null = null;
   let organizerEmail: string | null = null;
   const addEmail = (raw: string): void => {
     const email = raw.trim().toLowerCase();
@@ -420,23 +520,131 @@ export function inviteeIdentityFromWindowText(windowText: string): InviteeIdenti
     const trimmed = line.trim();
     const lower = trimmed.toLowerCase();
     if (lower.startsWith("invitee email:")) {
+      const email = normalizeEmail(trimmed.slice("invitee email:".length));
+      if (email !== null && inviteeEmail === null) inviteeEmail = email;
       addEmail(trimmed.slice("invitee email:".length));
     } else if (lower.startsWith("invitee phone:")) {
       const phone = normalizeE164(trimmed.slice("invitee phone:".length).trim());
+      if (phone !== null && inviteePhone === null) inviteePhone = phone;
       if (phone !== null && !phones.includes(phone)) phones.push(phone);
     } else if (lower.startsWith("attendee:")) {
       const match = /[^\s<>,;]+@[^\s<>,;]+/.exec(trimmed);
-      if (match !== null) addEmail(match[0]);
+      if (match !== null) {
+        addEmail(match[0]);
+        const email = match[0].toLowerCase();
+        if (!attendeeEmails.includes(email)) attendeeEmails.push(email);
+      }
     } else if (lower.startsWith("organizer:")) {
       const match = /[^\s<>,;]+@[^\s<>,;]+/.exec(trimmed);
       organizerEmail = match === null ? null : match[0].toLowerCase();
     }
   }
+  const pairs: InviteeContactPair[] = [];
+  if (inviteePhone !== null || inviteeEmail !== null) {
+    pairs.push({ phone: inviteePhone, email: inviteeEmail });
+  }
+  for (const email of attendeeEmails) {
+    if (email !== inviteeEmail) pairs.push({ phone: null, email });
+  }
   return {
     phones,
     emails: emails.filter((email) => email !== organizerEmail),
-    organizerEmail
+    organizerEmail,
+    pairs
   };
+}
+
+/**
+ * The invitee contact for one recipient: the recipient's own channel
+ * plus the other channel only when it is paired with the recipient
+ * (a known phone/email pair for the same person), or when there is a
+ * single known phone and a single known email and the recipient is
+ * that phone/email. In a multi-guest run an SMS recipient never
+ * inherits the first collected email, and an email recipient never
+ * inherits the first collected phone; unpaired, the other channel
+ * stays unset so lookups never run against another guest.
+ */
+export function resolveInviteeContact(args: {
+  recipientPhone?: string | null;
+  recipientEmail?: string | null;
+  pairs: InviteeContactPair[];
+  knownPhones: string[];
+  knownEmails: string[];
+}): { phone: string | null; email: string | null } {
+  let phone = normalizeE164(args.recipientPhone ?? undefined);
+  let email = normalizeEmail(args.recipientEmail);
+  const knownPhones = args.knownPhones
+    .map((raw) => normalizeE164(raw))
+    .filter((value): value is string => value !== null);
+  const knownEmails = args.knownEmails
+    .map((raw) => normalizeEmail(raw))
+    .filter((value): value is string => value !== null);
+  const pairs = args.pairs.map((pair) => ({
+    phone: normalizeE164(pair.phone ?? undefined),
+    email: normalizeEmail(pair.email)
+  }));
+  if (phone !== null && email === null) {
+    const pair = pairs.find(
+      (candidate) =>
+        candidate.phone === phone &&
+        candidate.email !== null &&
+        (knownEmails.length === 0 || knownEmails.includes(candidate.email))
+    );
+    if (pair !== undefined) {
+      email = pair.email;
+    } else if (
+      knownEmails.length === 1 &&
+      (knownPhones.length === 0 || (knownPhones.length === 1 && knownPhones[0] === phone))
+    ) {
+      email = knownEmails[0];
+    }
+  }
+  if (email !== null && phone === null) {
+    const pair = pairs.find(
+      (candidate) =>
+        candidate.email === email &&
+        candidate.phone !== null &&
+        (knownPhones.length === 0 || knownPhones.includes(candidate.phone))
+    );
+    if (pair !== undefined) {
+      phone = pair.phone;
+    } else if (
+      knownPhones.length === 1 &&
+      (knownEmails.length === 0 || (knownEmails.length === 1 && knownEmails[0] === email))
+    ) {
+      phone = knownPhones[0];
+    }
+  }
+  return { phone, email };
+}
+
+/**
+ * Whether a calendar_booking_dedupe row belongs to this recipient, by
+ * the identity the row carries: attendee_key (phone:<e164> or
+ * email:<address>) or attendee_email. A multi-guest event has one row
+ * per guest, so another guest's cancelled_at must never hold this
+ * recipient's reminder.
+ */
+export function bookingRowMatchesRecipient(
+  row: { attendeeKey?: string | null; attendeeEmail?: string | null },
+  phone?: string | null,
+  email?: string | null
+): boolean {
+  const recipientPhone = normalizeE164(phone ?? undefined);
+  const recipientEmail = normalizeEmail(email);
+  const key = (row.attendeeKey ?? "").trim();
+  if (
+    recipientPhone !== null &&
+    key.startsWith("phone:") &&
+    normalizeE164(key.slice("phone:".length)) === recipientPhone
+  ) {
+    return true;
+  }
+  if (recipientEmail !== null) {
+    if (key.toLowerCase() === `email:${recipientEmail}`) return true;
+    if (normalizeEmail(row.attendeeEmail) === recipientEmail) return true;
+  }
+  return false;
 }
 
 /**
@@ -616,7 +824,13 @@ export function decideReminderRescheduleGuard(
       isHumanGuardSource(message.channel, message.source) &&
       isHumanConfirmation(message.body)
   );
-  if (confirmedAfter) return { action: "send" };
+  // A cancelled booking stays held: a later human "see you" or
+  // "looking forward" does not revive a booking whose cancelled_at is
+  // still set. Confirmations supersede link and phrase matches only.
+  const hasCancelledBooking = candidates.some(
+    (candidate) => candidate.signal === "cancelled_booking"
+  );
+  if (confirmedAfter && !hasCancelledBooking) return { action: "send" };
 
   const laterBookingSupersedes = input.laterBookings.some((booking) => {
     const createdMs = Date.parse(booking.createdAt);
