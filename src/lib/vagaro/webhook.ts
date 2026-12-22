@@ -37,6 +37,7 @@ import { normalizeVagaroAppointment, type VagaroAppointmentItem } from "@/lib/va
 import {
   bookingAttendeeKey,
   deleteBookingClaimsByEvent,
+  markBookingCancelledByEvent,
   findBookingClaimStartsByEvent,
   recordExternalBookingClaim
 } from "@/lib/calendar-tools/booking-dedupe";
@@ -234,6 +235,8 @@ export type VagaroAppointmentDeps = {
   /** Injectable ledger writes (tests). */
   recordClaim?: typeof recordExternalBookingClaim;
   deleteClaims?: typeof deleteBookingClaimsByEvent;
+  /** Soft-cancel for a real cancellation (the row stays for analytics). */
+  markClaims?: typeof markBookingCancelledByEvent;
   /** Injectable ledger start read (tests). */
   claimStarts?: typeof findBookingClaimStartsByEvent;
   /** Injectable waitlist freed-slot offer (tests). */
@@ -293,6 +296,7 @@ export async function processVagaroAppointmentEvent(
   const fireTriggers = deps.fireTriggers ?? fireCalendarTriggersForPushedEvent;
   const recordClaim = deps.recordClaim ?? recordExternalBookingClaim;
   const deleteClaims = deps.deleteClaims ?? deleteBookingClaimsByEvent;
+  const markClaims = deps.markClaims ?? markBookingCancelledByEvent;
   const claimStarts = deps.claimStarts ?? findBookingClaimStartsByEvent;
   const offerSlot = deps.offerSlot ?? offerFreedSlot;
   const cancelWaitlist = deps.cancelWaitlist ?? cancelWaitlistForAttendee;
@@ -396,7 +400,7 @@ export async function processVagaroAppointmentEvent(
         await parkFailedCopyRows(businessId, appointmentId, kept);
         result.ledgerSynced = true;
       } else {
-        await deleteClaims(businessId, appointmentId);
+        await markClaims(businessId, appointmentId, "vagaro");
         result.ledgerSynced = true;
       }
     } else if (appt && (action === "created" || action === "updated")) {

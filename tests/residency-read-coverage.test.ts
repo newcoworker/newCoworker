@@ -271,6 +271,8 @@ const PURGED_READ_DEBT_CEILING = 20;
  * the trade stays visible rather than becoming folklore.
  */
 const KEPT_TABLE_ROUTED_BOX_WARD: Record<SiteKey, string> = {
+  "src/lib/analytics/booking-analytics.ts::fetchBookingContacts::contacts":
+    "bookings and promotions cards read the tenant's own box, same posture as the other analytics cards (PR #2553)",
   "src/lib/analytics/deals.ts::getDealsOverview::contacts":
     "deals overview card reads the tenant's own box (PR #1563)",
   "src/lib/analytics/employee-performance.ts::fetchContacts::contacts":

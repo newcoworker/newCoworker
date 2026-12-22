@@ -39,7 +39,12 @@ const bodySchema = z.object({
   /** The meeting being booked (/book/<page>/<typeSlug>). */
   meetingTypeSlug: z.string().max(60).optional(),
   /** Answers to the page's intake questions, keyed by question id. */
-  intakeAnswers: z.record(z.string(), z.union([z.string(), z.array(z.string())])).optional()
+  intakeAnswers: z.record(z.string(), z.union([z.string(), z.array(z.string())])).optional(),
+  // Campaign attribution (?ref= / ?utm_campaign= merged by the page, ?l=
+  // SMS short code). Deliberately unknown-typed: a malformed value must
+  // sanitize to null downstream, never fail an otherwise valid booking.
+  bookingRef: z.unknown().optional(),
+  bookingLinkCode: z.unknown().optional()
 });
 
 export async function POST(request: Request) {
@@ -62,7 +67,9 @@ export async function POST(request: Request) {
       visitorTimeZone: body.visitorTimeZone,
       locale: body.locale,
       meetingTypeSlug: body.meetingTypeSlug,
-      intakeAnswers: body.intakeAnswers
+      intakeAnswers: body.intakeAnswers,
+      bookingRef: body.bookingRef,
+      bookingLinkCode: body.bookingLinkCode
     });
     if (!result.ok) {
       if (result.detail === "not_found") {

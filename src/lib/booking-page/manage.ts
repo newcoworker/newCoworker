@@ -36,6 +36,7 @@ import {
 import {
   claimBookingDedupe,
   findUpcomingBookingClaim,
+  markBookingCancelled,
   releaseBookingDedupe,
   releaseParkedSlotClaims
 } from "@/lib/calendar-tools/booking-dedupe";
@@ -53,7 +54,6 @@ import {
 } from "@/lib/booking-page/db";
 import type { BookingPageRow } from "@/lib/booking-page/db";
 import {
-  deleteManagedBooking,
   getBookingByManageToken,
   moveManagedBooking,
   type ManagedBookingRow
@@ -110,7 +110,7 @@ export type ManagedBookingView = {
   minNoticeMinutes: number;
   /**
    * Absolute public booking-page URL (vanity slug preferred), or null when
-   * the page is missing or disabled. Captured before cancel deletes the
+   * the page is missing or disabled. Captured before cancel soft-cancels the
    * ledger row so the canceled confirmation can still offer a rebook link.
    */
   bookingPageUrl: string | null;
@@ -312,12 +312,13 @@ export async function cancelManagedBooking(
 
   try {
     if (resolved.platform) {
-      // The ledger is the calendar here: dropping the row IS the
-      // cancellation. Everything after it mirrors what the provider-mode
-      // core does, in the same order: Zoom cleanup, drop the canceler's own
-      // live waitlist entries (they are no longer waiting on anything), and
-      // only then offer the freed time to whoever is.
-      await deleteManagedBooking(resolved.row.id);
+      // The ledger is the calendar here: soft-cancelling the row IS the
+      // cancellation (the row stays for analytics, live readers filter it
+      // out). Everything after it mirrors what the provider-mode core does,
+      // in the same order: Zoom cleanup, drop the canceler's own live
+      // waitlist entries (they are no longer waiting on anything), and only
+      // then offer the freed time to whoever is.
+      await markBookingCancelled(resolved.row.id, "manage_link");
       if (resolved.row.zoom_meeting_id) {
         await deleteZoomMeetingForBooking(resolved.row.business_id, resolved.row.zoom_meeting_id);
       }
@@ -342,7 +343,7 @@ export async function cancelManagedBooking(
     }
     const result = await cancelCalendarAppointment(
       resolved.row.business_id,
-      attendeeArgs(resolved.row.attendee_key),
+      { ...attendeeArgs(resolved.row.attendee_key), cancelledSource: "manage_link" },
       null
     );
     if (!result.ok) {

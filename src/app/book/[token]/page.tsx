@@ -20,6 +20,10 @@ import { getBookingPageContext } from "@/lib/booking-page/service";
 import { bookingPageDocumentMetadata, brandSurfaceStyle } from "@/lib/booking-page/branding";
 import { visibleMeetingTypes } from "@/lib/booking-page/meeting-types";
 import { BookingSurface, BookingUnavailable } from "@/components/booking/BookingSurface";
+import {
+  bookingRefFromParams,
+  sanitizeBookingLinkCode
+} from "@/lib/booking-page/attribution";
 
 export const dynamic = "force-dynamic";
 
@@ -42,11 +46,27 @@ export async function generateMetadata({
 }
 
 export default async function BookPage({
-  params
+  params,
+  searchParams
 }: {
   params: Promise<{ token: string }>;
+  // Repeated query params arrive as string[]; the sanitizers unwrap them.
+  searchParams?: Promise<{
+    ref?: string | string[];
+    utm_campaign?: string | string[];
+    l?: string | string[];
+  }>;
 }) {
   const { token } = await params;
+  const query = (await searchParams) ?? {};
+  const attribution = {
+    bookingRef: bookingRefFromParams({ ref: query.ref, utmCampaign: query.utm_campaign }),
+    bookingLinkCode: sanitizeBookingLinkCode(query.l)
+  };
+  const attributionQuery = new URLSearchParams({
+    ...(attribution.bookingRef ? { ref: attribution.bookingRef } : {}),
+    ...(attribution.bookingLinkCode ? { l: attribution.bookingLinkCode } : {})
+  }).toString();
   // Fail closed without a DB hit unless the segment is a well-formed
   // capability token OR vanity slug (the two shapes are disjoint).
   if (!parseBookingPageRef(token)) notFound();
@@ -75,7 +95,12 @@ export default async function BookPage({
   // Zero types is the original flow; exactly one goes straight to it.
   if (visible.length <= 1) {
     return shell(
-      <BookingSurface token={token} context={context} meetingType={visible[0] ?? null} />
+      <BookingSurface
+        token={token}
+        context={context}
+        meetingType={visible[0] ?? null}
+        attribution={attribution}
+      />
     );
   }
 
@@ -113,7 +138,7 @@ export default async function BookPage({
         {visible.map((type) => (
           <li key={type.id}>
             <Link
-              href={`/book/${token}/${type.slug}`}
+              href={`/book/${token}/${type.slug}${attributionQuery ? `?${attributionQuery}` : ""}`}
               className="block rounded-md border border-parchment/20 p-4 transition-colors hover:border-claw-green/60"
             >
               <span className="block text-base font-semibold text-parchment">{type.name}</span>

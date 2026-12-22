@@ -42,6 +42,7 @@ import type { AcuityConnectionRow } from "@/lib/db/acuity-connections";
 import {
   bookingAttendeeKey,
   deleteBookingClaimsByEvent,
+  markBookingCancelledByEvent,
   findBookingClaimStartsByEvent,
   recordExternalBookingClaim
 } from "@/lib/calendar-tools/booking-dedupe";
@@ -108,6 +109,8 @@ export type AcuityWebhookDeps = {
   fireTriggers?: typeof fireCalendarTriggersForPushedEvent;
   recordClaim?: typeof recordExternalBookingClaim;
   deleteClaims?: typeof deleteBookingClaimsByEvent;
+  /** Soft-cancel for a real cancellation (the row stays for analytics). */
+  markClaims?: typeof markBookingCancelledByEvent;
   claimStarts?: typeof findBookingClaimStartsByEvent;
   offerSlot?: typeof offerFreedSlot;
   cancelWaitlist?: typeof cancelWaitlistForAttendee;
@@ -218,6 +221,7 @@ function resolveDeps(deps: AcuityWebhookDeps): Required<AcuityWebhookDeps> {
     fireTriggers: deps.fireTriggers ?? fireCalendarTriggersForPushedEvent,
     recordClaim: deps.recordClaim ?? recordExternalBookingClaim,
     deleteClaims: deps.deleteClaims ?? deleteBookingClaimsByEvent,
+    markClaims: deps.markClaims ?? markBookingCancelledByEvent,
     claimStarts: deps.claimStarts ?? findBookingClaimStartsByEvent,
     offerSlot: deps.offerSlot ?? offerFreedSlot,
     cancelWaitlist: deps.cancelWaitlist ?? cancelWaitlistForAttendee,
@@ -248,6 +252,7 @@ export async function processAcuityAppointmentEvent(
     fireTriggers,
     recordClaim,
     deleteClaims,
+    markClaims,
     claimStarts,
     offerSlot,
     cancelWaitlist,
@@ -376,7 +381,7 @@ export async function processAcuityAppointmentEvent(
         await parkFailedCopyRows(businessId, appt.id, kept);
         result.ledgerSynced = true;
       } else {
-        await deleteClaims(businessId, appt.id);
+        await markClaims(businessId, appt.id, "acuity");
         result.ledgerSynced = true;
       }
     } else {

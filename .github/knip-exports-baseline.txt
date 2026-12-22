@@ -331,6 +331,7 @@ src/lib/ai-flows/variables-palette.ts :: isNameLikeVar
 src/lib/ai-flows/version-history.ts :: describeEditSource
 src/lib/ai-flows/versions.ts :: FLOW_VERSION_LIST_LIMIT
 src/lib/ai-flows/webhook-sources.ts :: FIRST_PARTY_WEBHOOK_SOURCES
+src/lib/analytics/booking-analytics.ts :: buildBookingAnalytics
 src/lib/analytics/dashboard-analytics.ts :: AMD_RESULT_KEYS
 src/lib/analytics/dashboard-analytics.ts :: ANALYTICS_DAY_CALL_LIMIT
 src/lib/analytics/dashboard-analytics.ts :: ANALYTICS_DAY_TEXT_LIMIT

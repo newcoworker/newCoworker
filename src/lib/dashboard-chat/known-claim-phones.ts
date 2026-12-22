@@ -61,6 +61,7 @@ export async function resolveKnownClaimPhones(
       .from("calendar_booking_dedupe")
       .select("attendee_key")
       .eq("business_id", businessId)
+      .is("cancelled_at", null)
       .in(
         "attendee_key",
         keys.map((key) => `phone:${key}`)

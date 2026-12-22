@@ -23,6 +23,7 @@ const fireGoalsMock = vi.fn();
 const fireTriggersMock = vi.fn();
 const recordClaimMock = vi.fn();
 const deleteClaimsMock = vi.fn();
+const markClaimsMock = vi.fn();
 const claimStartsMock = vi.fn();
 const offerSlotMock = vi.fn();
 const cancelWaitlistMock = vi.fn();
@@ -43,6 +44,7 @@ vi.mock("@/lib/calendar-tools/booking-dedupe", () => ({
   bookingAttendeeKey: () => "key",
   recordExternalBookingClaim: (...a: unknown[]) => recordClaimMock(...a),
   deleteBookingClaimsByEvent: (...a: unknown[]) => deleteClaimsMock(...a),
+  markBookingCancelledByEvent: (...a: unknown[]) => markClaimsMock(...a),
   findBookingClaimStartsByEvent: (...a: unknown[]) => claimStartsMock(...a)
 }));
 vi.mock("@/lib/calendar-tools/written-calendar-sync", async (importOriginal) => {
@@ -154,6 +156,7 @@ function deps(over: Record<string, unknown> = {}) {
     fireTriggers: vi.fn().mockResolvedValue(0),
     recordClaim: vi.fn().mockResolvedValue(undefined),
     deleteClaims: vi.fn().mockResolvedValue(undefined),
+    markClaims: vi.fn().mockResolvedValue(undefined),
     claimStarts: vi.fn().mockResolvedValue([]),
     offerSlot: vi.fn().mockResolvedValue(undefined),
     cancelWaitlist: vi.fn().mockResolvedValue(undefined),
@@ -246,8 +249,8 @@ describe("processAcuityAppointmentEvent", () => {
     const ev = (d as never as { fireTriggers: { mock: { calls: unknown[][] } } }).fireTriggers.mock
       .calls[0][2] as { cancelled: boolean };
     expect(ev.cancelled).toBe(true);
-    expect((d as never as { deleteClaims: { mock: { calls: unknown[] } } }).deleteClaims.mock.calls)
-      .toHaveLength(1);
+    expect((d as never as { markClaims: { mock: { calls: unknown[][] } } }).markClaims.mock.calls)
+      .toEqual([[BIZ, "500", "acuity"]]);
     expect(parkFailedCopyRows).not.toHaveBeenCalled();
   });
 
@@ -268,7 +271,7 @@ describe("processAcuityAppointmentEvent", () => {
     const d = deps({ hydrate: vi.fn().mockResolvedValue(appt({ canceled: true })) });
     const result = await processAcuityAppointmentEvent(BIZ, CONN, { ...EVENT, action: "canceled" }, d);
     expect(parkFailedCopyRows).toHaveBeenCalledWith(BIZ, "500", kept);
-    expect((d as never as { deleteClaims: { mock: { calls: unknown[] } } }).deleteClaims.mock.calls)
+    expect((d as never as { markClaims: { mock: { calls: unknown[] } } }).markClaims.mock.calls)
       .toHaveLength(0);
     expect(result.ledgerSynced).toBe(true);
   });
@@ -283,7 +286,7 @@ describe("processAcuityAppointmentEvent", () => {
       canceled
     );
     expect(
-      (canceled as never as { deleteClaims: { mock: { calls: unknown[] } } }).deleteClaims.mock.calls
+      (canceled as never as { markClaims: { mock: { calls: unknown[] } } }).markClaims.mock.calls
     ).toHaveLength(0);
     expect(canceledResult.ledgerSynced).toBe(false);
     expect(logger.warn).toHaveBeenCalledWith(
@@ -338,7 +341,7 @@ describe("processAcuityAppointmentEvent", () => {
         order.push("read");
         return ["2026-08-05T17:00:00.000Z"];
       }),
-      deleteClaims: vi.fn(async () => {
+      markClaims: vi.fn(async () => {
         order.push("delete");
       })
     });
@@ -767,13 +770,13 @@ describe("default wiring", () => {
     recordObsMock.mockResolvedValue([{ appointmentId: "500", kind: "canceled", updatedIso: "X" }]);
     fireTriggersMock.mockResolvedValue(0);
     claimStartsMock.mockResolvedValue(["2026-08-09T19:00:00.000Z"]);
-    deleteClaimsMock.mockResolvedValue(undefined);
+    markClaimsMock.mockResolvedValue(undefined);
     cancelWaitlistMock.mockResolvedValue(undefined);
     offerSlotMock.mockResolvedValue(undefined);
 
     await processAcuityAppointmentEvent(BIZ, CONN, { ...EVENT, action: "canceled" });
     expect(claimStartsMock).toHaveBeenCalled();
-    expect(deleteClaimsMock).toHaveBeenCalled();
+    expect(markClaimsMock).toHaveBeenCalledWith(BIZ, "500", "acuity");
     expect(cancelWaitlistMock).toHaveBeenCalled();
     expect(offerSlotMock).toHaveBeenCalled();
   });

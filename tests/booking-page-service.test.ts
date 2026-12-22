@@ -1573,7 +1573,9 @@ describe("submitPublicBooking", () => {
       intakeAnswers: { project: "scar" },
       notifyEarlier: true,
       visitorTimeZone: "America/Phoenix",
-      locale: "en"
+      locale: "en",
+      bookingRef: "Spring-Promo",
+      bookingLinkCode: "abc123"
     });
     expect(out).toMatchObject({
       ok: true,
@@ -1596,7 +1598,9 @@ describe("submitPublicBooking", () => {
           notifyEarlier: true,
           visitorTimeZone: "America/Phoenix",
           locale: "en",
-          meetingTypeSlug: "discovery-call"
+          meetingTypeSlug: "discovery-call",
+          bookingRef: "spring-promo",
+          bookingLinkCode: "abc123"
         })
       })
     );

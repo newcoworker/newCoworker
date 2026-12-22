@@ -84,6 +84,12 @@ import { getResponseTimeStats } from "@/lib/analytics/response-times";
 import { getRetentionOverview } from "@/lib/analytics/retention";
 import { getMonthlySummary } from "@/lib/analytics/monthly-summary";
 import { getQuoteFunnel } from "@/lib/analytics/quote-funnel";
+import { getBookingAnalytics } from "@/lib/analytics/booking-analytics";
+import {
+  BookingAttributionCard,
+  BookingBreakdownsCard,
+  BookingOutcomesCard
+} from "@/components/dashboard/BookingAnalyticsCards";
 import {
   MonthlySummaryCard,
   QuoteFunnelCard,
@@ -240,6 +246,7 @@ export default async function DashboardAnalyticsPage(props: {
     retention,
     monthlySummary,
     quoteFunnel,
+    bookingAnalytics,
     dayDetail,
     sentimentDetail,
     hourDetail
@@ -283,6 +290,8 @@ export default async function DashboardAnalyticsPage(props: {
       getMonthlySummary(business.id, { client: db, now }).catch(() => null),
       // Quote-stage tag funnel; a blip hides the card.
       getQuoteFunnel(business.id, { client: db }).catch(() => null),
+      // Booking outcomes, breakdowns, and attribution; a blip hides them.
+      getBookingAnalytics(business.id, { client: db, now }).catch(() => null),
       selectedDay
         ? getAnalyticsDayDetail(business.id, selectedDay, { client: db }).catch(() => null)
         : Promise.resolve(null),
@@ -532,6 +541,27 @@ export default async function DashboardAnalyticsPage(props: {
         >
           link clicks
         </a>
+        {" · "}
+        <a
+          href={`/api/dashboard/analytics/export?businessId=${business.id}&kind=bookings`}
+          className="text-signal-teal hover:underline"
+        >
+          bookings
+        </a>
+        {" · "}
+        <a
+          href={`/api/dashboard/analytics/export?businessId=${business.id}&kind=booking_links`}
+          className="text-signal-teal hover:underline"
+        >
+          booking links
+        </a>
+        {" · "}
+        <a
+          href={`/api/dashboard/analytics/export?businessId=${business.id}&kind=promo_tags`}
+          className="text-signal-teal hover:underline"
+        >
+          promo tags
+        </a>
       </p>
 
       {callStats && (
@@ -565,6 +595,10 @@ export default async function DashboardAnalyticsPage(props: {
       </div>
 
       {quoteFunnel && quoteFunnel.totalTracked > 0 && <QuoteFunnelCard funnel={quoteFunnel} />}
+
+      {bookingAnalytics && <BookingOutcomesCard view={bookingAnalytics} />}
+      {bookingAnalytics && <BookingBreakdownsCard view={bookingAnalytics} />}
+      {bookingAnalytics && <BookingAttributionCard view={bookingAnalytics} />}
 
       {monthlySummary &&
         (monthlySummary.current.coveredDays > 0 || monthlySummary.previous.coveredDays > 0) && (

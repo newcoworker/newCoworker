@@ -166,6 +166,7 @@ export async function claimBookingOffer(
           .from("calendar_booking_dedupe")
           .update({ assignee_member_id: args.memberId })
           .eq("id", rows[0].dedupe_claim_id)
+          .is("cancelled_at", null)
           .is("assignee_member_id", null);
         if (stampErr) console.error("claimBookingOffer stamp", stampErr);
       } catch (e) {

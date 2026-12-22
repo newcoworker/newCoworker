@@ -134,6 +134,7 @@ async function upcomingBookings(db: SupabaseClient, nowMs: number): Promise<Remi
     .from("calendar_booking_dedupe")
     .select(COLUMNS)
     .not("event_id", "is", null)
+    .is("cancelled_at", null)
     // Page bookings and owner-created dashboard bookings. Both go through
     // the same submit path, so the attendee gets the same reminders. AI,
     // voice, and synced provider appointments stay out: those attendees

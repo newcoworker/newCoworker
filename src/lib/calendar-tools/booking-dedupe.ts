@@ -105,6 +105,10 @@ export async function claimBookingDedupe(
       .eq("business_id", businessId)
       .eq("attendee_key", attendeeKey)
       .eq("start_at", startAtIso)
+      // Live rows only: a cancelled booking at this slot must not shadow
+      // the rebooking (the partial unique index let the insert race here
+      // only against a live rival).
+      .is("cancelled_at", null)
       .maybeSingle();
     if (readErr || !existingRaw) {
       logger.warn("booking-dedupe: conflict row read failed (fail-open)", {
@@ -130,7 +134,21 @@ export async function claimBookingDedupe(
     // update matches zero rows (Bugbot Medium on PR #566).
     const { data: reclaimed, error: reclaimErr } = await supabase
       .from("calendar_booking_dedupe")
-      .update({ event_id: null, created_at: new Date().toISOString() })
+      .update({
+        event_id: null,
+        created_at: new Date().toISOString(),
+        // The reclaimed row is a NEW booking: stamps from the expired one
+        // (attribution, attendance) must not ride onto it.
+        cancelled_at: null,
+        cancelled_source: null,
+        cancelled_by: null,
+        booking_ref: null,
+        booking_link_id: null,
+        attendance_status: null,
+        attendance_source: null,
+        attendance_zoom_uuid: null,
+        attendance_updated_at: null
+      })
       .eq("id", existing.id)
       .eq("created_at", existing.created_at)
       .select("id")
@@ -223,7 +241,8 @@ export async function confirmBookingDedupe(
           ...(meetJoinUrl ? { meet_join_url: meetJoinUrl } : {}),
           ...(writtenCalendars.length > 0 ? { written_calendars: writtenCalendars } : {})
         })
-        .eq("id", claimId);
+        .eq("id", claimId)
+        .is("cancelled_at", null);
       if (!error) return;
       logger.warn("booking-dedupe: confirm attempt failed", {
         claimId,
@@ -284,6 +303,7 @@ export async function findUpcomingBookingClaim(
       .eq("business_id", businessId)
       .eq("attendee_key", attendeeKey)
       .not("event_id", "is", null)
+      .is("cancelled_at", null)
       .gte("start_at", new Date().toISOString())
       .order("start_at", { ascending: true })
       .limit(1)
@@ -338,6 +358,7 @@ export async function findUpcomingBookingClaimByPhone(
       .eq("business_id", businessId)
       .like("attendee_key", "phone:%")
       .not("event_id", "is", null)
+      .is("cancelled_at", null)
       .gte("start_at", new Date().toISOString())
       .order("start_at", { ascending: true })
       .limit(PHONE_LOOKUP_SCAN);
@@ -393,6 +414,7 @@ export async function getLedgerClaimById(
       .eq("business_id", businessId)
       .eq("id", claimId)
       .not("event_id", "is", null)
+      .is("cancelled_at", null)
       .maybeSingle();
     if (error || !data) return null;
     const row = data as {
@@ -450,7 +472,8 @@ export async function rescheduleBookingClaim(
           created_at: new Date().toISOString(),
           reminders_sent: {}
         })
-        .eq("id", claimId);
+        .eq("id", claimId)
+        .is("cancelled_at", null);
     const { error } = await move();
     if (!error) return;
     if ((error as { code?: string }).code === "23505") {
@@ -460,6 +483,10 @@ export async function rescheduleBookingClaim(
         .eq("business_id", businessId)
         .eq("attendee_key", attendeeKey)
         .eq("start_at", newStartIso)
+        // Only a LIVE rival can conflict (partial unique index); a
+        // cancelled row at the new start is analytics history, never
+        // deleted to make room.
+        .is("cancelled_at", null)
         .neq("id", claimId);
       if (delErr) {
         logger.warn("booking-dedupe: reschedule conflict cleanup failed", {
@@ -486,7 +513,12 @@ export async function rescheduleBookingClaim(
   }
 }
 
-/** Drop a claim after its provider event was canceled. Best-effort. */
+/**
+ * Hard-drop a claim row. Reserved for rows that were never a real booking
+ * outcome: stale provider-missing rows on the reschedule path, written-copy
+ * duplicates, capacity rollback. A REAL cancellation soft-marks instead
+ * (markBookingCancelled) so analytics keeps the booking. Best-effort.
+ */
 export async function deleteBookingClaim(claimId: string): Promise<void> {
   try {
     const supabase = await createSupabaseServiceClient();
@@ -524,6 +556,7 @@ export async function findZoomMeetingIdByEvent(
       .select("zoom_meeting_id")
       .eq("business_id", businessId)
       .eq("event_id", eventId)
+      .is("cancelled_at", null)
       .not("zoom_meeting_id", "is", null)
       .limit(1)
       .maybeSingle();
@@ -574,6 +607,7 @@ export async function findBookingByZoomMeetingId(
       .select("attendee_key, attendee_email, attendee_name, start_at")
       .eq("business_id", businessId)
       .eq("zoom_meeting_id", trimmed)
+      .is("cancelled_at", null)
       .order("start_at", { ascending: false })
       .limit(1)
       .maybeSingle();
@@ -664,6 +698,7 @@ export async function isLedgerSlotOpen(
       .select("start_at")
       .eq("business_id", businessId)
       .not("event_id", "is", null)
+      .is("cancelled_at", null)
       .gte("start_at", new Date(startMs - LEDGER_BLOCK_MS).toISOString())
       .lt("start_at", new Date(endMs).toISOString());
     if (error) throw new Error(error.message);
@@ -697,7 +732,8 @@ export async function findBookingClaimStartsByEvent(
       .from("calendar_booking_dedupe")
       .select("start_at")
       .eq("business_id", businessId)
-      .eq("event_id", eventId);
+      .eq("event_id", eventId)
+      .is("cancelled_at", null);
     if (error || !data) return [];
     return (data as Array<{ start_at: string }>).map((r) => r.start_at);
   } catch (err) {
@@ -710,8 +746,11 @@ export async function findBookingClaimStartsByEvent(
 }
 
 /**
- * Drop EVERY claim recorded for a provider event, regardless of attendee
- * key. Used when an event was located via provider search (no ledger hit
+ * Hard-drop EVERY claim recorded for a provider event, regardless of
+ * attendee key. The reschedule path uses this for a stale row it is about
+ * to re-record at the new start. A real cancellation uses
+ * markBookingCancelledByEvent instead. Used when an event was located via
+ * provider search (no ledger hit
  * for the caller's key): the booking may still have a ledger row under a
  * DIFFERENT key (booked by phone, canceled by email), and leaving it would
  * make later duplicate checks treat a canceled/moved slot as still booked
@@ -737,6 +776,153 @@ export async function deleteBookingClaimsByEvent(
   } catch (err) {
     logger.warn("booking-dedupe: by-event delete threw", {
       businessId,
+      error: err instanceof Error ? err.message : String(err)
+    });
+  }
+}
+
+/** Which surface cancelled a booking (the cancelled_source check values). */
+export type BookingCancelledSource =
+  | "manage_link"
+  | "assistant"
+  | "dashboard"
+  | "mcp"
+  | "acuity"
+  | "vagaro"
+  | "provider_missing"
+  | "other";
+
+/**
+ * Release the rows a hard delete would have cascaded: resource capacity
+ * holds and broadcast claim offers. A soft-cancelled booking holds no
+ * machine and nobody can claim it, so both go even though the ledger row
+ * stays for analytics. Best-effort, like every ledger write here.
+ */
+async function releaseCancelledRowDependents(
+  supabase: Awaited<ReturnType<typeof createSupabaseServiceClient>>,
+  claimIds: string[]
+): Promise<void> {
+  if (claimIds.length === 0) return;
+  const holds = await supabase
+    .from("booking_resource_holds")
+    .delete()
+    .in("dedupe_id", claimIds);
+  if (holds.error) {
+    logger.warn("booking-dedupe: capacity hold release failed", {
+      claimIds,
+      error: holds.error.message
+    });
+  }
+  const offers = await supabase
+    .from("booking_claim_offers")
+    .delete()
+    .in("dedupe_claim_id", claimIds);
+  if (offers.error) {
+    logger.warn("booking-dedupe: claim offer release failed", {
+      claimIds,
+      error: offers.error.message
+    });
+  }
+}
+
+/**
+ * Soft-cancel ONE booking: stamp cancelled_at/source and keep the row for
+ * analytics. Only a LIVE CONFIRMED row is marked. An unconfirmed hold
+ * (event_id still null) was never a booking, so it is deleted instead, and
+ * an already-cancelled row keeps its first stamp. Capacity holds and claim
+ * offers are released either way. Best-effort: the provider cancellation
+ * already happened, a ledger miss must not fail it.
+ */
+export async function markBookingCancelled(
+  claimId: string,
+  source: BookingCancelledSource,
+  cancelledBy?: string | null
+): Promise<void> {
+  try {
+    const supabase = await createSupabaseServiceClient();
+    const { data, error } = await supabase
+      .from("calendar_booking_dedupe")
+      .update({
+        cancelled_at: new Date().toISOString(),
+        cancelled_source: source,
+        cancelled_by: cancelledBy?.trim() || null
+      })
+      .eq("id", claimId)
+      .not("event_id", "is", null)
+      .is("cancelled_at", null)
+      .select("id");
+    if (error) {
+      logger.warn("booking-dedupe: cancel mark failed", { claimId, error: error.message });
+      return;
+    }
+    if (((data ?? []) as Array<{ id: string }>).length > 0) {
+      await releaseCancelledRowDependents(supabase, [claimId]);
+      return;
+    }
+    // No live confirmed row matched: an unconfirmed hold is deleted (it was
+    // never a booking), an already-cancelled row is left exactly as stamped.
+    const { error: delErr } = await supabase
+      .from("calendar_booking_dedupe")
+      .delete()
+      .eq("id", claimId)
+      .is("event_id", null);
+    if (delErr) {
+      logger.warn("booking-dedupe: hold delete on cancel failed", {
+        claimId,
+        error: delErr.message
+      });
+    }
+  } catch (err) {
+    logger.warn("booking-dedupe: cancel mark threw", {
+      claimId,
+      error: err instanceof Error ? err.message : String(err)
+    });
+  }
+}
+
+/**
+ * Soft-cancel EVERY live confirmed claim recorded for a provider event,
+ * regardless of attendee key (booked by phone, cancelled by email, or an
+ * Acuity/Vagaro webhook naming only the appointment). Unconfirmed holds
+ * carry no event id, so none can match here; the slot-scoped parked claim
+ * is released by releaseParkedSlotClaims on the surfaces that know it.
+ * Best-effort, matching markBookingCancelled.
+ */
+export async function markBookingCancelledByEvent(
+  businessId: string,
+  eventId: string,
+  source: BookingCancelledSource,
+  cancelledBy?: string | null
+): Promise<void> {
+  try {
+    const supabase = await createSupabaseServiceClient();
+    const { data, error } = await supabase
+      .from("calendar_booking_dedupe")
+      .update({
+        cancelled_at: new Date().toISOString(),
+        cancelled_source: source,
+        cancelled_by: cancelledBy?.trim() || null
+      })
+      .eq("business_id", businessId)
+      .eq("event_id", eventId)
+      .is("cancelled_at", null)
+      .select("id");
+    if (error) {
+      logger.warn("booking-dedupe: by-event cancel mark failed", {
+        businessId,
+        eventId,
+        error: error.message
+      });
+      return;
+    }
+    await releaseCancelledRowDependents(
+      supabase,
+      ((data ?? []) as Array<{ id: string }>).map((r) => r.id)
+    );
+  } catch (err) {
+    logger.warn("booking-dedupe: by-event cancel mark threw", {
+      businessId,
+      eventId,
       error: err instanceof Error ? err.message : String(err)
     });
   }

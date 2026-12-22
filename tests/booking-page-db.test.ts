@@ -1402,6 +1402,28 @@ describe("per-page branding", () => {
       unknown
     >;
     expect(update).not.toHaveProperty("booking_page_id");
+    expect(update).not.toHaveProperty("booking_ref");
+    expect(update).not.toHaveProperty("booking_link_id");
+  });
+
+  it("stamps campaign attribution when the submit carries it", async () => {
+    const { client, calls } = fakeDb([{ data: [{ id: "row-1" }], error: null }]);
+    await stampAttendeeContact(
+      BIZ,
+      "phone:+14805550100",
+      "2026-07-27T16:00:00Z",
+      {
+        email: "liz@example.com",
+        name: "Liz",
+        bookingRef: "spring-promo",
+        bookingLinkId: "link-1"
+      },
+      client
+    );
+    expect(calls.find((c) => c.method === "update")?.args[0]).toMatchObject({
+      booking_ref: "spring-promo",
+      booking_link_id: "link-1"
+    });
   });
 
   it("validates brand colors, sender identity, and custom copy", async () => {

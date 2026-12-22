@@ -780,6 +780,7 @@ export async function listUpcomingBookingsPage(
     .select(BOOKING_LIST_COLUMNS)
     .eq("business_id", businessId)
     .not("event_id", "is", null)
+    .is("cancelled_at", null)
     .gte("start_at", new Date().toISOString());
   const search = ilikeOrFilter(["attendee_key"], options.query);
   if (search) q = q.or(search);
@@ -815,6 +816,7 @@ export async function listRecentBookingsPage(
     .select(BOOKING_LIST_COLUMNS)
     .eq("business_id", businessId)
     .not("event_id", "is", null)
+    .is("cancelled_at", null)
     .gte("start_at", since)
     .lt("start_at", now.toISOString())
     .order("start_at", { ascending: false })
@@ -852,6 +854,7 @@ export async function listLedgerBookingsPage(
     .select(BOOKING_LIST_COLUMNS)
     .eq("business_id", businessId)
     .not("event_id", "is", null)
+    .is("cancelled_at", null)
     .gte("start_at", fromIso);
   if (options.to) q = q.lt("start_at", options.to);
   // The ledger key is phone-first, then email, then name. A name search
@@ -889,6 +892,7 @@ export async function getLedgerBookingById(
     .eq("business_id", businessId)
     .eq("id", bookingId)
     .not("event_id", "is", null)
+    .is("cancelled_at", null)
     .maybeSingle();
   if (error) throw new Error(`getLedgerBookingById: ${error.message}`);
   return (data as unknown as UpcomingBookingPage["rows"][number] | null) ?? null;
@@ -954,6 +958,7 @@ export async function listBookingStartsBetween(
     // claims (including the public page's slot-scoped claim), not
     // appointments.
     .not("event_id", "is", null)
+    .is("cancelled_at", null)
     .gte("start_at", fromIso)
     .lt("start_at", toIso);
   if (error) throw new Error(`listBookingStartsBetween: ${error.message}`);
@@ -978,6 +983,7 @@ export async function countBookingsBetween(
     .eq("business_id", businessId)
     // Confirmed bookings only, matching listBookingStartsBetween.
     .not("event_id", "is", null)
+    .is("cancelled_at", null)
     .gte("start_at", startIso)
     .lt("start_at", endIso);
   if (error) throw new Error(`countBookingsBetween: ${error.message}`);
@@ -1023,6 +1029,7 @@ export async function stampManageToken(
     .eq("business_id", businessId)
     .eq("attendee_key", attendeeKey)
     .eq("start_at", startIso)
+    .is("cancelled_at", null)
     .is("manage_token", null)
     .select("id");
   if (error) throw new Error(`stampManageToken: ${error.message}`);
@@ -1041,6 +1048,8 @@ export async function getBookingByManageToken(
       "id,business_id,attendee_key,start_at,event_id,zoom_meeting_id,meet_join_url,duration_minutes,meeting_type_id,booking_page_id"
     )
     .eq("manage_token", token)
+    // A cancelled booking's link is dead: not viewable, not reschedulable.
+    .is("cancelled_at", null)
     .maybeSingle();
   if (error) throw new Error(`getBookingByManageToken: ${error.message}`);
   return (data as ManagedBookingRow | null) ?? null;
@@ -1062,17 +1071,22 @@ export async function moveManagedBooking(
     // Reminder stamps belong to the OLD time; keeping them would silence
     // the reminders for the time the invitee actually holds now.
     .update({ start_at: startIso, reminders_sent: {} })
-    .eq("id", rowId);
+    .eq("id", rowId)
+    .is("cancelled_at", null);
   if (error) throw new Error(`moveManagedBooking: ${error.message}`);
 }
 
-/** Drop a platform-mode booking: the row is the appointment. */
+/**
+ * Hard-drop a platform-mode row. Capacity rollback only: the booking never
+ * completed, so there is no outcome for analytics to keep. A real platform
+ * cancellation soft-marks via markBookingCancelled instead.
+ */
 export async function deleteManagedBooking(
   rowId: string,
   client?: SupabaseClient
 ): Promise<void> {
   const db = client ?? (await createSupabaseServiceClient());
-  const { error } = await db.from("calendar_booking_dedupe").delete().eq("id", rowId);
+  const { error } = await db.from("calendar_booking_dedupe").delete().eq("id", rowId).is("cancelled_at", null);
   if (error) throw new Error(`deleteManagedBooking: ${error.message}`);
 }
 
@@ -1119,6 +1133,10 @@ export async function stampAttendeeContact(
      * contact action passes `dashboard`.
      */
     bookingSource?: string | null;
+    /** Sanitized ?ref= / ?utm_campaign= attribution; omitted leaves it alone. */
+    bookingRef?: string | null;
+    /** Tracked SMS link id from ?l=, already validated to this business. */
+    bookingLinkId?: string | null;
   },
   client?: SupabaseClient
 ): Promise<boolean> {
@@ -1136,11 +1154,14 @@ export async function stampAttendeeContact(
       ...(contact.intakeAnswers ? { intake_answers: contact.intakeAnswers } : {}),
       ...(contact.meetingTypeId ? { meeting_type_id: contact.meetingTypeId } : {}),
       ...(email ? { attendee_email: email } : {}),
-      ...(name ? { attendee_name: name } : {})
+      ...(name ? { attendee_name: name } : {}),
+      ...(contact.bookingRef ? { booking_ref: contact.bookingRef } : {}),
+      ...(contact.bookingLinkId ? { booking_link_id: contact.bookingLinkId } : {})
     })
     .eq("business_id", businessId)
     .eq("attendee_key", attendeeKey)
     .eq("start_at", startIso)
+    .is("cancelled_at", null)
     // Reported, not assumed: a key or start mismatch would otherwise leave
     // the booking unreachable for reminders with no sign anything was wrong.
     .select("id");
@@ -1165,6 +1186,7 @@ export async function countUpcomingByAssignee(
     .select("assignee_member_id")
     .eq("business_id", businessId)
     .not("event_id", "is", null)
+    .is("cancelled_at", null)
     .not("assignee_member_id", "is", null)
     .gte("start_at", new Date().toISOString());
   if (error) throw new Error(`countUpcomingByAssignee: ${error.message}`);
@@ -1200,6 +1222,7 @@ export async function stampAssigneeIfUnset(
     .eq("business_id", businessId)
     .eq("attendee_key", attendeeKey)
     .eq("start_at", startIso)
+    .is("cancelled_at", null)
     .is("assignee_member_id", null)
     // Whether the gap was actually filled, so the caller can tell a repair
     // from a no-op and only then advance the round-robin tiebreak.
@@ -1224,6 +1247,7 @@ export async function stampAssigneeByClaimId(
     .from("calendar_booking_dedupe")
     .update({ assignee_member_id: memberId })
     .eq("id", claimId)
+    .is("cancelled_at", null)
     .is("assignee_member_id", null)
     .select("id");
   if (error) throw new Error(`stampAssigneeByClaimId: ${error.message}`);
@@ -1256,6 +1280,7 @@ export async function claimOwnerBookingAlert(
     .eq("business_id", businessId)
     .eq("attendee_key", attendeeKey)
     .eq("start_at", startIso)
+    .is("cancelled_at", null)
     .is("owner_alerted_at", null)
     .select("id, assignee_member_id");
   if (error) throw new Error(`claimOwnerBookingAlert: ${error.message}`);

@@ -233,6 +233,7 @@ export async function runAttendanceBackstop(
           .select(DUE_COLUMNS)
           .not("zoom_meeting_id", "is", null)
           .not("event_id", "is", null)
+          .is("cancelled_at", null)
           .is("attendance_status", null)
           .gte("start_at", startFloor)
           .lte("start_at", startCeil)
@@ -275,6 +276,7 @@ export async function runAttendanceBackstop(
       client
         .from("calendar_booking_dedupe")
         .select(REPAIR_COLUMNS)
+        .is("cancelled_at", null)
         .eq("attendance_source", "zoom")
         .in("attendance_status", ["attended", "no_show"])
         .gte("attendance_updated_at", new Date(now - REPAIR_MS).toISOString())
@@ -336,6 +338,7 @@ async function markChecked(deps: ConsiderDeps, id: string): Promise<void> {
       .from("calendar_booking_dedupe")
       .update({ attendance_checked_at: new Date(deps.now).toISOString() })
       .eq("id", id)
+      .is("cancelled_at", null)
       .is("attendance_status", null);
     if (result.error) pushError(deps.summary.errors, id, result.error.message);
   } catch (err) {

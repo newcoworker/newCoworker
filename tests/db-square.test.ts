@@ -334,6 +334,17 @@ describe("square payments", () => {
     expect(parseSquareBookingIntent({ ...INTENT, visitorTimeZone: 1, locale: 1 })).not.toHaveProperty(
       "visitorTimeZone"
     );
+    // Campaign attribution rides the intent so fulfillment can stamp it.
+    expect(
+      parseSquareBookingIntent({
+        ...INTENT,
+        bookingRef: "spring-promo",
+        bookingLinkCode: "abc123"
+      })
+    ).toMatchObject({ bookingRef: "spring-promo", bookingLinkCode: "abc123" });
+    expect(
+      parseSquareBookingIntent({ ...INTENT, bookingRef: 1, bookingLinkCode: 1 })
+    ).not.toHaveProperty("bookingRef");
   });
 
   it("inserts a checkout and reuses the open row on a slot collision", async () => {
@@ -430,6 +441,108 @@ describe("square payments", () => {
 
     use({ data: null, error: { message: "dup", code: "23505" } }, { data: null, error: { message: "find" } });
     await expect(insertSquarePayment(NEW_PAYMENT)).rejects.toThrow(/find/);
+  });
+
+  it("reused pending checkout takes the later visit's attribution", async () => {
+    const dup = { data: null, error: { message: "dup", code: "23505" } };
+    const open = (intent: Record<string, unknown>, over: Record<string, unknown> = {}) => ({
+      data: payment({ intent, expires_at: "2099-01-01T00:00:00.000Z", ...over }),
+      error: null
+    });
+    const tagged = {
+      ...NEW_PAYMENT,
+      intent: { ...INTENT, bookingRef: "spring-promo", bookingLinkCode: "abc123" }
+    };
+
+    // Later tagged visit overwrites the untagged pending row's intent.
+    const updated = payment({
+      intent: { ...INTENT, bookingRef: "spring-promo", bookingLinkCode: "abc123" },
+      expires_at: "2099-01-01T00:00:00.000Z"
+    });
+    const [, , updateChain] = use(dup, open(INTENT), { data: updated, error: null });
+    const reused = await insertSquarePayment(tagged);
+    expect(reused).toMatchObject({
+      reused: true,
+      row: { intent: { bookingRef: "spring-promo", bookingLinkCode: "abc123" } }
+    });
+    expect(updateChain.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        intent: expect.objectContaining({ bookingRef: "spring-promo", bookingLinkCode: "abc123" })
+      })
+    );
+    expect(updateChain.eq).toHaveBeenCalledWith("id", "pay-1");
+    expect(updateChain.eq).toHaveBeenCalledWith("status", "pending");
+    // Regression: the attribution-only update must not rewrite
+    // updated_at. Fulfillment claims the row with a compare-and-swap on
+    // updated_at and a missed claim is treated as "wait" (webhook still
+    // returns 200, Square never retries), so bumping it here could
+    // strand a payment that lands during reuse.
+    const updateMock = updateChain.update as unknown as { mock: { calls: unknown[][] } };
+    const updatePayload = updateMock.mock.calls[0][0] as Record<string, unknown>;
+    expect(updatePayload).not.toHaveProperty("updated_at");
+
+    // A field the later visit omits keeps the stored value, either way.
+    use(
+      dup,
+      open({ ...INTENT, bookingRef: "old-ref" }),
+      { data: payment({ intent: { ...INTENT, bookingRef: "old-ref", bookingLinkCode: "abc123" } }), error: null }
+    );
+    await expect(
+      insertSquarePayment({ ...NEW_PAYMENT, intent: { ...INTENT, bookingLinkCode: "abc123" } })
+    ).resolves.toMatchObject({
+      row: { intent: { bookingRef: "old-ref", bookingLinkCode: "abc123" } }
+    });
+    use(
+      dup,
+      open({ ...INTENT, bookingLinkCode: "old-code" }),
+      { data: payment({ intent: { ...INTENT, bookingRef: "spring-promo", bookingLinkCode: "old-code" } }), error: null }
+    );
+    await expect(
+      insertSquarePayment({ ...NEW_PAYMENT, intent: { ...INTENT, bookingRef: "spring-promo" } })
+    ).resolves.toMatchObject({
+      row: { intent: { bookingRef: "spring-promo", bookingLinkCode: "old-code" } }
+    });
+
+    // Same attribution (or a later visit with none) reuses without writing.
+    const sameChains = use(
+      dup,
+      open({ ...INTENT, bookingRef: "spring-promo", bookingLinkCode: "abc123" })
+    );
+    await expect(insertSquarePayment(tagged)).resolves.toMatchObject({ reused: true });
+    expect(sameChains[1].update).not.toHaveBeenCalled();
+    const untaggedChains = use(
+      dup,
+      open({ ...INTENT, bookingRef: "spring-promo", bookingLinkCode: "abc123" })
+    );
+    await expect(
+      insertSquarePayment({
+        ...NEW_PAYMENT,
+        intent: { ...INTENT, bookingRef: null, bookingLinkCode: null }
+      })
+    ).resolves.toMatchObject({
+      row: { intent: { bookingRef: "spring-promo", bookingLinkCode: "abc123" } }
+    });
+    expect(untaggedChains[1].update).not.toHaveBeenCalled();
+
+    // A fulfilling row is never rewritten.
+    const fulfillingChains = use(dup, open(INTENT, { status: "fulfilling" }));
+    await expect(insertSquarePayment(tagged)).resolves.toMatchObject({
+      reused: true,
+      row: { status: "fulfilling" }
+    });
+    expect(fulfillingChains[1].update).not.toHaveBeenCalled();
+
+    // A failed or raced attribution update still reuses the checkout.
+    use(dup, open(INTENT), { data: null, error: { message: "write" } });
+    await expect(insertSquarePayment(tagged)).resolves.toMatchObject({
+      reused: true,
+      row: { id: "pay-1" }
+    });
+    use(dup, open(INTENT), { data: null, error: null });
+    await expect(insertSquarePayment(tagged)).resolves.toMatchObject({
+      reused: true,
+      row: { id: "pay-1" }
+    });
   });
 
   it("loads a row by resume token, id, and webhook keys", async () => {

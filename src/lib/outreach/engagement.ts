@@ -203,7 +203,8 @@ async function findBookedProspects(
         // follow-up they were owed (Bugbot, PR #1571). Same filter
         // findUpcomingBookingClaim and its by-phone twin already use to mean
         // "a real booking".
-        .not("event_id", "is", null);
+        .not("event_id", "is", null)
+        .is("cancelled_at", null);
       let query = lookup.exact
         ? table.in("attendee_key", lookup.values)
         : table.or(

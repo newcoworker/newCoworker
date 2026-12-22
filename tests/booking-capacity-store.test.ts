@@ -40,6 +40,7 @@ function fakeDb(results: QueryResult[], rpcResult?: QueryResult) {
     for (const method of [
       "select",
       "eq",
+      "is",
       "gt",
       "lt",
       "order",

@@ -396,6 +396,7 @@ export async function findDedupeIdByEvent(
     .select("id")
     .eq("business_id", businessId)
     .eq("event_id", eventId)
+    .is("cancelled_at", null)
     .maybeSingle();
   if (error) {
     logger.warn("booking-capacity: event lookup failed", { businessId, error: error.message });

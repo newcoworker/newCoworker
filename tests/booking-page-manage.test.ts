@@ -23,6 +23,7 @@ vi.mock("@/lib/calendar-tools/waitlist-resolve", () => ({
 vi.mock("@/lib/calendar-tools/booking-dedupe", () => ({
   claimBookingDedupe: vi.fn(),
   findUpcomingBookingClaim: vi.fn(),
+  markBookingCancelled: vi.fn(),
   releaseBookingDedupe: vi.fn(),
   releaseParkedSlotClaims: vi.fn()
 }));
@@ -31,7 +32,6 @@ vi.mock("@/lib/booking-page/db", () => ({
   getBookingPageById: vi.fn(),
   getBookingByManageToken: vi.fn(),
   moveManagedBooking: vi.fn(),
-  deleteManagedBooking: vi.fn(),
   // Same one-line rule as the real helper (unit-tested in booking-page-db):
   // the page brand when set, else the business name.
   bookingPageDisplayName: (page: { brand_name?: string | null }, businessName: string) =>
@@ -72,11 +72,11 @@ import {
 import {
   claimBookingDedupe,
   findUpcomingBookingClaim,
+  markBookingCancelled,
   releaseBookingDedupe,
   releaseParkedSlotClaims
 } from "@/lib/calendar-tools/booking-dedupe";
 import {
-  deleteManagedBooking,
   getBookingByManageToken,
   getBookingPageById,
   getBookingPageForBusiness,
@@ -112,7 +112,7 @@ const mockRow = vi.mocked(getBookingByManageToken);
 const mockPage = vi.mocked(getBookingPageForBusiness);
 const mockPageById = vi.mocked(getBookingPageById);
 const mockMove = vi.mocked(moveManagedBooking);
-const mockDelete = vi.mocked(deleteManagedBooking);
+const mockDelete = vi.mocked(markBookingCancelled);
 const mockSlots = vi.mocked(listSlotsForBusiness);
 const mockCapReached = vi.mocked(dailyCapReached);
 const mockEnabledPage = vi.mocked(enabledPageForMeeting);
@@ -436,7 +436,7 @@ describe("cancelManagedBooking", () => {
     expect(await cancelManagedBooking(TOKEN)).toEqual({ ok: true });
     expect(mockCancelCore).toHaveBeenCalledWith(
       BIZ,
-      { attendeePhone: "+14805550177" },
+      { attendeePhone: "+14805550177", cancelledSource: "manage_link" },
       null
     );
     // The core handles the ledger, Zoom, and the waitlist offer itself,
@@ -451,7 +451,7 @@ describe("cancelManagedBooking", () => {
       row({ event_id: "platform:abc", zoom_meeting_id: "934123", attendee_key: "email:liz@x.co" })
     );
     expect(await cancelManagedBooking(TOKEN)).toEqual({ ok: true });
-    expect(mockDelete).toHaveBeenCalledWith("row-1");
+    expect(mockDelete).toHaveBeenCalledWith("row-1", "manage_link");
     expect(mockZoomDelete).toHaveBeenCalledWith(BIZ, "934123");
     // Their OWN live waitlist entries end with the appointment (parity with
     // the provider cancel core), and only then is the time offered on.

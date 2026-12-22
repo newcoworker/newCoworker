@@ -43,6 +43,7 @@ function scriptedDb(steps: Step[]) {
   c.eq = vi.fn(self);
   c.gte = vi.fn(self);
   c.not = vi.fn(self);
+  c.is = vi.fn(self);
   c.lte = vi.fn(self);
   c.order = vi.fn(self);
   c.limit = vi.fn(next);
@@ -163,6 +164,7 @@ describe("listFeedBookings", () => {
     // Confirmed rows only: an in-flight claim (event_id null) must never
     // render as an appointment for subscribers.
     expect(chain.not).toHaveBeenCalledWith("event_id", "is", null);
+    expect(chain.is).toHaveBeenCalledWith("cancelled_at", null);
     expect(chain.gte).toHaveBeenCalledWith("start_at", new Date(NOW).toISOString());
     expect(chain.lte).toHaveBeenCalledWith(
       "start_at",

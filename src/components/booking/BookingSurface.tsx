@@ -19,13 +19,20 @@ import { formatSquareMoney } from "@/lib/square/payloads";
 export async function BookingSurface({
   token,
   context,
-  meetingType
+  meetingType,
+  attribution
 }: {
   /** The page ref exactly as the visitor typed it (token or vanity slug). */
   token: string;
   context: BookingPageContext;
   /** The meeting being booked, or null for the page's own flow. */
   meetingType: BookingMeetingTypeRow | null;
+  /**
+   * Campaign attribution from the URL (?ref= / ?utm_campaign= merged into
+   * bookingRef, ?l= SMS short code), sanitized by the page. Nulls mean the
+   * visitor arrived on the bare link.
+   */
+  attribution?: { bookingRef: string | null; bookingLinkCode: string | null };
 }) {
   const t = await getTranslations("bookingPage");
   const locale = await getLocale();
@@ -57,6 +64,8 @@ export async function BookingSurface({
       locale={locale}
       intakeQuestions={activeIntakeQuestions(effective.questions)}
       meetingTypeSlug={meetingType?.slug ?? null}
+      bookingRef={attribution?.bookingRef ?? null}
+      bookingLinkCode={attribution?.bookingLinkCode ?? null}
       payment={
         effective.paymentRequired
           ? {
