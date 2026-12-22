@@ -22,6 +22,7 @@ vi.mock("@/lib/db/square-payment-ledger", () => ({
   filterSquarePaymentsToCheckoutMatches: vi.fn(async (_biz: string, payments: unknown[]) => payments),
   listSquarePaymentOwnerBusinessIds: vi.fn(async () => []),
   listSquarePaymentsNeedingBuyerContact: vi.fn(async () => []),
+  markSquarePaymentBuyerContactAttempted: vi.fn(async () => true),
   updateSquarePaymentBuyerContact: vi.fn(async () => true)
 }));
 vi.mock("@/lib/db/square-payments", () => ({
@@ -49,6 +50,7 @@ import {
   filterSquarePaymentsToCheckoutMatches,
   listSquarePaymentOwnerBusinessIds,
   listSquarePaymentsNeedingBuyerContact,
+  markSquarePaymentBuyerContactAttempted,
   updateSquarePaymentBuyerContact,
   upsertSquarePayments
 } from "@/lib/db/square-payment-ledger";
@@ -125,6 +127,7 @@ beforeEach(() => {
   );
   vi.mocked(listSquarePaymentOwnerBusinessIds).mockResolvedValue([]);
   vi.mocked(listSquarePaymentsNeedingBuyerContact).mockResolvedValue([]);
+  vi.mocked(markSquarePaymentBuyerContactAttempted).mockResolvedValue(true);
   vi.mocked(updateSquarePaymentBuyerContact).mockResolvedValue(true);
 });
 
@@ -422,7 +425,7 @@ describe("syncSquarePaymentsForConnection", () => {
     expect(filterSquarePaymentsToCheckoutMatches).not.toHaveBeenCalled();
   });
 
-  it("a failed sharing check ingests checkout-matched payments only", async () => {
+  it("a failed sharing check ingests checkout-matched only and does not advance synced_at", async () => {
     const c = conn();
     vi.mocked(listSquareConnectionsByMerchant).mockRejectedValueOnce(new Error("db down"));
     vi.mocked(listSquarePaymentsPage).mockResolvedValueOnce({
@@ -431,8 +434,18 @@ describe("syncSquarePaymentsForConnection", () => {
       conn: c
     });
     const result = await syncSquarePaymentsForConnection(c, { now: NOW });
-    expect(result.outcome).toBe("synced");
+    // The listing finished, but POS sales may have been skipped, so
+    // synced_at stays put and the error stays recorded for a re-list.
+    expect(result.outcome).toBe("failed");
     expect(filterSquarePaymentsToCheckoutMatches).toHaveBeenCalledTimes(1);
+    expect(updateSquarePaymentsSyncState).toHaveBeenCalledWith(BIZ, {
+      cursor: null,
+      error: "sync_failed"
+    });
+    expect(updateSquarePaymentsSyncState).not.toHaveBeenCalledWith(
+      BIZ,
+      expect.objectContaining({ syncedAt: expect.anything() })
+    );
     expect(logger.warn).toHaveBeenCalledWith(
       "square-payments-sync: merchant sharing check failed",
       expect.objectContaining({ error: "db down" })
@@ -444,11 +457,31 @@ describe("syncSquarePaymentsForConnection", () => {
       cursor: null,
       conn: c
     });
-    await syncSquarePaymentsForConnection(c, { now: NOW });
+    const again = await syncSquarePaymentsForConnection(c, { now: NOW });
+    expect(again.outcome).toBe("failed");
     expect(logger.warn).toHaveBeenCalledWith(
       "square-payments-sync: merchant sharing check failed",
       expect.objectContaining({ error: "string failure" })
     );
+  });
+
+  it("a failed sharing check at the page cap keeps the cursor and the error", async () => {
+    const c = conn();
+    vi.mocked(listSquareConnectionsByMerchant).mockRejectedValueOnce(new Error("db down"));
+    vi.mocked(listSquarePaymentsPage).mockResolvedValue({
+      payments: [],
+      cursor: "c-next",
+      conn: c
+    });
+    const result = await syncSquarePaymentsForConnection(c, { now: NOW });
+    expect(result.outcome).toBe("partial");
+    expect(updateSquarePaymentsSyncState).toHaveBeenCalledWith(BIZ, {
+      cursor: JSON.stringify({
+        cursor: "c-next",
+        beginTime: "2026-09-22T12:00:00.000Z"
+      }),
+      error: "sync_failed"
+    });
   });
 
   it("drains the buyer-contact backlog with leftover lookup budget", async () => {
@@ -466,7 +499,7 @@ describe("syncSquarePaymentsForConnection", () => {
       // C1 is already cached from the listing pass: no second lookup.
       { squarePaymentId: "OLD1", customerId: "C1" },
       { squarePaymentId: "OLD2", customerId: "C2" },
-      // Resolves to nothing: left for a later run, no write.
+      // Resolves to nothing: attempt stamped so it rotates to the back.
       { squarePaymentId: "OLD3", customerId: "C3" }
     ]);
     const result = await syncSquarePaymentsForConnection(c, { now: NOW });
@@ -482,8 +515,10 @@ describe("syncSquarePaymentsForConnection", () => {
       phone: "+14805550101"
     });
     expect(updateSquarePaymentBuyerContact).toHaveBeenCalledTimes(2);
+    expect(markSquarePaymentBuyerContactAttempted).toHaveBeenCalledTimes(1);
+    expect(markSquarePaymentBuyerContactAttempted).toHaveBeenCalledWith(BIZ, "OLD3", NOW);
 
-    // A failed backlog lookup leaves the row for a later run.
+    // A failed backlog lookup also stamps the attempt and rotates.
     vi.mocked(listSquarePaymentsPage).mockResolvedValueOnce({
       payments: [],
       cursor: null,
@@ -496,6 +531,8 @@ describe("syncSquarePaymentsForConnection", () => {
     const again = await syncSquarePaymentsForConnection(c, { now: NOW });
     expect(again.outcome).toBe("synced");
     expect(updateSquarePaymentBuyerContact).toHaveBeenCalledTimes(2);
+    expect(markSquarePaymentBuyerContactAttempted).toHaveBeenCalledTimes(2);
+    expect(markSquarePaymentBuyerContactAttempted).toHaveBeenCalledWith(BIZ, "OLD9", NOW);
   });
 
   it("backlog stops at the budget, survives lookup and read failures", async () => {
@@ -521,6 +558,10 @@ describe("syncSquarePaymentsForConnection", () => {
     const result = await syncSquarePaymentsForConnection(c, { now: NOW });
     expect(result.outcome).toBe("synced");
     expect(updateSquarePaymentBuyerContact).not.toHaveBeenCalled();
+    // OLD1 spent the last lookup and resolved to nothing: stamped.
+    // OLD2 was never attempted (budget gone): not stamped.
+    expect(markSquarePaymentBuyerContactAttempted).toHaveBeenCalledTimes(1);
+    expect(markSquarePaymentBuyerContactAttempted).toHaveBeenCalledWith(BIZ, "OLD1", NOW);
 
     // Backlog read failure: sync still succeeds, warning logged.
     vi.mocked(listSquarePaymentsPage).mockResolvedValueOnce({
@@ -874,6 +915,36 @@ describe("webhook ledger writes", () => {
     expect(listSquarePaymentOwnerBusinessIds).not.toHaveBeenCalled();
   });
 
+  it("shared merchant: a locationless sibling makes a location match ambiguous", async () => {
+    // biz-b has no location recorded, so it can see LOC too: the
+    // unique location match proves nothing and the ledger row decides.
+    vi.mocked(findSquarePaymentForWebhook).mockResolvedValueOnce(null);
+    vi.mocked(listSquareConnectionsByMerchant).mockResolvedValueOnce([
+      conn(),
+      conn({ business_id: "biz-b", locationId: "" })
+    ]);
+    vi.mocked(listSquarePaymentOwnerBusinessIds).mockResolvedValueOnce(["biz-b"]);
+    await expect(processSquareWebhook(paymentEvent(FULL_PAYMENT))).resolves.toBe("ok");
+    expect(listSquarePaymentOwnerBusinessIds).toHaveBeenCalledWith("PAY1");
+    expect(upsertSquarePayments).toHaveBeenCalledWith("biz-b", [
+      expect.objectContaining({ id: "PAY1" })
+    ]);
+    expect(upsertSquarePayments).not.toHaveBeenCalledWith(
+      BIZ,
+      expect.anything()
+    );
+
+    // No ledger row either: skip rather than guess.
+    vi.mocked(findSquarePaymentForWebhook).mockResolvedValueOnce(null);
+    vi.mocked(listSquareConnectionsByMerchant).mockResolvedValueOnce([
+      conn(),
+      conn({ business_id: "biz-b", locationId: "" })
+    ]);
+    vi.mocked(listSquarePaymentOwnerBusinessIds).mockResolvedValueOnce([]);
+    await expect(processSquareWebhook(paymentEvent(FULL_PAYMENT))).resolves.toBe("ok");
+    expect(upsertSquarePayments).toHaveBeenCalledTimes(1);
+  });
+
   it("shared merchant: existing ledger row attributes a POS payment", async () => {
     vi.mocked(findSquarePaymentForWebhook).mockResolvedValueOnce(null);
     vi.mocked(listSquareConnectionsByMerchant).mockResolvedValueOnce([
@@ -936,6 +1007,43 @@ describe("webhook ledger writes", () => {
     vi.mocked(getSquarePayment).mockResolvedValueOnce({
       payment: payment({ refundedCents: 10000 }),
       conn: conn()
+    });
+    await expect(
+      processSquareWebhook({
+        type: "refund.updated",
+        merchant_id: "M1",
+        data: { object: { refund: { payment_id: "PAY1", status: "COMPLETED" } } }
+      })
+    ).resolves.toBe("ok");
+    expect(upsertSquarePayments).toHaveBeenCalledWith(BIZ, [
+      expect.objectContaining({ id: "PAY1", refundedCents: 10000 })
+    ]);
+  });
+
+  it("sole connection refund at another location does not insert the sale", async () => {
+    vi.mocked(findSquarePaymentForWebhook).mockResolvedValueOnce(null);
+    vi.mocked(listSquareConnectionsByMerchant).mockResolvedValueOnce([conn()]);
+    vi.mocked(getSquarePayment).mockResolvedValueOnce({
+      payment: payment({ locationId: "LOC2", refundedCents: 10000 }),
+      conn: conn()
+    });
+    await expect(
+      processSquareWebhook({
+        type: "refund.updated",
+        merchant_id: "M1",
+        data: { object: { refund: { payment_id: "PAY1", status: "COMPLETED" } } }
+      })
+    ).resolves.toBe("ok");
+    expect(upsertSquarePayments).not.toHaveBeenCalled();
+
+    // A locationless sole connection still records any location.
+    vi.mocked(findSquarePaymentForWebhook).mockResolvedValueOnce(null);
+    vi.mocked(listSquareConnectionsByMerchant).mockResolvedValueOnce([
+      conn({ locationId: "" })
+    ]);
+    vi.mocked(getSquarePayment).mockResolvedValueOnce({
+      payment: payment({ locationId: "LOC2", refundedCents: 10000 }),
+      conn: conn({ locationId: "" })
     });
     await expect(
       processSquareWebhook({

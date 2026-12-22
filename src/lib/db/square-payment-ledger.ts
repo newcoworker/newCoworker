@@ -180,8 +180,12 @@ export type SquarePaymentNeedingBuyerContact = {
  * Ledger rows whose buyer contact was never resolved: a customer id is
  * stored but email and phone are both still null (the sync that wrote
  * them exhausted its customer-lookup budget, or a webhook wrote them).
- * Newest first, so the revenue window the card shows drains first.
- * Redacted rows are excluded: their identity must stay erased.
+ * Never-attempted rows first (newest first among them, so the revenue
+ * window the card shows drains first), then retries oldest-attempt
+ * first: a row whose customer profile has no contact, or whose lookup
+ * keeps failing, rotates to the back instead of consuming the hourly
+ * budget forever and starving older rows. Redacted rows are excluded:
+ * their identity must stay erased.
  */
 export async function listSquarePaymentsNeedingBuyerContact(
   businessId: string,
@@ -197,6 +201,7 @@ export async function listSquarePaymentsNeedingBuyerContact(
     .not("customer_id", "is", null)
     .is("buyer_email", null)
     .is("buyer_phone", null)
+    .order("buyer_contact_attempted_at", { ascending: true, nullsFirst: true })
     .order("created_at_square", { ascending: false })
     .limit(limit);
   if (error) {
@@ -235,6 +240,36 @@ export async function updateSquarePaymentBuyerContact(
     .select("id");
   if (error) {
     throw new Error(`updateSquarePaymentBuyerContact: ${error.message}`);
+  }
+  return ((data as unknown[] | null) ?? []).length > 0;
+}
+
+/**
+ * Record a buyer-contact backlog lookup that resolved to nothing (the
+ * Square customer profile carries no email or phone, or the lookup
+ * failed), so the row rotates behind never-attempted rows instead of
+ * heading the backlog every run. The filters re-check buyer_redacted
+ * and both-null at write time, mirroring the contact fill. Returns
+ * true when a row was updated.
+ */
+export async function markSquarePaymentBuyerContactAttempted(
+  businessId: string,
+  squarePaymentId: string,
+  now = new Date(),
+  client?: SupabaseClient
+): Promise<boolean> {
+  const db = client ?? (await createSupabaseServiceClient());
+  const { data, error } = await db
+    .from("square_payments")
+    .update({ buyer_contact_attempted_at: now.toISOString() })
+    .eq("business_id", businessId)
+    .eq("square_payment_id", squarePaymentId)
+    .eq("buyer_redacted", false)
+    .is("buyer_email", null)
+    .is("buyer_phone", null)
+    .select("id");
+  if (error) {
+    throw new Error(`markSquarePaymentBuyerContactAttempted: ${error.message}`);
   }
   return ((data as unknown[] | null) ?? []).length > 0;
 }

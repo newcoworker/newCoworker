@@ -30,6 +30,7 @@ import {
   filterSquarePaymentsToCheckoutMatches,
   listSquarePaymentOwnerBusinessIds,
   listSquarePaymentsNeedingBuyerContact,
+  markSquarePaymentBuyerContactAttempted,
   updateSquarePaymentBuyerContact,
   upsertSquarePayments
 } from "@/lib/db/square-payment-ledger";
@@ -521,7 +522,7 @@ describe("ledger helpers", () => {
     await expect(listSquarePaymentOwnerBusinessIds("PAY1")).resolves.toEqual([]);
   });
 
-  it("lists rows needing buyer contact, newest first, capped", async () => {
+  it("lists rows needing buyer contact, never-attempted first, capped", async () => {
     const db = mockDb([
       {
         data: [
@@ -539,6 +540,15 @@ describe("ledger helpers", () => {
     expect(db.chains[0].not).toHaveBeenCalledWith("customer_id", "is", null);
     expect(db.chains[0].is).toHaveBeenCalledWith("buyer_email", null);
     expect(db.chains[0].is).toHaveBeenCalledWith("buyer_phone", null);
+    // Unresolved rows rotate behind never-attempted ones instead of
+    // starving older rows; retries go oldest-attempt first.
+    expect(db.chains[0].order).toHaveBeenCalledWith("buyer_contact_attempted_at", {
+      ascending: true,
+      nullsFirst: true
+    });
+    expect(db.chains[0].order).toHaveBeenCalledWith("created_at_square", {
+      ascending: false
+    });
     expect(db.chains[0].limit).toHaveBeenCalledWith(50);
 
     const none = mockDb([{ data: null, error: null }]);
@@ -594,5 +604,40 @@ describe("ledger helpers", () => {
     await expect(
       updateSquarePaymentBuyerContact(BIZ, "PAY1", { email: "a@b.co", phone: null })
     ).resolves.toBe(true);
+  });
+
+  it("stamps the buyer-contact attempt only on a still-unredacted, still-empty row", async () => {
+    const now = new Date("2026-12-22T12:00:00Z");
+    const db = mockDb([{ data: [{ id: "row-1" }], error: null }]);
+    await expect(
+      markSquarePaymentBuyerContactAttempted(BIZ, "PAY1", now, db as never)
+    ).resolves.toBe(true);
+    expect(db.chains[0].update).toHaveBeenCalledWith({
+      buyer_contact_attempted_at: "2026-12-22T12:00:00.000Z"
+    });
+    expect(db.chains[0].eq).toHaveBeenCalledWith("business_id", BIZ);
+    expect(db.chains[0].eq).toHaveBeenCalledWith("square_payment_id", "PAY1");
+    expect(db.chains[0].eq).toHaveBeenCalledWith("buyer_redacted", false);
+    expect(db.chains[0].is).toHaveBeenCalledWith("buyer_email", null);
+    expect(db.chains[0].is).toHaveBeenCalledWith("buyer_phone", null);
+
+    const raced = mockDb([{ data: [], error: null }]);
+    await expect(
+      markSquarePaymentBuyerContactAttempted(BIZ, "PAY1", now, raced as never)
+    ).resolves.toBe(false);
+
+    const nullData = mockDb([{ data: null, error: null }]);
+    await expect(
+      markSquarePaymentBuyerContactAttempted(BIZ, "PAY1", now, nullData as never)
+    ).resolves.toBe(false);
+
+    const fail = mockDb([{ data: null, error: { message: "stamp down" } }]);
+    await expect(
+      markSquarePaymentBuyerContactAttempted(BIZ, "PAY1", now, fail as never)
+    ).rejects.toThrow("markSquarePaymentBuyerContactAttempted: stamp down");
+
+    const def = mockDb([{ data: [{ id: "row-1" }], error: null }]);
+    vi.mocked(createSupabaseServiceClient).mockResolvedValue(def as never);
+    await expect(markSquarePaymentBuyerContactAttempted(BIZ, "PAY1")).resolves.toBe(true);
   });
 });

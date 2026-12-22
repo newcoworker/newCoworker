@@ -41,6 +41,7 @@ import {
 import {
   filterSquarePaymentsToCheckoutMatches,
   listSquarePaymentsNeedingBuyerContact,
+  markSquarePaymentBuyerContactAttempted,
   updateSquarePaymentBuyerContact,
   upsertSquarePayments,
   type SquareLedgerPayment
@@ -142,12 +143,16 @@ async function enrichBuyerContact(
  * budget (or a webhook wrote them) carry a customer id but no email or
  * phone, and the incremental window never revisits them. Bounded by
  * the same per-run cap, so a busy POS drains over successive hourly
- * runs. Best-effort: a failure here never fails the sync that already
- * listed payments; the next run retries the backlog.
+ * runs. A lookup that resolves to nothing stamps the row's attempt
+ * time, so it rotates behind never-attempted rows rather than heading
+ * the backlog every run and starving older rows. Best-effort: a
+ * failure here never fails the sync that already listed payments; the
+ * next run retries the backlog.
  */
 async function enrichBuyerContactBacklog(
   conn: SquareConnectionRow,
   budget: CustomerBudget,
+  now: Date,
   fetchImpl?: FetchImpl
 ): Promise<SquareConnectionRow> {
   let current = conn;
@@ -173,6 +178,12 @@ async function enrichBuyerContactBacklog(
       }
       if (contact.email || contact.phone) {
         await updateSquarePaymentBuyerContact(conn.business_id, row.squarePaymentId, contact);
+      } else {
+        await markSquarePaymentBuyerContactAttempted(
+          conn.business_id,
+          row.squarePaymentId,
+          now
+        );
       }
     }
   } catch (err) {
@@ -184,16 +195,23 @@ async function enrichBuyerContactBacklog(
   return current;
 }
 
+type MerchantSharing = "clear" | "ambiguous" | "check_failed";
+
 /**
- * True when another live business shares this merchant and location
+ * Whether another live business shares this merchant and location
  * cannot tell their sales apart: either this connection has no
  * location, or another live connection has no location or the same
  * one. Distinct non-empty locations separate cleanly because the
- * listing is scoped by location_id. A failed read answers true: when
- * in doubt, ingest only checkout-matched payments rather than risk
- * another tenant's revenue and buyer identity.
+ * listing is scoped by location_id. A failed read is its own answer,
+ * not "ambiguous": the run still ingests only checkout-matched
+ * payments (when in doubt, never risk another tenant's revenue and
+ * buyer identity), but it must not advance payments_synced_at or
+ * clear the error, or POS payments outside the one-day overlap would
+ * be skipped permanently once the check recovers.
  */
-async function sharedMerchantAmbiguous(conn: SquareConnectionRow): Promise<boolean> {
+async function sharedMerchantAmbiguous(
+  conn: SquareConnectionRow
+): Promise<MerchantSharing> {
   let rows: SquareConnectionRow[];
   try {
     rows = await listSquareConnectionsByMerchant(conn.merchant_id);
@@ -202,15 +220,17 @@ async function sharedMerchantAmbiguous(conn: SquareConnectionRow): Promise<boole
       businessId: conn.business_id,
       error: err instanceof Error ? err.message : String(err)
     });
-    return true;
+    return "check_failed";
   }
   const others = rows.filter(
     (row) =>
       row.business_id !== conn.business_id && row.is_active && row.accessToken.length > 0
   );
-  if (others.length === 0) return false;
-  if (!conn.locationId) return true;
-  return others.some((row) => !row.locationId || row.locationId === conn.locationId);
+  if (others.length === 0) return "clear";
+  if (!conn.locationId) return "ambiguous";
+  return others.some((row) => !row.locationId || row.locationId === conn.locationId)
+    ? "ambiguous"
+    : "clear";
 }
 
 /** Sync one connection. Never throws: the outcome is the report. */
@@ -233,7 +253,9 @@ export async function syncSquarePaymentsForConnection(
     cache: new Map<string, { email: string | null; phone: string | null }>()
   };
   try {
-    const ambiguousSharedMerchant = await sharedMerchantAmbiguous(conn);
+    const sharing = await sharedMerchantAmbiguous(conn);
+    const ambiguousSharedMerchant = sharing !== "clear";
+    const sharingCheckFailed = sharing === "check_failed";
     if (ambiguousSharedMerchant) {
       logger.warn(
         "square-payments-sync: shared merchant without location separation, " +
@@ -266,7 +288,18 @@ export async function syncSquarePaymentsForConnection(
       written += await upsertSquarePayments(conn.business_id, payments, undefined, now);
       cursor = result.cursor;
       if (!cursor) {
-        current = await enrichBuyerContactBacklog(current, budget, opts.fetchImpl);
+        current = await enrichBuyerContactBacklog(current, budget, now, opts.fetchImpl);
+        if (sharingCheckFailed) {
+          // Checkout-matched payments landed, but the sharing check
+          // never answered, so this listing may have skipped POS
+          // sales. synced_at stays put and the error stays recorded;
+          // the next run re-lists the same window.
+          await updateSquarePaymentsSyncState(conn.business_id, {
+            cursor: null,
+            error: SQUARE_SYNC_ERROR_FAILED
+          });
+          return { businessId: conn.business_id, outcome: "failed", payments: written };
+        }
         await updateSquarePaymentsSyncState(conn.business_id, {
           syncedAt: now.toISOString(),
           cursor: null,
@@ -275,13 +308,14 @@ export async function syncSquarePaymentsForConnection(
         return { businessId: conn.business_id, outcome: "synced", payments: written };
       }
     }
-    current = await enrichBuyerContactBacklog(current, budget, opts.fetchImpl);
+    current = await enrichBuyerContactBacklog(current, budget, now, opts.fetchImpl);
     // Page cap with more to list: persist the resume point. synced_at
     // stays put, so the listing this cursor belongs to is the one the
-    // next run finishes before any incremental window starts.
+    // next run finishes before any incremental window starts. A failed
+    // sharing check keeps its error recorded for the same reason.
     await updateSquarePaymentsSyncState(conn.business_id, {
       cursor: JSON.stringify({ cursor, beginTime }),
-      error: null
+      error: sharingCheckFailed ? SQUARE_SYNC_ERROR_FAILED : null
     });
     return { businessId: conn.business_id, outcome: "partial", payments: written };
   } catch (err) {

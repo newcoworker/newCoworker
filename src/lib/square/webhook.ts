@@ -48,10 +48,12 @@ function liveConnections(rows: LiveConnection[]): LiveConnection[] {
  * Businesses a payment event with no checkout row belongs to. A sole
  * live connection owns it when the location agrees (or it has none
  * recorded). On a shared merchant, a location_id matching exactly one
- * live connection attributes it; failing that, the businesses already
- * holding a ledger row for the payment (usually one) get the update.
- * Empty when nothing attributes it: skip rather than leak across
- * tenants.
+ * live connection attributes it, but only when every live connection
+ * has a location recorded: a locationless sibling can see every
+ * location, so the match proves nothing while one exists. Failing
+ * that, the businesses already holding a ledger row for the payment
+ * (usually one) get the update. Empty when nothing attributes it:
+ * skip rather than leak across tenants.
  */
 async function ledgerPaymentOwners(
   merchantId: string,
@@ -65,7 +67,7 @@ async function ledgerPaymentOwners(
     }
     return [];
   }
-  if (payment.locationId) {
+  if (payment.locationId && live.every((row) => row.locationId)) {
     const byLocation = live.filter((row) => row.locationId === payment.locationId);
     if (byLocation.length === 1) return [byLocation[0].business_id];
   }
@@ -118,9 +120,14 @@ async function recordLedgerRefund(
       return true;
     }
     if (live.length === 1) {
-      const { payment } = await getSquarePayment(live[0], paymentId);
-      if (payment) {
-        await upsertSquarePayments(live[0].business_id, [
+      const only = live[0];
+      const { payment } = await getSquarePayment(only, paymentId);
+      // Same location guard as the payment event: the upsert inserts
+      // missing rows, so a refund at another location must not insert
+      // that sale (and its buyer identity) after the payment event
+      // was rejected for the same mismatch.
+      if (payment && (!only.locationId || payment.locationId === only.locationId)) {
+        await upsertSquarePayments(only.business_id, [
           { ...payment, buyerPhone: null }
         ]);
       }
