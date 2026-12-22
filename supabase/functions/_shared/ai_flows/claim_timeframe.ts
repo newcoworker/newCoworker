@@ -8,7 +8,12 @@
  * and webhook share one definition of the cap.
  */
 import { bareApprovalDigit } from "./owner_approval_reply.ts";
-import { normalizeLeadName } from "./offer_identity.ts";
+import {
+  collapseOfferCandidates,
+  matchOfferByLeadName,
+  normalizeLeadName,
+  type OfferCandidate
+} from "./offer_identity.ts";
 
 /** Cap the comma'd free text so a reply can't bloat the owner's notice. */
 export const MAX_CLAIM_TIMEFRAME_LEN = 120;
@@ -68,6 +73,61 @@ export function parseClaimWithTimeframe(
   const m = /^(\d{1,2})\s*,\s*(\S.*)$/.exec(normalizeOfferReply(body));
   if (!m) return null;
   return { digit: m[1], timeframe: m[2].trim().slice(0, MAX_CLAIM_TIMEFRAME_LEN) };
+}
+
+/**
+ * Parse the REVERSED named reply shape, "<name>, <digit>" (also "<name>,<digit>"
+ * and "<name> <digit>"), e.g. "Carlos, 1" to claim Carlos and "Carlos, 2" to
+ * pass on him. Teammates on Amy Laidlaw's account texted exactly this ("Carlos,
+ * 1", "Orbie, 1", "Glenn, 1"); digit-first parsing missed it, the reply fell
+ * through to the team-member gate, was stored silent, and the lead was
+ * re-offered. The digit-first form ("1, Carlos") keeps working unchanged.
+ *
+ * Deliberately narrow, because this shape collides with ordinary text
+ * ("Table 2"): only the claim digit "1" and the pass digit "2" parse, never
+ * "86" or any other digit; the name must start with a letter and carry no
+ * digits; a digit-first body returns null so the two parsers never both claim
+ * one reply. Copy wrapping is stripped first, so "*Carlos, 1*" parses, and a
+ * trailing "." or "!" is tolerated. Parsing alone never acts on anything: the
+ * caller must still match the name against the sender's own live candidates
+ * (see resolveNameFirstOfferReply) before treating it as an offer reply.
+ */
+export function parseNameThenDigitOfferReply(
+  body: string
+): { digit: string; name: string } | null {
+  const text = normalizeOfferReply(body).replace(/[.!]+$/, "").trim();
+  // Name words start with a letter and may carry apostrophes, hyphens, and
+  // periods ("Mary-Jane", "O'Brien", "J. Smith"); the separator is a comma
+  // with optional surrounding space, or plain whitespace.
+  const m =
+    /^(\p{L}[\p{L}'\u2019.-]*(?:\s+\p{L}[\p{L}'\u2019.-]*)*)(?:\s*,\s*|\s+)([12])$/u.exec(text);
+  if (!m) return null;
+  const name = m[1].trim();
+  if (name.length > MAX_CLAIM_TIMEFRAME_LEN) return null;
+  return { digit: m[2], name };
+}
+
+/**
+ * Decide whether a reversed "<name>, <digit>" reply may enter the digit-first
+ * comma branch, by matching the name against THIS sender's live candidates
+ * (offers, unowned alerts, booking claims, already collapsed by the caller or
+ * collapsed here). Only a match ("one") or a genuine ambiguity ("ambiguous",
+ * which the comma branch answers with the same "Which one?" ask-back as
+ * "1, <name>") is fed through as { digit, timeframe: name }, so "Carlos, 1"
+ * behaves exactly like "1, Carlos" and "Carlos, 2" exactly like "2, Carlos".
+ *
+ * No match, or no live candidates at all, returns null and changes nothing:
+ * the reply keeps today's path with no new ask-back. That live-candidate
+ * match is the false-positive guard; a customer texting "Table 2" or a
+ * teammate naming a lead they do not hold ("Zelda, 1") claims nothing.
+ */
+export function resolveNameFirstOfferReply(
+  parsed: { digit: string; name: string },
+  candidates: readonly OfferCandidate[]
+): { digit: string; timeframe: string } | null {
+  const match = matchOfferByLeadName(collapseOfferCandidates(candidates), parsed.name);
+  if (match.kind === "none") return null;
+  return { digit: parsed.digit, timeframe: parsed.name };
 }
 
 /** parseEtaMinutes never returns more than 30 days (mirrors MAX_WAIT_MINUTES). */

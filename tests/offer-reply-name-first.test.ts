@@ -1,0 +1,292 @@
+/**
+ * Reversed named offer replies: "Carlos, 1" as well as "1, Carlos".
+ *
+ * Amy Laidlaw teammates texted "Carlos, 1" / "Orbie, 1" / "Glenn, 1" to claim
+ * leads. Digit-first parsing missed the shape, the reply fell through to the
+ * team-member gate, was stored silent, and the lead was re-offered.
+ *
+ * Levels tested here, honestly: the pure parser and the pure resolve helper
+ * (name matched against the sender's live candidates) are unit tested, which
+ * is where the claim/pass/no-op decision is made. The telnyx-sms-inbound
+ * webhook itself is Deno and outside vitest coverage, so its wiring is
+ * source-pinned at the bottom, the same pattern as
+ * sms-inbound-offer-reply-normalize.test.ts. Once the helper feeds
+ * { digit, timeframe: name } into the existing comma branch, claiming,
+ * passing, and the "Which one?" ask-back are the digit-first code paths,
+ * already covered by the offer-identity and timeframe suites.
+ */
+import { readFileSync } from "node:fs";
+import { describe, expect, it } from "vitest";
+import {
+  parseClaimWithTimeframe,
+  parseNameThenDigitOfferReply,
+  resolveNameFirstOfferReply
+} from "../supabase/functions/_shared/ai_flows/claim_timeframe";
+import {
+  ambiguousClaimText,
+  matchOfferByLeadName,
+  type OfferCandidate
+} from "../supabase/functions/_shared/ai_flows/offer_identity";
+
+describe("parseNameThenDigitOfferReply accepts the reversed forms", () => {
+  it("parses '<name>, <digit>', '<name>,<digit>', and '<name> <digit>'", () => {
+    expect(parseNameThenDigitOfferReply("Carlos, 1")).toEqual({ digit: "1", name: "Carlos" });
+    expect(parseNameThenDigitOfferReply("Carlos,1")).toEqual({ digit: "1", name: "Carlos" });
+    expect(parseNameThenDigitOfferReply("Carlos 1")).toEqual({ digit: "1", name: "Carlos" });
+    expect(parseNameThenDigitOfferReply("Orbie, 1")).toEqual({ digit: "1", name: "Orbie" });
+    expect(parseNameThenDigitOfferReply("Glenn, 1")).toEqual({ digit: "1", name: "Glenn" });
+  });
+
+  it("parses the pass digit in every separator form", () => {
+    expect(parseNameThenDigitOfferReply("Carlos, 2")).toEqual({ digit: "2", name: "Carlos" });
+    expect(parseNameThenDigitOfferReply("Carlos,2")).toEqual({ digit: "2", name: "Carlos" });
+    expect(parseNameThenDigitOfferReply("Carlos 2")).toEqual({ digit: "2", name: "Carlos" });
+  });
+
+  it("is case-insensitive and tolerates space before the comma", () => {
+    expect(parseNameThenDigitOfferReply("CARLOS , 1")).toEqual({ digit: "1", name: "CARLOS" });
+    expect(parseNameThenDigitOfferReply("carlos, 1")).toEqual({ digit: "1", name: "carlos" });
+    expect(parseNameThenDigitOfferReply("  Carlos ,  1  ")).toEqual({
+      digit: "1",
+      name: "Carlos"
+    });
+  });
+
+  it("strips copy wrapping, so starred and quoted replies parse", () => {
+    expect(parseNameThenDigitOfferReply("*Carlos, 1*")).toEqual({ digit: "1", name: "Carlos" });
+    expect(parseNameThenDigitOfferReply('"Carlos, 1"')).toEqual({ digit: "1", name: "Carlos" });
+  });
+
+  it("tolerates a trailing period or exclamation mark", () => {
+    expect(parseNameThenDigitOfferReply("Carlos, 1.")).toEqual({ digit: "1", name: "Carlos" });
+    expect(parseNameThenDigitOfferReply("Carlos, 1!")).toEqual({ digit: "1", name: "Carlos" });
+    expect(parseNameThenDigitOfferReply("Carlos 2!")).toEqual({ digit: "2", name: "Carlos" });
+  });
+
+  it("keeps multi-word, hyphenated, apostrophe, and accented names whole", () => {
+    expect(parseNameThenDigitOfferReply("Carlos Othon, 1")).toEqual({
+      digit: "1",
+      name: "Carlos Othon"
+    });
+    expect(parseNameThenDigitOfferReply("Carlos Othon 1")).toEqual({
+      digit: "1",
+      name: "Carlos Othon"
+    });
+    expect(parseNameThenDigitOfferReply("Mary-Jane, 1")).toEqual({
+      digit: "1",
+      name: "Mary-Jane"
+    });
+    expect(parseNameThenDigitOfferReply("O'Brien, 2")).toEqual({ digit: "2", name: "O'Brien" });
+    expect(parseNameThenDigitOfferReply("Mu\u00f1oz, 1")).toEqual({
+      digit: "1",
+      name: "Mu\u00f1oz"
+    });
+  });
+
+  it("parses ordinary text that merely ends in 1 or 2 (the live match is the guard)", () => {
+    // "Table 2" must parse here and be stopped later by having no matching
+    // live candidate, never by guessing at the parser level.
+    expect(parseNameThenDigitOfferReply("Table 2")).toEqual({ digit: "2", name: "Table" });
+  });
+});
+
+describe("parseNameThenDigitOfferReply rejects everything else", () => {
+  it("returns null for digit-first replies, bare digits, and 86", () => {
+    for (const body of ["1, Carlos", "1,Carlos", "1 Carlos", "1", "2", "86", "86, note"]) {
+      expect(parseNameThenDigitOfferReply(body), body).toBeNull();
+    }
+  });
+
+  it("returns null for the digit-first ETA and pass-reason forms", () => {
+    expect(parseNameThenDigitOfferReply("1, 20 min")).toBeNull();
+    expect(parseNameThenDigitOfferReply("2, out of town")).toBeNull();
+  });
+
+  it("returns null when the trailing digit is not the claim or pass digit", () => {
+    for (const body of ["Carlos, 86", "Carlos, 3", "Carlos, 12", "Carlos 12", "Carlos, 0"]) {
+      expect(parseNameThenDigitOfferReply(body), body).toBeNull();
+    }
+  });
+
+  it("returns null for a name with no digit, an empty body, or trailing words", () => {
+    for (const body of ["Carlos", "", "   ", "Carlos,", "Carlos, 1 please", "Carlos,, 1"]) {
+      expect(parseNameThenDigitOfferReply(body), body).toBeNull();
+    }
+  });
+
+  it("returns null when the name carries digits or does not start with a letter", () => {
+    for (const body of ["Carlos2, 1", ", 1", "-Carlos, 1", "Carlos - 1"]) {
+      expect(parseNameThenDigitOfferReply(body), body).toBeNull();
+    }
+  });
+
+  it("returns null for an overlong name instead of matching on a paragraph", () => {
+    expect(parseNameThenDigitOfferReply(`${"a".repeat(121)}, 1`)).toBeNull();
+  });
+});
+
+describe("parseClaimWithTimeframe is unchanged by the reversed form", () => {
+  it("still parses digit-first and still misses name-first", () => {
+    expect(parseClaimWithTimeframe("1, Carlos")).toEqual({ digit: "1", timeframe: "Carlos" });
+    expect(parseClaimWithTimeframe("1,Carlos")).toEqual({ digit: "1", timeframe: "Carlos" });
+    expect(parseClaimWithTimeframe("1, 20 min")).toEqual({ digit: "1", timeframe: "20 min" });
+    expect(parseClaimWithTimeframe("2, out of town")).toEqual({
+      digit: "2",
+      timeframe: "out of town"
+    });
+    expect(parseClaimWithTimeframe("86, note")).toEqual({ digit: "86", timeframe: "note" });
+    expect(parseClaimWithTimeframe("Carlos, 1")).toBeNull();
+    expect(parseClaimWithTimeframe("1")).toBeNull();
+    expect(parseClaimWithTimeframe("2")).toBeNull();
+    expect(parseClaimWithTimeframe("86")).toBeNull();
+  });
+});
+
+const carlosOffer: OfferCandidate = {
+  runId: "run-carlos",
+  leadLabel: "Carlos Othon",
+  leadPhone: "+15551230001"
+};
+const glennOffer: OfferCandidate = {
+  runId: "run-glenn",
+  leadLabel: "Glenn Parker",
+  leadPhone: "+15551230002"
+};
+
+function resolve(body: string, candidates: readonly OfferCandidate[]) {
+  const parsed = parseNameThenDigitOfferReply(body);
+  if (!parsed) return null;
+  return resolveNameFirstOfferReply(parsed, candidates);
+}
+
+describe("resolveNameFirstOfferReply guards on the sender's live candidates", () => {
+  it("feeds a matched claim into the comma branch exactly like '1, Carlos'", () => {
+    expect(resolve("Carlos, 1", [carlosOffer, glennOffer])).toEqual({
+      digit: "1",
+      timeframe: "Carlos"
+    });
+    expect(resolve("CARLOS , 1", [carlosOffer])).toEqual({ digit: "1", timeframe: "CARLOS" });
+    expect(resolve("*Carlos, 1*", [carlosOffer])).toEqual({ digit: "1", timeframe: "Carlos" });
+    // The digit-first regression: same candidates, same comma-branch input.
+    expect(parseClaimWithTimeframe("1, Carlos")).toEqual({ digit: "1", timeframe: "Carlos" });
+  });
+
+  it("feeds a matched pass exactly like '2, Carlos'", () => {
+    expect(resolve("Carlos, 2", [carlosOffer, glennOffer])).toEqual({
+      digit: "2",
+      timeframe: "Carlos"
+    });
+    expect(parseClaimWithTimeframe("2, Carlos")).toEqual({ digit: "2", timeframe: "Carlos" });
+  });
+
+  it("matches alert and booking candidates, not only offer runs", () => {
+    const alert: OfferCandidate = {
+      runId: "alert:alert-1",
+      leadLabel: "Carlos Othon",
+      leadPhone: "+15551230001"
+    };
+    const booking: OfferCandidate = {
+      runId: "booking:offer-1",
+      leadLabel: "Carlos Othon",
+      leadPhone: ""
+    };
+    expect(resolve("Carlos, 1", [alert])).toEqual({ digit: "1", timeframe: "Carlos" });
+    expect(resolve("Carlos, 1", [booking])).toEqual({ digit: "1", timeframe: "Carlos" });
+  });
+
+  it("claims nothing and asks nothing back when the name matches no live candidate", () => {
+    // Null here means claimTf stays null in the webhook: today's path, no
+    // claim, and no new ask-back text.
+    expect(resolve("Zelda, 1", [carlosOffer, glennOffer])).toBeNull();
+    expect(resolve("Zelda, 2", [carlosOffer, glennOffer])).toBeNull();
+  });
+
+  it("changes nothing for a sender with no live offers, customer text included", () => {
+    expect(resolve("Carlos, 1", [])).toBeNull();
+    expect(resolve("Table 2", [])).toBeNull();
+    expect(resolve("Table 2", [carlosOffer])).toBeNull();
+  });
+
+  it("feeds an ambiguous name through so the comma branch asks 'Which one?'", () => {
+    const otherCarlos: OfferCandidate = {
+      runId: "run-carlos-2",
+      leadLabel: "Carlos Reyes",
+      leadPhone: "+15551230003"
+    };
+    const candidates = [carlosOffer, otherCarlos];
+    expect(resolve("Carlos, 1", candidates)).toEqual({ digit: "1", timeframe: "Carlos" });
+    const match = matchOfferByLeadName(candidates, "Carlos");
+    expect(match.kind).toBe("ambiguous");
+    if (match.kind === "ambiguous") {
+      expect(ambiguousClaimText(match.labels)).toContain("Which one?");
+      expect(ambiguousClaimText(match.labels)).toContain("Carlos Othon");
+      expect(ambiguousClaimText(match.labels)).toContain("Carlos Reyes");
+    }
+  });
+
+  it("matches case- and accent-insensitively, like the digit-first path", () => {
+    const sofia: OfferCandidate = {
+      runId: "run-sofia",
+      leadLabel: "Sof\u00eda Mu\u00f1oz",
+      leadPhone: "+15551230004"
+    };
+    expect(resolve("Sofia, 1", [sofia])).toEqual({ digit: "1", timeframe: "Sofia" });
+    expect(resolve("Munoz, 1", [sofia])).toEqual({ digit: "1", timeframe: "Munoz" });
+  });
+
+  it("does not let a same-phone alert twin make the match ambiguous or unmatched", () => {
+    const alertTwin: OfferCandidate = {
+      runId: "alert:alert-1",
+      leadLabel: "Carlos Othon",
+      leadPhone: "+15551230001"
+    };
+    expect(resolve("Carlos, 1", [carlosOffer, alertTwin])).toEqual({
+      digit: "1",
+      timeframe: "Carlos"
+    });
+  });
+});
+
+describe("telnyx-sms-inbound wiring (source pins)", () => {
+  const webhook = readFileSync("supabase/functions/telnyx-sms-inbound/index.ts", "utf8");
+
+  it("imports the reversed parser and resolver from claim_timeframe", () => {
+    expect(webhook).toContain("parseNameThenDigitOfferReply");
+    expect(webhook).toContain("resolveNameFirstOfferReply");
+  });
+
+  it("only resolves the reversed form when digit-first parsing missed", () => {
+    expect(webhook).toContain("let claimTf = parseClaimWithTimeframe(replyBody)");
+    expect(webhook).toContain("const nameFirst = parseNameThenDigitOfferReply(replyBody)");
+    const reversedAt = webhook.indexOf("const nameFirst = parseNameThenDigitOfferReply(replyBody)");
+    const commaBranchAt = webhook.indexOf('if (claimTf && claimTf.digit !== "86")');
+    expect(reversedAt).toBeGreaterThan(-1);
+    expect(commaBranchAt).toBeGreaterThan(reversedAt);
+  });
+
+  it("resolves against offers, unowned alerts, and booking claims for this sender", () => {
+    const reversedAt = webhook.indexOf("const nameFirst = parseNameThenDigitOfferReply(replyBody)");
+    const commaBranchAt = webhook.indexOf('if (claimTf && claimTf.digit !== "86")');
+    const block = webhook.slice(reversedAt, commaBranchAt);
+    expect(block).toContain("findLiveOfferRunsFor(supabase, businessId, from)");
+    expect(block).toContain("findLiveUnownedAlertsFor(");
+    expect(block).toContain("findLiveBookingClaimsFor(");
+    expect(block).toContain("collapseOfferCandidates([");
+    expect(block).toContain("ALERT_CANDIDATE_PREFIX");
+    expect(block).toContain("BOOKING_CANDIDATE_PREFIX");
+    expect(block).toContain("claimTf = resolveNameFirstOfferReply(nameFirst, combined)");
+  });
+
+  it("never feeds the comma branch without the live-candidate match", () => {
+    // The only assignment from the reversed form goes through the resolver;
+    // there is no direct { digit, timeframe: name } shortcut in the webhook.
+    expect(webhook).not.toContain("timeframe: nameFirst.name");
+    expect(webhook).not.toContain("claimTf = { digit: nameFirst.digit");
+  });
+
+  it("leaves the bare-digit gates reading the normalized body, unchanged", () => {
+    expect(webhook).toContain('const bareClaim = offerReplyBody === "1"');
+    expect(webhook).toContain('const barePass = offerReplyBody === "2"');
+    expect(webhook).toContain('if (offerReplyBody === "86"');
+  });
+});

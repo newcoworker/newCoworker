@@ -69,7 +69,9 @@ import { resolveFromMatchesRefValues } from "../_shared/ai_flows/contact_ref.ts"
 import {
   looksLikeTimeframe,
   normalizeOfferReply,
-  parseClaimWithTimeframe
+  parseClaimWithTimeframe,
+  parseNameThenDigitOfferReply,
+  resolveNameFirstOfferReply
 } from "../_shared/ai_flows/claim_timeframe.ts";
 import {
   ambiguousClaimText,
@@ -4804,8 +4806,10 @@ serve(async (req: Request) => {
       const offerReplyBody = normalizeOfferReply(replyBody);
       // Comma'd offer reply: "<n>, <text>", "1, <eta>" (claim + when they'll
       // reach out), "2, <reason>" (pass + why), "86, <note>". The comma is the
-      // signal that free text annotates the digit.
-      const claimTf = parseClaimWithTimeframe(replyBody);
+      // signal that free text annotates the digit. `let`, not `const`: the
+      // reversed "<name>, <digit>" form below may fill this in once the name
+      // is matched against the sender's own live candidates.
+      let claimTf = parseClaimWithTimeframe(replyBody);
 
       // "F" / "Needs Follow Up" / "<name>, F" from a teammate: mark a lead for
       // the AI follow-up cadence. Checked BEFORE the offer digits because it is
@@ -4875,6 +4879,55 @@ serve(async (req: Request) => {
         if (handled) return handled;
         // No claimed lead for this teammate, fall through to the normal path
         // so a stray "86" is still handled like any other inbound text.
+      }
+
+      // Reversed named reply: "<name>, <digit>" ("Carlos, 1" claims Carlos,
+      // "Carlos, 2" passes on him). Teammates text this order even though the
+      // offer copy teaches "1, <name>"; digit-first parsing missed it and the
+      // reply fell through to the team-member gate, stored silent, while the
+      // lead was re-offered. The shape alone proves nothing ("Table 2"), so
+      // it only becomes a comma'd reply when the name matches one of THIS
+      // sender's live candidates, resolved exactly as the digit-first named
+      // path below resolves them (offers + unowned alerts + booking claims,
+      // collapsed). A match or a genuine ambiguity feeds { digit, timeframe:
+      // name } into that same branch, so behavior is identical to
+      // "1, Carlos" / "2, Carlos", including the "Which one?" ask-back. No
+      // match, or no live candidates, leaves claimTf null and the reply on
+      // today's path, with no new ask-back. Checked here, after the
+      // follow-up, warm-call, and 86 handlers, so the candidate lookups only
+      // run for a reply nothing earlier consumed; the comma branch then
+      // re-resolves its own candidates as it always has.
+      if (!claimTf) {
+        const nameFirst = parseNameThenDigitOfferReply(replyBody);
+        if (nameFirst) {
+          const liveOffers = await findLiveOfferRunsFor(supabase, businessId, from);
+          const alertCands = await findLiveUnownedAlertsFor(
+            supabase,
+            businessId,
+            from,
+            new Date().toISOString()
+          );
+          const bookingCands = await findLiveBookingClaimsFor(
+            supabase,
+            businessId,
+            from,
+            new Date().toISOString()
+          );
+          const combined: OfferCandidate[] = collapseOfferCandidates([
+            ...liveOffers.map((o) => o.candidate),
+            ...alertCands.map((a) => ({
+              runId: `${ALERT_CANDIDATE_PREFIX}${a.alertId}`,
+              leadLabel: a.leadLabel ?? "",
+              leadPhone: a.leadE164
+            })),
+            ...bookingCands.map((b) => ({
+              runId: `${BOOKING_CANDIDATE_PREFIX}${b.offerId}`,
+              leadLabel: b.attendeeName || b.summary || "",
+              leadPhone: ""
+            }))
+          ]);
+          claimTf = resolveNameFirstOfferReply(nameFirst, combined);
+        }
       }
 
       // Comma'd reply ("<n>, <text>", n != 86): try a LIVE claim first ("1" is
