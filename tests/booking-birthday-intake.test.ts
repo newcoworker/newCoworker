@@ -159,3 +159,16 @@ describe("saveBookingBirthday", () => {
     expect(defaultClientSpy).toHaveBeenCalledTimes(1);
   });
 });
+
+describe("saveBookingBirthday non-Error failures", () => {
+  it("swallows a non-Error throw from the client", async () => {
+    const db = {
+      from: () => {
+        throw "client exploded";
+      }
+    } as never;
+    expect(await saveBookingBirthday(BIZ, PHONE, [question()], { q1: "1990-03-05" }, db)).toBe(
+      false
+    );
+  });
+});
