@@ -99,6 +99,7 @@ export const SWEEP_EXPECTATIONS: Record<
   "portal-drift-sweep": { maxGapMinutes: 1500, schedule: "25 13 * * *" },
   // Hourly.
   "aiflow-library-refresh": { maxGapMinutes: 150, schedule: "7 * * * *" },
+  "square-payments-sync": { maxGapMinutes: 150, schedule: "17 * * * *" },
   // Daily.
   "abandoned-signup-sweep": { maxGapMinutes: 1500, schedule: "23 5 * * *" },
   "analytics-snapshot-sweep": { maxGapMinutes: 1500, schedule: "50 2 * * *" },

@@ -55,7 +55,7 @@ type BookingAnalyticsRow = {
   payment_status: string | null;
 };
 
-type BookingContactRow = {
+export type BookingContactRow = {
   customer_e164: string;
   alias_e164s: string[] | null;
   email: string | null;
@@ -173,14 +173,16 @@ function breakdown(
 }
 
 /** Phone from a `phone:` attendee key, else null. */
-function bookingAttendeePhone(row: BookingAnalyticsRow): string | null {
+export function bookingAttendeePhone(row: Pick<BookingAnalyticsRow, "attendee_key">): string | null {
   return row.attendee_key.startsWith("phone:")
     ? row.attendee_key.slice("phone:".length)
     : null;
 }
 
 /** Email from the stamp or an `email:` attendee key, lowercased. */
-function bookingAttendeeEmail(row: BookingAnalyticsRow): string | null {
+export function bookingAttendeeEmail(
+  row: Pick<BookingAnalyticsRow, "attendee_key" | "attendee_email">
+): string | null {
   const stamped = row.attendee_email?.trim().toLowerCase();
   if (stamped) return stamped;
   return row.attendee_key.startsWith("email:")
@@ -630,7 +632,7 @@ function inListBatches(values: string[]): string[][] {
  * PostgREST characters in an address never break the filter grammar.
  * Batches merge by customer_e164, capped at the scan limit.
  */
-async function fetchBookingContacts(
+export async function fetchBookingContacts(
   db: SupabaseClient,
   businessId: string,
   phones: string[],

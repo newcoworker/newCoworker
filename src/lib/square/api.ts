@@ -22,12 +22,16 @@ import {
   parseCreatedCustomerId,
   parseMerchantName,
   parsePaymentLink,
+  parseSquareCustomerContact,
+  parseSquarePayment,
+  parseSquarePaymentsList,
   parseSquareLocations,
   paymentLinkBody,
   pickActiveLocation,
   squareCurrency,
   type SquareCatalogVariation,
-  type SquareLocation
+  type SquareLocation,
+  type SquarePaymentRecord
 } from "@/lib/square/payloads";
 import type { SquareConnectionRow } from "@/lib/db/square-connections";
 import {
@@ -291,4 +295,62 @@ export async function refundSquarePayment(
     },
     fetchImpl
   );
+}
+
+/**
+ * One page of GET /v2/payments (every payment on the merchant account,
+ * POS included; needs PAYMENTS_READ). The caller threads `conn` through
+ * pages like listSquareCatalog, so a refresh happens at most once.
+ */
+export async function listSquarePaymentsPage(
+  conn: SquareConnectionRow,
+  input: { beginTime: string; cursor: string | null },
+  fetchImpl?: FetchImpl
+): Promise<{ payments: SquarePaymentRecord[]; cursor: string | null; conn: SquareConnectionRow }> {
+  const params = new URLSearchParams({
+    begin_time: input.beginTime,
+    sort_order: "ASC",
+    limit: "100"
+  });
+  if (input.cursor) params.set("cursor", input.cursor);
+  const authorized = await squareAuthorized(
+    conn,
+    { method: "GET", path: `/v2/payments?${params.toString()}` },
+    fetchImpl
+  );
+  const parsed = parseSquarePaymentsList(authorized.body);
+  return { payments: parsed.payments, cursor: parsed.cursor, conn: authorized.conn };
+}
+
+/** One payment by id (refund webhooks carry only the refund, not totals). */
+export async function getSquarePayment(
+  conn: SquareConnectionRow,
+  paymentId: string,
+  fetchImpl?: FetchImpl
+): Promise<{ payment: SquarePaymentRecord | null; conn: SquareConnectionRow }> {
+  const authorized = await squareAuthorized(
+    conn,
+    { method: "GET", path: `/v2/payments/${encodeURIComponent(paymentId)}` },
+    fetchImpl
+  );
+  const body = authorized.body as { payment?: unknown } | null;
+  return { payment: parseSquarePayment(body?.payment), conn: authorized.conn };
+}
+
+/** A Square customer's email/phone for POS attribution (CUSTOMERS_READ). */
+export async function getSquareCustomerContact(
+  conn: SquareConnectionRow,
+  customerId: string,
+  fetchImpl?: FetchImpl
+): Promise<{
+  email: string | null;
+  phone: string | null;
+  conn: SquareConnectionRow;
+}> {
+  const authorized = await squareAuthorized(
+    conn,
+    { method: "GET", path: `/v2/customers/${encodeURIComponent(customerId)}` },
+    fetchImpl
+  );
+  return { ...parseSquareCustomerContact(authorized.body), conn: authorized.conn };
 }

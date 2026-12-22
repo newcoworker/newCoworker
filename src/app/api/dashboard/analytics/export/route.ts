@@ -1,7 +1,7 @@
 /**
  * Analytics CSV export (BizBlasts ExportService analog).
  *
- * GET /api/dashboard/analytics/export?businessId=<uuid>&kind=daily|flows|links|link_clicks|bookings|booking_links|promo_tags
+ * GET /api/dashboard/analytics/export?businessId=<uuid>&kind=daily|flows|links|link_clicks|bookings|booking_links|promo_tags|revenue
  *   → text/csv attachment
  *
  * `daily`, the 30-day volume series (date, calls, texts, voice minutes)
@@ -11,6 +11,8 @@
  *
  * Auth mirrors the analytics page: any dashboard role on the business
  * (view_dashboard), admins bypass; tier-gated like the page itself.
+ * `revenue` is money, so it takes the owner-only manage_billing role,
+ * matching the owner-only revenue card.
  */
 
 import { z } from "zod";
@@ -31,16 +33,27 @@ import {
   flowFunnelsCsv,
   promoTagsCsv,
   smsLinkClicksCsv,
-  smsLinksCsv
+  smsLinksCsv,
+  squareRevenueCsv
 } from "@/lib/analytics/export";
 import { getBookingAnalytics } from "@/lib/analytics/booking-analytics";
+import { getSquareRevenueOverview } from "@/lib/analytics/square-revenue";
 
 export const dynamic = "force-dynamic";
 
 const querySchema = z.object({
   businessId: z.string().uuid(),
   kind: z
-    .enum(["daily", "flows", "links", "link_clicks", "bookings", "booking_links", "promo_tags"])
+    .enum([
+      "daily",
+      "flows",
+      "links",
+      "link_clicks",
+      "bookings",
+      "booking_links",
+      "promo_tags",
+      "revenue"
+    ])
     .default("daily"),
   flowId: z.string().uuid().optional()
 });
@@ -61,7 +74,9 @@ export async function GET(request: Request) {
     }
     const { businessId, kind } = parsed.data;
     const flowId = parsed.data.flowId;
-    if (!user.isAdmin) await requireBusinessRole(businessId, "view_dashboard");
+    if (!user.isAdmin) {
+      await requireBusinessRole(businessId, kind === "revenue" ? "manage_billing" : "view_dashboard");
+    }
 
     const db = await createSupabaseServiceClient();
     const { data: business, error } = await db
@@ -119,6 +134,10 @@ export async function GET(request: Request) {
         clipped
       );
       filename = flowId ? `link-clicks-30d-flow-${flowId.slice(0, 8)}.csv` : "link-clicks-30d.csv";
+    } else if (kind === "revenue") {
+      const view = await getSquareRevenueOverview(businessId, { client: db, now });
+      csv = squareRevenueCsv(view);
+      filename = "square-revenue-30d.csv";
     } else if (kind === "bookings" || kind === "booking_links" || kind === "promo_tags") {
       const view = await getBookingAnalytics(businessId, { client: db, now });
       csv =

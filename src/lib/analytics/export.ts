@@ -7,6 +7,7 @@ import { serializeCsv } from "@/lib/csv/csv";
 import type { DailyUsagePoint } from "@/lib/analytics/dashboard-analytics";
 import type { FlowFunnelRow } from "@/lib/analytics/flow-funnels";
 import type { BookingAnalyticsOverview } from "@/lib/analytics/booking-analytics";
+import type { SquareRevenueOverview } from "@/lib/analytics/square-revenue";
 
 /**
  * Trailing note row appended when a scan cap truncated the source data, so
@@ -162,6 +163,52 @@ export function promoTagsCsv(view: BookingAnalyticsOverview): string {
       r.distinctContacts,
       r.purchases
     ]),
+    ...(view.clipped ? [[CLIPPED_NOTE]] : [])
+  ]);
+}
+
+/**
+ * Square revenue to CSV: per-currency totals with the online / in-person
+ * / deposit split, then campaign-ref and contact-tag attribution.
+ * Amounts are integer cents, as stored, so a spreadsheet sums exactly.
+ * A null view (no Square connection, no payments) exports headers only.
+ */
+export function squareRevenueCsv(view: SquareRevenueOverview | null): string {
+  const header = [
+    "section",
+    "label",
+    "currency",
+    "payments",
+    "gross_cents",
+    "refunded_cents",
+    "net_cents"
+  ];
+  if (!view) return serializeCsv([header]);
+  const row = (
+    section: string,
+    label: string,
+    currency: string,
+    totals: { payments: number; grossCents: number; refundedCents: number; netCents: number }
+  ) => [
+    section,
+    label,
+    currency,
+    totals.payments,
+    totals.grossCents,
+    totals.refundedCents,
+    totals.netCents
+  ];
+  return serializeCsv([
+    header,
+    ...view.currencies.flatMap((totals) => [
+      row("total", "All Square payments", totals.currency, totals),
+      row("channel", "Online booking checkout", totals.currency, totals.online),
+      row("channel", "In-person / POS", totals.currency, totals.inPerson),
+      row("channel", "Deposits (online, subset)", totals.currency, totals.deposits)
+    ]),
+    ...view.byRef.map((r) => row("campaign_ref", r.label, r.currency, r)),
+    ...view.byTag.map((r) => row("contact_tag", r.label, r.currency, r)),
+    ...view.unattributed.map((r) => row("unattributed", r.label, r.currency, r)),
     ...(view.clipped ? [[CLIPPED_NOTE]] : [])
   ]);
 }
