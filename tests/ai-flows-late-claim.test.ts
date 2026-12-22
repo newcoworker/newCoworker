@@ -1768,6 +1768,35 @@ describe("matchLateClaimReply, reversed matchedRunIds constraint", () => {
     expect(r.match.namedLabel).toBe("Mary-Jane Smith");
   });
 
+  it("resolves directly when matched ids span two leads, never flattened-exact", () => {
+    // Both leads were whole-word matched live; rematching "Mary-Jane"
+    // through the flattening matcher would exact-hit "Mary Jane" and claim
+    // her outright instead of asking which lead was meant.
+    const r = resolve([maryJane(), maryJaneSmith()], {
+      timeframe: "Mary-Jane",
+      matchedRunIds: ["run-mary-jane-smith", "run-mary-jane"]
+    });
+    expect(r.outcome).toBe("ambiguous");
+    if (r.outcome !== "ambiguous") return;
+    expect(r.labels).toEqual(expect.arrayContaining(["Mary Jane", "Mary-Jane Smith"]));
+  });
+
+  it("direct match with no label on file names the typed text", () => {
+    const unlabeled = row({
+      id: "run-unlabeled",
+      status: "done",
+      routing: { tried: [JASON], offered_log: [JASON], step_index: 5 },
+      vars: {}
+    });
+    const r = resolve([unlabeled], {
+      timeframe: "Mary-Jane",
+      matchedRunIds: ["run-unlabeled"]
+    });
+    expect(r.outcome).toBe("match");
+    if (r.outcome !== "match") return;
+    expect(r.match.namedLabel).toBe("Mary-Jane");
+  });
+
   it("alert/booking prefixed ids match no run row", () => {
     const r = resolve([maryJane()], {
       timeframe: "Mary-Jane",

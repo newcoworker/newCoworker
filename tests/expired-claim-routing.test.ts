@@ -615,4 +615,37 @@ describe("matchExpiredClaimReply, reversed matchedRunIds constraint", () => {
     if (r.outcome !== "warm") return;
     expect(r.hit.run.id).toBe("run-mary-jane-smith");
   });
+
+  it("resolves directly when matched ids span two leads, never flattened-exact", () => {
+    const maryJane = expiredLead("run-mary-jane", "Mary Jane", "+15551230021");
+    const smith = expiredLead("run-mary-jane-smith", "Mary-Jane Smith", "+15551230020");
+    const r = matchExpiredClaimReply({
+      runs: [maryJane, smith],
+      from: OWNER,
+      digit: "1",
+      timeframe: "Mary-Jane",
+      nowMs: NOW,
+      matchedRunIds: ["run-mary-jane-smith", "run-mary-jane"]
+    });
+    expect(r.outcome).toBe("ambiguous");
+    if (r.outcome !== "ambiguous") return;
+    expect(r.labels).toEqual(expect.arrayContaining(["Mary Jane", "Mary-Jane Smith"]));
+  });
+
+  it("direct matched hit that is not warm-restartable closes", () => {
+    const smith = run({
+      id: "run-mary-jane-smith",
+      routing: warm({ warm_call: false }),
+      vars: { lead_name: "Mary-Jane Smith", lead_phone: "+15551230020" }
+    });
+    const r = matchExpiredClaimReply({
+      runs: [smith],
+      from: OWNER,
+      digit: "1",
+      timeframe: "Mary-Jane",
+      nowMs: NOW,
+      matchedRunIds: ["run-mary-jane-smith"]
+    });
+    expect(r.outcome).toBe("closed");
+  });
 });

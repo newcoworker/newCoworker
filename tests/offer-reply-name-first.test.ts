@@ -568,7 +568,11 @@ describe("telnyx-sms-inbound wiring (source pins)", () => {
     // different lead.
     expect(webhook).toContain("matchedRunIds: nameFirstMatchedRunIds");
     expect(webhook).toContain("matchedRunIds: args.matchedRunIds");
-    expect(webhook.split("matchedRunIds: nameFirstMatchedRunIds")).toHaveLength(3);
+    expect(webhook.split("matchedRunIds: nameFirstMatchedRunIds")).toHaveLength(4);
+    // The pass path filters to the matched ids too, and LiveClaimArgs
+    // declares the field the call site passes (Deno TS2353 otherwise).
+    expect(webhook).toContain("matchedRunIds?: string[] | null;");
+    expect(webhook).toContain("args.matchedRunIds?.includes(o.run.id)");
   });
 
   it("never feeds the comma branch without the live-candidate match", () => {

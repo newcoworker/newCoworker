@@ -1215,6 +1215,12 @@ type LiveClaimArgs = {
    * single-offer claim, which needs no recap.
    */
   ackLeadLabel?: string;
+  /**
+   * Reversed "<name>, <digit>" replies: candidate ids the whole-word live
+   * match identified. The pass path may only pass one of these runs, never
+   * the sender's newest live offer when that is a different lead.
+   */
+  matchedRunIds?: string[] | null;
 };
 
 /**
@@ -1390,7 +1396,13 @@ async function tryAgentPassWithReason(args: LiveClaimArgs): Promise<Response | n
   const { supabase, businessId, from, eventId, envelope, digit, timeframe } = args;
   if (digit !== "2") return null;
 
-  const found = await findLiveOfferRunFor(supabase, businessId, from);
+  // A reversed reply named its lead: pass only a run the whole-word match
+  // identified (newest among those), never a different newest live offer.
+  const found = args.matchedRunIds
+    ? (await findLiveOfferRunsFor(supabase, businessId, from)).find((o) =>
+        args.matchedRunIds?.includes(o.run.id)
+      ) ?? null
+    : await findLiveOfferRunFor(supabase, businessId, from);
   if (!found) return null;
   const offer = found.run;
 
@@ -5174,7 +5186,8 @@ serve(async (req: Request) => {
           messagingProfileId,
           smsFromE164,
           digit: claimTf.digit,
-          timeframe: claimTf.timeframe
+          timeframe: claimTf.timeframe,
+          matchedRunIds: nameFirstMatchedRunIds
         });
         if (expiredHandled) return expiredHandled;
 

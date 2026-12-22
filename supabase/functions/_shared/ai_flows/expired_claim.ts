@@ -283,7 +283,19 @@ export function matchExpiredClaimReply(args: {
     if (hit) hits.push(hit);
   }
   if (hits.length === 0) return { outcome: "none" };
-  const picked = pickNamed(collapseHits(hits), typed);
+  const collapsed = collapseHits(hits);
+  // Reversed reply: resolve directly from the filtered eligible hits and
+  // never rematch the typed name through pickNamed, whose punctuation
+  // flattening could close or arm a different lead, or collapse a real
+  // ambiguity onto an exact flattened hit.
+  if (matchedIds) {
+    if (collapsed.length > 1) {
+      return { outcome: "ambiguous", labels: askBackLabels(collapsed.map(toOffer)) };
+    }
+    const hit = collapsed[0];
+    return hit.warmRestart ? { outcome: "warm", hit } : { outcome: "closed", hit };
+  }
+  const picked = pickNamed(collapsed, typed);
   if (picked.kind === "ambiguous") return { outcome: "ambiguous", labels: picked.labels };
   if (picked.kind === "none") return { outcome: "none" };
   return picked.hit.warmRestart

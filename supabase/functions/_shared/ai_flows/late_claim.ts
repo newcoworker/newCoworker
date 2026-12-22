@@ -22,6 +22,7 @@
  * the sender told us which lead they meant.
  */
 import {
+  askBackLabels,
   leadLabelFromVars,
   leadPhoneFromVars,
   matchOfferByLeadName,
@@ -498,6 +499,27 @@ export function matchLateClaimReply(args: {
         .map((row) => classifyCandidate({ row, from, digit, nowMs, windowMs }))
         .filter((m): m is LateClaimMatch => m !== null)
     );
+    // Reversed reply: the whole-word live match already identified the
+    // candidate(s). Resolve directly from the filtered eligible set and
+    // never rematch the typed name, whose punctuation flattening could
+    // pick a different lead (an exact flattened hit) or collapse a real
+    // ambiguity onto one lead.
+    if (matchedIds && digit === "1") {
+      if (eligible.length === 0) {
+        return { outcome: "unmatched", query: typed, labels: [] };
+      }
+      if (eligible.length > 1) {
+        return {
+          outcome: "ambiguous",
+          labels: askBackLabels(eligible.map((m) => offerCandidateOf(m)))
+        };
+      }
+      const hit = eligible[0];
+      return {
+        outcome: "match",
+        match: { ...hit, namedLabel: offerCandidateOf(hit).leadLabel || typed }
+      };
+    }
     const named = matchOfferByLeadName(
       // The matcher treats the id as opaque, so the position in `eligible` is
       // the most useful thing to put there: it makes the lookup back a total
