@@ -60,7 +60,7 @@ vi.mock("@/lib/ai-flows/drip-estimate", () => ({
   dripQueuesForAddedTags: vi.fn(async () => [])
 }));
 
-import { GET as LIST_GET } from "@/app/api/dashboard/customers/route";
+import { GET as LIST_GET, POST as LIST_POST } from "@/app/api/dashboard/customers/route";
 import {
   GET as DETAIL_GET,
   PATCH as DETAIL_PATCH,
@@ -68,7 +68,9 @@ import {
 } from "@/app/api/dashboard/customers/[customerE164]/route";
 import { getAuthUser, requireBusinessRole } from "@/lib/auth";
 import {
+  createCustomerMemory,
   deleteCustomerMemory,
+  ensureEmailContact,
   EmailKeyedContactError,
   getCustomerMemory,
   listCustomerMemories,
@@ -718,5 +720,67 @@ describe("DELETE /api/dashboard/customers/:e164", () => {
     });
     await DETAIL_DELETE(detailUrl(), params(encodeURIComponent(CUSTOMER)));
     expect(requireBusinessRole).toHaveBeenCalledWith(BIZ, "operate_messages");
+  });
+});
+
+describe("POST /api/dashboard/customers (add with birthday)", () => {
+  const ROW = {
+    id: "row-1",
+    customer_e164: CUSTOMER,
+    type: "customer",
+    display_name: "Jane",
+    email: "jane@example.com",
+    last_channel: null,
+    last_interaction_at: null,
+    total_interaction_count: 0,
+    pinned_md: null,
+    summary_md: null,
+    birthday: "1990-03-05"
+  };
+
+  function post(body: Record<string, unknown>): Request {
+    return new Request(`http://localhost/api/dashboard/customers?businessId=${BIZ}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body)
+    });
+  }
+
+  beforeEach(() => {
+    vi.mocked(getAuthUser).mockResolvedValue({ email: "owner@biz.com", isAdmin: true } as never);
+  });
+
+  it("passes a birthday through on a phone-keyed add", async () => {
+    vi.mocked(createCustomerMemory).mockResolvedValue(ROW as never);
+    const res = await LIST_POST(
+      post({ customerE164: CUSTOMER, displayName: "Jane", birthday: "1990-03-05" })
+    );
+    expect(res.status).toBe(201);
+    expect(createCustomerMemory).toHaveBeenCalledWith(
+      BIZ,
+      expect.objectContaining({ birthday: "1990-03-05" })
+    );
+  });
+
+  it("passes a birthday through on an email-only add", async () => {
+    vi.mocked(ensureEmailContact).mockResolvedValue({
+      row: { ...ROW, customer_e164: "email:jane@example.com" },
+      created: true
+    } as never);
+    const res = await LIST_POST(post({ email: "jane@example.com", birthday: "1600-03-05" }));
+    expect(res.status).toBe(201);
+    expect(ensureEmailContact).toHaveBeenCalledWith(
+      BIZ,
+      "jane@example.com",
+      expect.objectContaining({ birthday: "1600-03-05" })
+    );
+  });
+
+  it("rejects an impossible or future birthday with 400 and creates nothing", async () => {
+    for (const birthday of ["1990-02-30", "2999-01-01", "03/05/1990"]) {
+      const res = await LIST_POST(post({ customerE164: CUSTOMER, birthday }));
+      expect(res.status).toBe(400);
+    }
+    expect(createCustomerMemory).not.toHaveBeenCalled();
   });
 });

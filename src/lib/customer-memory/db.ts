@@ -79,6 +79,8 @@ export type CreateCustomerInput = {
   email?: string | null;
   /** Contact classification; defaults to 'customer' (the DB default) when omitted. */
   type?: ContactType;
+  /** Birth date ("YYYY-MM-DD", placeholder year allowed) for the birthday trigger. */
+  birthday?: string | null;
 };
 
 /** Unique-violation SQLSTATE, a profile already exists for this number. */
@@ -124,7 +126,8 @@ export async function createCustomerMemory(
       ...(trimmedName ? { name_source: "manual" satisfies ContactNameSource } : {}),
       email: email || null,
       pinned_md: input.pinnedMd?.trim() || null,
-      ...(input.type ? { type: input.type } : {})
+      ...(input.type ? { type: input.type } : {}),
+      ...(input.birthday ? { birthday: input.birthday } : {})
     })
     .select(ALL_COLUMNS)
     .single();
@@ -160,6 +163,8 @@ export type EnsureEmailContactInput = {
   type?: ContactType;
   /** Tag stamped on a NEWLY created row only; an existing contact's tags are untouched. */
   sourceTag?: string;
+  /** Birth date for a NEWLY created row; an existing contact's is untouched. */
+  birthday?: string | null;
 };
 
 export type EnsureEmailContactResult = {
@@ -215,7 +220,8 @@ export async function ensureEmailContact(
         displayName: trimmedName,
         email: address,
         pinnedMd: input.pinnedMd ?? null,
-        ...(input.type ? { type: input.type } : {})
+        ...(input.type ? { type: input.type } : {}),
+        ...(input.birthday ? { birthday: input.birthday } : {})
       },
       db
     );

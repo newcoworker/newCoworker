@@ -42,7 +42,8 @@ const ROW = {
   email: "ann@x.com",
   type: "customer",
   tags: [] as string[],
-  owner_employee_id: null as string | null
+  owner_employee_id: null as string | null,
+  birthday: null as string | null
 };
 
 beforeEach(() => {
@@ -76,8 +77,52 @@ describe("create_contact", () => {
       phone: "+15550001111",
       name: "Ann",
       email: "ann@x.com",
-      type: "customer"
+      type: "customer",
+      birthday: null
     });
+  });
+
+  it("passes a birthday through and returns it", async () => {
+    vi.mocked(createCustomerMemory).mockResolvedValue({
+      ...ROW,
+      birthday: "1990-03-05"
+    } as never);
+    const result = await runTool(
+      createContactTool,
+      { phone: "+15550001111", birthday: "1990-03-05" },
+      AUTH
+    );
+    expect(createCustomerMemory).toHaveBeenCalledWith(
+      "biz-1",
+      expect.objectContaining({ birthday: "1990-03-05" })
+    );
+    expect(result).toMatchObject({ birthday: "1990-03-05" });
+  });
+
+  it("accepts a placeholder year, matching update_contact", async () => {
+    vi.mocked(createCustomerMemory).mockResolvedValue({
+      ...ROW,
+      birthday: "1600-03-05"
+    } as never);
+    await runTool(createContactTool, { phone: "+15550001111", birthday: "1600-03-05" }, AUTH);
+    expect(createCustomerMemory).toHaveBeenCalledWith(
+      "biz-1",
+      expect.objectContaining({ birthday: "1600-03-05" })
+    );
+  });
+
+  it("rejects an impossible birthday before creating anything", async () => {
+    await expect(
+      runTool(createContactTool, { phone: "+15550001111", birthday: "1990-02-30" }, AUTH)
+    ).rejects.toThrow(/not a real calendar date/);
+    expect(createCustomerMemory).not.toHaveBeenCalled();
+  });
+
+  it("rejects a future birthday before creating anything", async () => {
+    await expect(
+      runTool(createContactTool, { phone: "+15550001111", birthday: "2999-01-01" }, AUTH)
+    ).rejects.toThrow(/in the future/);
+    expect(createCustomerMemory).not.toHaveBeenCalled();
   });
 
   it("omits name/email from the trigger payload when absent", async () => {
