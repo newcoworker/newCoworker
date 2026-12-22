@@ -204,7 +204,7 @@ export function squareRevenueCsv(view: SquareRevenueOverview | null): string {
       row("total", "All Square payments", totals.currency, totals),
       row("channel", "Online booking checkout", totals.currency, totals.online),
       row("channel", "In-person / POS", totals.currency, totals.inPerson),
-      row("channel", "Deposits (online, subset)", totals.currency, totals.deposits)
+      row("channel", "Deposits (online subset)", totals.currency, totals.deposits)
     ]),
     ...view.byRef.map((r) => row("campaign_ref", r.label, r.currency, r)),
     ...view.byTag.map((r) => row("contact_tag", r.label, r.currency, r)),
