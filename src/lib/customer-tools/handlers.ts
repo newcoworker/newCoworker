@@ -252,12 +252,12 @@ export async function appendCustomerPinnedNote(
   };
 }
 
-export const BIRTHDAY_UNCHANGED_MESSAGE =
+const BIRTHDAY_UNCHANGED_MESSAGE =
   "NOT UPDATED. This contact already has a DIFFERENT birthday on file, and customer " +
   "channels never overwrite one. Do not tell them their birthday was changed, added, " +
   "corrected, or noted. If the saved birthday is wrong, say a teammate will fix it.";
 
-export const BIRTHDAY_ALREADY_MATCHES_MESSAGE =
+const BIRTHDAY_ALREADY_MATCHES_MESSAGE =
   "No change needed: this contact's saved birthday is already exactly this, so " +
   "nothing was overwritten. The birthday IS on file. Acknowledging that you have " +
   "it is fine; just do not claim you changed or corrected it.";

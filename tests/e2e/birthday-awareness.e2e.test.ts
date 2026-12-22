@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { OWNER_PREAMBLE } from "@/app/api/dashboard/chat/route";
-import { CREATION_TOOL_DECLARATIONS } from "@/lib/dashboard-chat/inline-turn";
+import { CREATION_TOOLS } from "@/lib/dashboard-chat/creation-tools";
 import {
   mcpBridgeDeclarations,
   mcpBridgeToolsPreamble,
@@ -32,7 +32,7 @@ import { geminiChat } from "./gemini";
  *      a volunteered birthday).
  *
  * Real production prompt blocks and declarations throughout: OWNER_PREAMBLE
- * and CREATION_TOOL_DECLARATIONS imported, the SMS tool declaration
+ * and CREATION_TOOLS imported, the SMS tool declaration
  * rendered from vps/scripts/deploy-client.sh like the scheduled-text
  * suite. Tool executions are not stubbed further because each scenario
  * asserts on the FIRST tool call the model makes.
@@ -69,7 +69,7 @@ describe("owner birthday automation ask", () => {
           }
         ],
         OWNER_MODEL,
-        { tools: CREATION_TOOL_DECLARATIONS, temperature: 0 }
+        { tools: CREATION_TOOLS, temperature: 0 }
       );
       const call = result.functionCalls.find((c) => c.name === "create_aiflow");
       expect(

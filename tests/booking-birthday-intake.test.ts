@@ -5,10 +5,7 @@ vi.mock("@/lib/supabase/server", () => ({
   createSupabaseServiceClient: vi.fn(async () => defaultClientSpy())
 }));
 
-import {
-  birthdayIntakeAnswer,
-  saveBookingBirthday
-} from "../src/lib/booking-page/birthday-intake";
+import { saveBookingBirthday } from "../src/lib/booking-page/birthday-intake";
 import type { BookingIntakeQuestion } from "../src/lib/booking-page/intake";
 
 const BIZ = "00000000-0000-0000-0000-000000000001";
@@ -54,7 +51,7 @@ beforeEach(() => {
   vi.clearAllMocks();
 });
 
-describe("birthdayIntakeAnswer", () => {
+describe("birthday question matching (via saveBookingBirthday)", () => {
   it.each([
     "Birthday",
     "What is your birthday?",
@@ -63,28 +60,46 @@ describe("birthdayIntakeAnswer", () => {
     "Date of birth",
     "DOB",
     "Your dob (month/day is fine)"
-  ])("matches the label %s", (label) => {
-    expect(birthdayIntakeAnswer([question({ label })], { q1: "March 5" })).toBe("March 5");
+  ])("matches the label %s", async (label) => {
+    const { db } = makeDb([
+      { data: { id: "c1", birthday: null }, error: null },
+      { error: null }
+    ]);
+    const saved = await saveBookingBirthday(
+      BIZ,
+      PHONE,
+      [question({ label })],
+      { q1: "March 5" },
+      db
+    );
+    expect(saved).toBe(true);
   });
 
-  it("ignores non-birthday labels, non-text questions, and blank answers", () => {
-    expect(
-      birthdayIntakeAnswer([question({ label: "Favorite color?" })], { q1: "March 5" })
-    ).toBeNull();
-    expect(
-      birthdayIntakeAnswer(
-        [question({ type: "choice", options: ["March 5", "June 1"] })],
-        { q1: "March 5" }
-      )
-    ).toBeNull();
-    expect(birthdayIntakeAnswer([question()], { q1: "   " })).toBeNull();
-    expect(birthdayIntakeAnswer([question()], {})).toBeNull();
-    expect(birthdayIntakeAnswer([question()], { q1: ["March 5"] })).toBeNull();
+  it("ignores non-birthday labels, non-text questions, and blank answers", async () => {
+    for (const [questions, answers] of [
+      [[question({ label: "Favorite color?" })], { q1: "March 5" }],
+      [[question({ type: "choice", options: ["March 5", "June 1"] })], { q1: "March 5" }],
+      [[question()], { q1: "   " }],
+      [[question()], {}],
+      [[question()], { q1: ["March 5"] }]
+    ] as const) {
+      const { db, log } = makeDb([]);
+      const saved = await saveBookingBirthday(BIZ, PHONE, [...questions], answers, db);
+      expect(saved).toBe(false);
+      expect(log).toEqual([]);
+    }
   });
 
-  it("skips an unanswered birthday question for a later answered one", () => {
+  it("skips an unanswered birthday question for a later answered one", async () => {
+    const { db, log } = makeDb([
+      { data: { id: "c1", birthday: null }, error: null },
+      { error: null }
+    ]);
     const questions = [question(), question({ id: "q2", label: "DOB" })];
-    expect(birthdayIntakeAnswer(questions, { q2: "1990-03-05" })).toBe("1990-03-05");
+    const saved = await saveBookingBirthday(BIZ, PHONE, questions, { q2: "1990-03-05" }, db);
+    expect(saved).toBe(true);
+    const update = log.find((c) => c.name === "update");
+    expect(update?.args[0]).toMatchObject({ birthday: "1990-03-05" });
   });
 });
 

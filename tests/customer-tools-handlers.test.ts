@@ -32,8 +32,6 @@ import {
   lookupCustomerByPhone,
   setCustomerBirthday,
   setCustomerDisplayName,
-  BIRTHDAY_ALREADY_MATCHES_MESSAGE,
-  BIRTHDAY_UNCHANGED_MESSAGE,
   NAME_ALREADY_MATCHES_MESSAGE,
   NAME_UNCHANGED_MESSAGE,
   PINNED_MAX_CHARS
@@ -328,6 +326,15 @@ describe("setCustomerBirthday", () => {
     expect(result).toMatchObject({ ok: true, data: { updated: true } });
   });
 
+  it("falls back to the texter number when the force-created row does not materialize", async () => {
+    vi.mocked(getCustomerMemory).mockResolvedValueOnce(null).mockResolvedValueOnce(null);
+    const result = await setCustomerBirthday(BIZ, PHONE, "1990-03-05", "sms");
+    expect(result).toMatchObject({ ok: true, data: { updated: true } });
+    expect(updateCustomerOwnerFields).toHaveBeenCalledWith(BIZ, PHONE, {
+      birthday: "1990-03-05"
+    });
+  });
+
   it("never overwrites a different birthday already on file", async () => {
     vi.mocked(getCustomerMemory).mockResolvedValueOnce(memory({ birthday: "1985-06-01" }));
     const result = await setCustomerBirthday(BIZ, PHONE, "March 5", "sms");
@@ -337,7 +344,9 @@ describe("setCustomerBirthday", () => {
         updated: false,
         reason: "birthday_already_set",
         savedBirthday: "1985-06-01",
-        message: BIRTHDAY_UNCHANGED_MESSAGE
+        message: "NOT UPDATED. This contact already has a DIFFERENT birthday on file, and customer " +
+          "channels never overwrite one. Do not tell them their birthday was changed, added, " +
+          "corrected, or noted. If the saved birthday is wrong, say a teammate will fix it."
       }
     });
     expect(updateCustomerOwnerFields).not.toHaveBeenCalled();
@@ -351,7 +360,9 @@ describe("setCustomerBirthday", () => {
       data: {
         updated: false,
         reason: "birthday_already_set_matches",
-        message: BIRTHDAY_ALREADY_MATCHES_MESSAGE
+        message: "No change needed: this contact's saved birthday is already exactly this, so " +
+          "nothing was overwritten. The birthday IS on file. Acknowledging that you have " +
+          "it is fine; just do not claim you changed or corrected it."
       }
     });
     expect(updateCustomerOwnerFields).not.toHaveBeenCalled();
