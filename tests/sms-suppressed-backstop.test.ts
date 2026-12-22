@@ -252,34 +252,33 @@ describe("decideSuppressedSmsBackstop", () => {
     });
   });
 
-  it("gives a just-claimed run a full handling window after a long park", () => {
-    // Decision 3 hours ago; the claim that woke the parked run cleared
-    // earliest_claim_at and stamped claimed_at/updated_at a minute ago.
-    // No false page right after the wake.
+  it("gives a just-woken run a full handling window after a long park", () => {
+    // Decision 3 hours ago; the park's scheduled resume was a minute
+    // ago. The claim cleared earliest_claim_at, but park_resume_at
+    // kept the boundary, so no false page right after the wake.
     const old = candidate({
       replyDecisionFinalAt: new Date(NOW - 3 * 60 * 60_000).toISOString()
     });
-    const justClaimed = evidence({
+    const justWoken = evidence({
       runs: [
         {
           status: "running",
           earliestClaimAt: null,
-          claimedAt: new Date(NOW - 60_000).toISOString(),
-          updatedAt: new Date(NOW - 60_000).toISOString()
+          parkResumeAt: new Date(NOW - 60_000).toISOString()
         }
       ]
     });
-    expect(decideSuppressedSmsBackstop(old, justClaimed, NOW)).toEqual({
+    expect(decideSuppressedSmsBackstop(old, justWoken, NOW)).toEqual({
       action: "wait",
       reason: "run_active"
     });
     // The recheck stays a bounded poll under the new deadline, and caps
-    // at claim plus max wait when that lands inside the poll interval.
+    // at resume plus max wait when that lands inside the poll interval.
     expect(
       suppressedSmsBackstopRecheckAtMs(
         old,
         { action: "wait", reason: "run_active" },
-        justClaimed,
+        justWoken,
         NOW
       )
     ).toBe(NOW + SMS_SUPPRESSED_BACKSTOP_RECHECK_MS);
@@ -288,10 +287,7 @@ describe("decideSuppressedSmsBackstop", () => {
         {
           status: "running",
           earliestClaimAt: null,
-          claimedAt: new Date(
-            NOW - SMS_SUPPRESSED_BACKSTOP_MAX_WAIT_MS + 60_000
-          ).toISOString(),
-          updatedAt: new Date(
+          parkResumeAt: new Date(
             NOW - SMS_SUPPRESSED_BACKSTOP_MAX_WAIT_MS + 60_000
           ).toISOString()
         }
@@ -311,10 +307,10 @@ describe("decideSuppressedSmsBackstop", () => {
     ).toBe(NOW + 60_000);
   });
 
-  it("times out a claimed run whose last change is past the max wait", () => {
-    // Claimed after the decision but stuck: claimed_at/updated_at aged
-    // past the window, so the timeout fires one max wait after the
-    // claim, not never.
+  it("times out a woken run that makes no progress past the max wait", () => {
+    // Scheduled resume was over a max wait ago and the run is still
+    // nonterminal with no reply or alert: the timeout fires one max
+    // wait after the resume, not never.
     const old = candidate({
       replyDecisionFinalAt: new Date(NOW - 3 * 60 * 60_000).toISOString()
     });
@@ -323,10 +319,7 @@ describe("decideSuppressedSmsBackstop", () => {
         {
           status: "running",
           earliestClaimAt: null,
-          claimedAt: new Date(
-            NOW - SMS_SUPPRESSED_BACKSTOP_MAX_WAIT_MS - 60_000
-          ).toISOString(),
-          updatedAt: new Date(
+          parkResumeAt: new Date(
             NOW - SMS_SUPPRESSED_BACKSTOP_MAX_WAIT_MS - 60_000
           ).toISOString()
         }
@@ -338,9 +331,57 @@ describe("decideSuppressedSmsBackstop", () => {
     });
   });
 
-  it("anchors an awaiting park on updated_at, which survives the park", () => {
-    // awaiting_call clears claimed_at and carries no schedule; only the
-    // trigger-stamped updated_at marks when it parked.
+  it("repeated writes and re-claims cannot postpone the timeout", () => {
+    // Regression: the deadline used to anchor on claimed_at/updated_at,
+    // which ordinary row writes and stale-reclaim re-claims refresh, so
+    // a stuck nonterminal run could push run_active_timeout forward
+    // forever. The only anchors now are the decision and the scheduled
+    // park resume, neither of which a write or re-claim moves: sweep
+    // after sweep, the same stuck run waits until resume plus max wait
+    // and then alerts, however often it was touched in between.
+    const resumeMs = NOW - 3 * 60 * 60_000;
+    const old = candidate({
+      replyDecisionFinalAt: new Date(resumeMs - 2 * 60 * 60_000).toISOString()
+    });
+    const stuck = evidence({
+      runs: [
+        {
+          status: "running",
+          earliestClaimAt: null,
+          parkResumeAt: new Date(resumeMs).toISOString()
+        }
+      ]
+    });
+    // Inside the post-wake window it waits; at and after resume plus
+    // max wait it alerts, and later sweeps keep alerting.
+    expect(
+      decideSuppressedSmsBackstop(old, stuck, resumeMs + SMS_SUPPRESSED_BACKSTOP_MAX_WAIT_MS - 1)
+    ).toEqual({ action: "wait", reason: "run_active" });
+    for (const sweepMs of [
+      resumeMs + SMS_SUPPRESSED_BACKSTOP_MAX_WAIT_MS,
+      resumeMs + 2 * SMS_SUPPRESSED_BACKSTOP_MAX_WAIT_MS,
+      NOW,
+      NOW + 24 * 60 * 60_000
+    ]) {
+      expect(decideSuppressedSmsBackstop(old, stuck, sweepMs)).toEqual({
+        action: "alert",
+        reason: "run_active_timeout"
+      });
+    }
+    // A run that was never parked gets no extension at all, however
+    // recently it was claimed or written: no park boundary, plain cap.
+    const neverParked = evidence({
+      runs: [{ status: "running", earliestClaimAt: null, parkResumeAt: null }]
+    });
+    expect(decideSuppressedSmsBackstop(old, neverParked, NOW)).toEqual({
+      action: "alert",
+      reason: "run_active_timeout"
+    });
+  });
+
+  it("keeps the post-wake window across an awaiting park", () => {
+    // awaiting_call clears claimed_at and carries no schedule, but
+    // park_resume_at still holds the wake boundary.
     const old = candidate({
       replyDecisionFinalAt: new Date(NOW - 3 * 60 * 60_000).toISOString()
     });
@@ -349,8 +390,7 @@ describe("decideSuppressedSmsBackstop", () => {
         {
           status: "awaiting_call",
           earliestClaimAt: null,
-          claimedAt: null,
-          updatedAt: new Date(NOW - 60_000).toISOString()
+          parkResumeAt: new Date(NOW - 60_000).toISOString()
         }
       ]
     });
@@ -363,8 +403,7 @@ describe("decideSuppressedSmsBackstop", () => {
         {
           status: "awaiting_call",
           earliestClaimAt: null,
-          claimedAt: null,
-          updatedAt: new Date(
+          parkResumeAt: new Date(
             NOW - SMS_SUPPRESSED_BACKSTOP_MAX_WAIT_MS - 60_000
           ).toISOString()
         }
@@ -376,7 +415,7 @@ describe("decideSuppressedSmsBackstop", () => {
     });
   });
 
-  it("ignores unparseable or stale claim anchors like a bad schedule", () => {
+  it("ignores unparseable or stale park anchors like a bad schedule", () => {
     const old = candidate({
       replyDecisionFinalAt: new Date(NOW - SMS_SUPPRESSED_BACKSTOP_MAX_WAIT_MS).toISOString()
     });
@@ -384,14 +423,12 @@ describe("decideSuppressedSmsBackstop", () => {
       {
         status: "running",
         earliestClaimAt: null,
-        claimedAt: "not-a-date",
-        updatedAt: "not-a-date"
+        parkResumeAt: "not-a-date"
       },
       {
         status: "running",
         earliestClaimAt: null,
-        claimedAt: new Date(NOW - 2 * SMS_SUPPRESSED_BACKSTOP_MAX_WAIT_MS).toISOString(),
-        updatedAt: null
+        parkResumeAt: new Date(NOW - 2 * SMS_SUPPRESSED_BACKSTOP_MAX_WAIT_MS).toISOString()
       }
     ]) {
       expect(decideSuppressedSmsBackstop(old, evidence({ runs: [run] }), NOW)).toEqual({
@@ -406,15 +443,14 @@ describe("decideSuppressedSmsBackstop", () => {
       replyDecisionFinalAt: new Date(NOW - 3 * 60 * 60_000).toISOString()
     });
     // Terminal after the pause, even with a stale future schedule and a
-    // fresh claimed_at/updated_at left on the row: no anchor extends a
+    // fresh park boundary left on the row: no anchor extends a
     // terminal run.
     const done = evidence({
       runs: [
         {
           status: "done",
           earliestClaimAt: new Date(NOW + 2 * 60 * 60_000).toISOString(),
-          claimedAt: new Date(NOW - 60_000).toISOString(),
-          updatedAt: new Date(NOW - 60_000).toISOString()
+          parkResumeAt: new Date(NOW - 60_000).toISOString()
         }
       ]
     });

@@ -128,7 +128,7 @@ describe("worker backstop wiring", () => {
     // plus claimed_at/updated_at so the window survives the claim that
     // clears the schedule and the awaiting park that clears the claim.
     expect(worker).toContain(
-      '.select("status, earliest_claim_at, claimed_at, updated_at")'
+      '.select("status, earliest_claim_at, park_resume_at")'
     );
     expect(worker).toContain('table: "sms_outbound_log"');
     expect(worker).toContain('table: "notifications"');

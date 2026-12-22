@@ -1415,12 +1415,13 @@ async function runSuppressedSmsBackstopSweep(
       // box routing here. earliest_claim_at is the scheduled resume of a
       // queued run parked by sleep or quiet hours; the backstop waits
       // out a future park instead of paging the owner at the max wait.
-      // claimed_at and the trigger-maintained updated_at carry that
-      // window across the wake: the claim clears earliest_claim_at, an
-      // awaiting_* park clears claimed_at, updated_at stamps both.
+      // park_resume_at is the durable copy of that resume (trigger-set
+      // when the park is scheduled, never cleared by the claim), so the
+      // handling window survives the wake without anchoring on
+      // claimed_at/updated_at, which repeated writes keep refreshing.
       const { data: runRows, error: runsErr } = await supabase
         .from("ai_flow_runs")
-        .select("status, earliest_claim_at, claimed_at, updated_at")
+        .select("status, earliest_claim_at, park_resume_at")
         .eq("business_id", candidate.businessId)
         .in("id", runIds);
       if (runsErr) throw new Error(`backstop run lookup: ${runsErr.message}`);
@@ -1428,15 +1429,13 @@ async function runSuppressedSmsBackstopSweep(
         (runRows ?? []) as Array<{
           status?: unknown;
           earliest_claim_at?: unknown;
-          claimed_at?: unknown;
-          updated_at?: unknown;
+          park_resume_at?: unknown;
         }>
       ).map((r) => ({
         status: typeof r.status === "string" ? r.status : "",
         earliestClaimAt:
           typeof r.earliest_claim_at === "string" ? r.earliest_claim_at : null,
-        claimedAt: typeof r.claimed_at === "string" ? r.claimed_at : null,
-        updatedAt: typeof r.updated_at === "string" ? r.updated_at : null
+        parkResumeAt: typeof r.park_resume_at === "string" ? r.park_resume_at : null
       }));
 
       // Owning-run sends: to the lead is a reply, to anyone else is an

@@ -26,14 +26,16 @@
  * scheduled retry or sleep (status queued, earliest_claim_at in the
  * future, often hours out for quiet hours) is handling the text, so the
  * max wait runs from the later of the suppress decision and the latest
- * scheduled resume of a queued owning run: the run gets a full handling
+ * scheduled resume of an owning run: the run gets a full handling
  * window after it wakes, and a long park never pages the owner early.
- * The claim that wakes it clears earliest_claim_at, and an awaiting_*
- * park clears claimed_at, so the window also runs from a nonterminal
- * run's claimed_at and trigger-maintained updated_at (which stamps the
- * claim and every park): a run that just woke or just parked gets its
- * full window, while a stuck run's updated_at ages and the timeout
- * still fires one max wait after its last change.
+ * The claim that wakes it clears earliest_claim_at, so the window runs
+ * from park_resume_at, the durable copy of the scheduled resume a
+ * trigger stamps when the park is set and nothing clears afterwards.
+ * claimed_at and updated_at deliberately do not anchor anything:
+ * ordinary row writes and repeated re-claims refresh both, so a stuck
+ * run could postpone its timeout alert indefinitely. Only a new
+ * scheduled park moves the boundary, and a stuck run still times out
+ * one max wait after its last scheduled resume.
  * A waiting row is
  * stamped with a recheck time and leaves the candidate window until then,
  * so the oldest waiting rows cannot starve newer suppressed texts out of
@@ -57,8 +59,7 @@
 export const SMS_SUPPRESSED_BACKSTOP_GRACE_MS = 15 * 60_000;
 
 /** Longest a nonterminal owning run can hold off the team alert, measured
- * from the latest of the suppress decision, its scheduled resume while
- * queued, its claim, and its last row change. */
+ * from the latest of the suppress decision and its scheduled resume. */
 export const SMS_SUPPRESSED_BACKSTOP_MAX_WAIT_MS = 60 * 60_000;
 
 /** How often a row waiting on an active owning run is re-examined. */
@@ -113,17 +114,14 @@ export type SuppressedSmsRunEvidence = {
    */
   earliestClaimAt: string | null;
   /**
-   * When the run was last claimed (ai_flow_runs.claimed_at). The claim
-   * RPC clears earliest_claim_at, so this anchors the handling window
-   * after a parked run wakes. Null while queued or parked awaiting_*.
+   * Durable scheduled-resume boundary (ai_flow_runs.park_resume_at): a
+   * trigger copies earliest_claim_at here when a park sets it, and the
+   * claim that wakes the run does not clear it. This, not claimed_at
+   * or updated_at, anchors the post-wake handling window, so repeated
+   * writes or re-claims on a stuck run cannot move the deadline. Null
+   * when the run was never parked for a scheduled resume.
    */
-  claimedAt?: string | null;
-  /**
-   * Last row change (ai_flow_runs.updated_at, trigger-maintained). It
-   * stamps the claim and every awaiting_* park, the transitions that
-   * clear the other two anchors, so it survives both.
-   */
-  updatedAt?: string | null;
+  parkResumeAt?: string | null;
 };
 
 export type SuppressedSmsEvidence = {
@@ -168,17 +166,19 @@ export function isSuppressedBackstopCandidate(candidate: SuppressedSmsCandidate)
 /**
  * When a nonterminal owning run stops holding off the team alert: the max
  * wait after the latest of the suppress decision and each nonterminal
- * owning run's anchors. A future scheduled resume (sleep or quiet-hours
- * park) therefore waits without alerting, and the run still gets a full
- * handling window once it wakes: the claim clears earliest_claim_at but
- * stamps claimed_at, and an awaiting_* park clears claimed_at but the
- * updated_at trigger stamps the park, so neither transition drops the
- * deadline back to decision plus max wait and pages the owner right
- * after a long park. Only queued runs carry a schedule that counts:
- * error retries re-queue with no future earliest_claim_at and stay under
- * the plain max wait. A terminal run never extends anything, however
- * recent its row change. A stuck run's updated_at ages, so the timeout
- * fires one max wait after its last change. Unparseable run anchors are
+ * owning run's scheduled resumes. A future scheduled resume (sleep or
+ * quiet-hours park) therefore waits without alerting, and the run
+ * still gets a full handling window once it wakes: park_resume_at
+ * survives the claim clearing earliest_claim_at and any later
+ * awaiting_* park, so neither transition drops the deadline back to
+ * decision plus max wait and pages the owner right after a long park.
+ * Only queued runs carry a live schedule that counts, and only a park
+ * stamps park_resume_at: error retries re-queue with no future
+ * earliest_claim_at and stay under the plain max wait. claimed_at and
+ * updated_at never count, so repeated writes or re-claims on a stuck
+ * run cannot push the deadline forward; the timeout fires one max
+ * wait after its last scheduled resume. A terminal run never extends
+ * anything. Unparseable run anchors are
  * ignored; an unparseable decision anchor yields NaN, which never waits:
  * silence is the failure this sweep exists to prevent.
  */
@@ -191,8 +191,7 @@ function suppressedSmsBackstopActiveDeadlineMs(
     if (!SMS_SUPPRESSED_BACKSTOP_ACTIVE_RUN_STATUSES.has(run.status)) continue;
     const anchors = [
       run.status === "queued" ? run.earliestClaimAt : null,
-      run.claimedAt,
-      run.updatedAt
+      run.parkResumeAt
     ];
     for (const anchor of anchors) {
       if (!anchor) continue;
