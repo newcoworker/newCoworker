@@ -4263,6 +4263,10 @@ function reminderGuardLookups(
       // cancelled_at counts only on this recipient's own row: a
       // multi-guest event carries one ledger row per guest, and
       // another guest's cancellation must not hold this reminder.
+      // invitee.phone/email already carry the paired other channel
+      // when one is known (resolveInviteeContact); a row carrying
+      // only the unpaired missing channel cannot be tied to this
+      // recipient safely, so it deliberately does not match.
       if (
         bookingRowMatchesRecipient(
           {

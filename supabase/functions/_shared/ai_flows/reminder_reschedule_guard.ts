@@ -353,7 +353,7 @@ export function smsShortLinkCodes(body: string): string[] {
  * clause, and the move statement stands on its own.
  */
 const HYPOTHETICAL_MOVE_RE =
-  /\b(if|in case|whenever|anytime)\s+(you|we|i)?\s*(need|want|wish|would like|like|prefer|have) to (move|reschedule|cancel|postpone|change|shift)\b|\bshould you (need|want|wish|have) to (move|reschedule|cancel|postpone|change|shift)\b|\bif\b[^,;:]*\byou (need|want|wish|would like|like|prefer|have) to (move|reschedule|cancel|postpone|change|shift)\b|\b(if|in case)\s+(you\s+)?(need|want) (a )?(new|different) (time|day)\b|\bif\b[^,;:]*\b(rescheduling|cancelling|canceling|moving) (is|would be) (easier|better|needed|necessary)\b/;
+  /\b(if|in case|whenever|anytime)\s+(you|we|i)?\s*(need|want|wish|would like|like|prefer|have) to (move|reschedule|cancel|postpone|change|shift)\b|\bshould you (need|want|wish|have) to (move|reschedule|cancel|postpone|change|shift)\b|\bif\b[^,;:]*\byou (need|want|wish|would like|like|prefer|have) to (move|reschedule|cancel|postpone|change|shift)\b|\b(if|in case)\s+(you\s+)?(need|want) (a )?(new|different) (time|day)\b|\bif\b[^,;:]*\b(rescheduling|cancelling|canceling|moving) (is|would be) (easier|better|needed|necessary)\b|\bif\b[^.!?]*\b(we|i) can (move|reschedule|cancel|postpone|change|shift)\b|\bif\b[^.!?]*\b(doesn't work|does not work|isn't good|is not good|inconvenient|better for you|easier for you)\b[^.!?]*\bplease (move|reschedule|cancel|postpone)\b|\bplease (move|reschedule|cancel|postpone)\b[^.!?]*\bif\b[^.!?]*\b(doesn't work|does not work|need|want|prefer|better|easier)\b|\bif\b[^.!?]*\b(feel free to|you can|just) (move|reschedule|cancel|postpone)\b/;
 const CANCEL_VERB_RE = /\b(cancel|cancelling|canceling|cancelled|canceled)\b/;
 const RESCHEDULE_VERB_RE =
   /\b(move|moving|moved|reschedule|rescheduling|rescheduled|postpone|postponing|postponed|push back|shift|shifting|shifted)\b/;
@@ -380,16 +380,19 @@ function isConditionalSentence(sentence: string): boolean {
 
 const NEGATION_RE =
   /\b(no need|not|never|don't|do not|won't|will not|isn't|aren't|unable)\b/;
+// Strong move verbs only: a generic "change" (of venue, of plans)
+  // elsewhere in the sentence must not defeat a negated reschedule.
 const MOVE_WORD_RE =
-  /\b(move|moving|moved|reschedule|rescheduling|rescheduled|cancel|cancelling|canceling|cancelled|canceled|postpone|postponing|postponed|change|shift|shifting|shifted)\b/g;
+  /\b(move|moving|moved|reschedule|rescheduling|rescheduled|cancel|cancelling|canceling|cancelled|canceled|postpone|postponing|postponed|shift|shifting|shifted)\b/g;
 
 /**
  * Negated move in one sentence ("no need to cancel, see you Tuesday").
- * The negation scopes to the immediate verb phrase only: every move
- * word in the sentence must carry a negation within the few words
- * before it in its own clause. A negation earlier in the sentence
- * never hides a real move in a later clause ("I am not able to keep
- * our time and need to reschedule" counts).
+ * Every strong move word must carry a negation earlier in its own
+ * clause (clauses split at comma/semicolon/colon/and/but), however
+ * far back in that clause ("we are not at this time going to
+ * reschedule"). A negation never hides a real move in a later clause
+ * ("I am not able to keep our time and need to reschedule" counts),
+ * and a generic "change" elsewhere never defeats the negation.
  */
 function isNegatedMoveSentence(sentence: string): boolean {
   const verbs = [...sentence.matchAll(MOVE_WORD_RE)];
@@ -408,7 +411,7 @@ function isNegatedMoveSentence(sentence: string): boolean {
       .trim()
       .split(/\s+/)
       .filter((word) => word.length > 0);
-    return NEGATION_RE.test(words.slice(-5).join(" "));
+    return NEGATION_RE.test(words.join(" "));
   });
 }
 

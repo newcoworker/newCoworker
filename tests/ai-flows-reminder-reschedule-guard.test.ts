@@ -301,6 +301,23 @@ describe("humanMoveRequestKind", () => {
       humanMoveRequestKind("If something came up and you need to reschedule, let us know.")
     ).toBeNull();
     expect(humanMoveRequestKind("If you would like to move it, reply here.")).toBeNull();
+    expect(
+      humanMoveRequestKind("If Tuesday does not work, we can reschedule.")
+    ).toBeNull();
+    expect(
+      humanMoveRequestKind("If that time doesn't work, please reschedule using the link.")
+    ).toBeNull();
+    expect(
+      humanMoveRequestKind("Please reschedule if that time doesn't work for you.")
+    ).toBeNull();
+    expect(humanMoveRequestKind("If you need to, feel free to reschedule.")).toBeNull();
+    // Genuine late-notice statements stay counted beside the offers.
+    expect(
+      humanMoveRequestKind("Something came up and we need to reschedule to Friday.")
+    ).toBe("reschedule");
+    expect(
+      humanMoveRequestKind("If possible, we need to reschedule to Friday.")
+    ).toBe("reschedule");
   });
 
   it("negation scopes to its verb phrase and never hides a later clause", () => {
@@ -316,6 +333,15 @@ describe("humanMoveRequestKind", () => {
     expect(humanMoveRequestKind("No need to cancel or reschedule, see you Tuesday.")).toBeNull();
     expect(humanMoveRequestKind("We will not be moving your appointment.")).toBeNull();
     expect(humanMoveRequestKind("We do not need to reschedule.")).toBeNull();
+    expect(
+      humanMoveRequestKind("We are not at this time going to reschedule.")
+    ).toBeNull();
+    expect(
+      humanMoveRequestKind("We are not rescheduling, just a change of venue.")
+    ).toBeNull();
+    expect(
+      humanMoveRequestKind("No need to cancel; the change of venue is all set.")
+    ).toBeNull();
   });
 
   it("a real move statement counts beside a conditional offer", () => {
