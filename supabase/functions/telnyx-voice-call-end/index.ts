@@ -3127,7 +3127,127 @@ function scheduleDelayedHlSuccess(
  *
  * Returns `handled:false` for any event that isn't a `wt:` leg so the caller can
  * fall through to the handoff/settlement logic.
+ *
+ * A bridge leg also carries the A-leg id in its client_state. Its terminal
+ * hangup ends the single-leg transfer marker the bridge recorded on the
+ * A-leg reservation and settles that reservation here, like a normal
+ * hangup, so the maintenance sweep never has to report the call as stuck.
+ * Legs without an A-leg id or without a live marker (older bridge,
+ * caller-rule, cue) settle nothing here, exactly as before.
  */
+
+/**
+ * Settle the A leg of a single-leg bridge transfer on its terminal wt:
+ * hangup. The webhook leg id is the B leg; the A-leg reservation id rides
+ * in the client_state. voice_end_single_leg_transfer stamps the marker
+ * ended and returns true only for the first terminal event on a live
+ * marker, so a redelivered hangup, a leg from an older bridge with no
+ * marker, and caller-rule / cue legs all settle nothing here.
+ *
+ * The settlement write mirrors the normal hangup path: telnyx_ended_at
+ * plus voice_try_finalize_settlement, with the never-answered skip and
+ * the answered-without-media one-sided finalize kept. The B-leg payload
+ * duration and LRN are deliberately not written: they describe the
+ * forwarded leg, and billing stays least(telnyx_ended_at,
+ * bridge_media_ended_at), i.e. AI audio end. Best-effort: a failure here
+ * leaves the marker ended, so the finished-reservations sweep settles
+ * the call on its next run and reports it as the stuck call it is.
+ */
+async function settleSingleLegTransferALeg(
+  deps: HandoffDeps,
+  wt: WtClientState
+): Promise<void> {
+  if (wt.kind !== "bridge" || !wt.aLegCallControlId) return;
+  const aLegCallControlId = wt.aLegCallControlId;
+  try {
+    const { data: ended, error: endErr } = await deps.supabase.rpc(
+      "voice_end_single_leg_transfer",
+      { p_call_control_id: aLegCallControlId }
+    );
+    if (endErr) {
+      console.error("wt: single-leg transfer end failed", aLegCallControlId, endErr);
+      return;
+    }
+    if (ended !== true) return;
+
+    const { data: resv, error: resvErr } = await deps.supabase
+      .from("voice_reservations")
+      .select("business_id, id, ws_connected_at, answer_issued_at")
+      .eq("call_control_id", aLegCallControlId)
+      .maybeSingle();
+    if (resvErr) {
+      console.error("wt: voice_reservations", aLegCallControlId, resvErr);
+      return;
+    }
+    const businessId = resv?.business_id as string | undefined;
+    if (!businessId) return;
+
+    if (
+      isNeverAnsweredReservation(
+        resv as { ws_connected_at?: string | null; answer_issued_at?: string | null }
+      )
+    ) {
+      await telemetryRecord(deps.supabase, "voice_settlement_skipped_never_answered", {
+        call_control_id: aLegCallControlId,
+        business_id: businessId
+      });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    const { data: existing, error: existingErr } = await deps.supabase
+      .from("voice_settlements")
+      .select("call_control_id, first_signal_at")
+      .eq("call_control_id", aLegCallControlId)
+      .maybeSingle();
+    if (existingErr) {
+      console.error("wt: voice_settlements select", aLegCallControlId, existingErr);
+      return;
+    }
+    const firstAt =
+      (existing as { first_signal_at?: string } | null)?.first_signal_at ?? nowIso;
+
+    const { error: upsertErr } = await deps.supabase.from("voice_settlements").upsert(
+      {
+        call_control_id: aLegCallControlId,
+        business_id: businessId,
+        reservation_id: resv?.id ?? null,
+        telnyx_ended_at: nowIso,
+        first_signal_at: firstAt
+      },
+      { onConflict: "call_control_id" }
+    );
+    if (upsertErr) {
+      console.error("wt: voice_settlements upsert", aLegCallControlId, upsertErr);
+      return;
+    }
+
+    const noMedia = answeredWithoutMediaStream(
+      resv as { ws_connected_at?: string | null; answer_issued_at?: string | null }
+    );
+    const { error: finErr, data: fin } = await deps.supabase.rpc(
+      "voice_try_finalize_settlement",
+      {
+        p_call_control_id: aLegCallControlId,
+        p_allow_one_sided: noMedia
+      }
+    );
+    if (finErr) {
+      console.error("wt: voice_try_finalize_settlement", aLegCallControlId, finErr);
+      return;
+    }
+    const finJson = fin as { ok?: boolean; billable_seconds?: number } | null;
+    if (finJson?.ok === true && typeof finJson.billable_seconds === "number") {
+      await telemetryRecord(deps.supabase, "voice_call_settlement_finalized", {
+        call_control_id: aLegCallControlId,
+        billable_seconds: finJson.billable_seconds
+      });
+    }
+  } catch (err) {
+    console.error("wt: single-leg transfer settlement failed", aLegCallControlId, err);
+  }
+}
+
 async function handleWarmTransferLifecycle(
   deps: HandoffDeps,
   eventType: string,
@@ -3247,6 +3367,10 @@ async function handleWarmTransferLifecycle(
       await telnyxHangupCall(deps.apiKey, aLegTarget);
     }
   }
+  // Terminal hangup on a bridge leg: end the single-leg transfer marker
+  // and settle the A leg now, after the notifications, forwarded-call
+  // log, metering, and cue handling above, which are unchanged.
+  await settleSingleLegTransferALeg(deps, wt);
   return {
     handled: true,
     response: jsonOk(decision.recordOutcome === "answered" ? "wt_answered_hangup" : "wt_failed")

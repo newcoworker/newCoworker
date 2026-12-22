@@ -34,3 +34,46 @@ export async function stampTransferInitiated(
     console.error("voice-bridge: transfer_initiated stamp failed", err);
   }
 }
+
+/**
+ * Record the single-leg transfer marker on the A-leg reservation after a
+ * successful transfer_to_owner / place_ai_call live transfer. These paths
+ * create no voice_handoff_sessions row, so without the marker the
+ * maintenance sweeps read the ended AI media row as a finished call and
+ * settle (and warn) while the caller and owner are still talking. The
+ * RPC stamps server time. Best-effort and never throws: a missing marker
+ * only re-opens the old sweep behavior for that call, and the transfer
+ * itself must never fail or wait on bookkeeping.
+ */
+export async function recordSingleLegTransfer(
+  supabase: SupabaseClient,
+  callControlId: string
+): Promise<void> {
+  try {
+    const { error } = await supabase.rpc("voice_record_single_leg_transfer", {
+      p_call_control_id: callControlId
+    });
+    if (error) console.error("voice-bridge: single_leg_transfer stamp failed", error);
+  } catch (err) {
+    console.error("voice-bridge: single_leg_transfer stamp failed", err);
+  }
+}
+
+/**
+ * Clear the marker when the transfer failed and the caller stayed with
+ * the AI, so the call settles through the normal AI hangup path instead
+ * of being held as a live transfer. Best-effort, never throws.
+ */
+export async function clearSingleLegTransfer(
+  supabase: SupabaseClient,
+  callControlId: string
+): Promise<void> {
+  try {
+    const { error } = await supabase.rpc("voice_clear_single_leg_transfer", {
+      p_call_control_id: callControlId
+    });
+    if (error) console.error("voice-bridge: single_leg_transfer clear failed", error);
+  } catch (err) {
+    console.error("voice-bridge: single_leg_transfer clear failed", err);
+  }
+}

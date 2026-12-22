@@ -10,9 +10,11 @@
  *     leaves that state, a never-heartbeated bridge is paged. A skipped
  *     check writes no outage row, so it does not send a recovery mail.
  *   - Stuck `voice_settlements` rows (`finalized_at IS NULL` with old `first_signal_at`).
- *     A live transferred call is excluded: its settlement stays unfinalized
- *     until hangup (or the 4-hour abandoned-transfer backstop) while the
- *     caller and teammate keep talking, which is not a stuck row.
+ *     A live transferred call is excluded, whether it transferred through
+ *     a handoff session or a single-leg transfer marker: its settlement
+ *     stays unfinalized until hangup (or the 4-hour abandoned-transfer
+ *     backstop) while the caller and teammate keep talking, which is not
+ *     a stuck row.
  *
  * Always records a `voice_bridge_health_check` telemetry event.
  *
@@ -61,6 +63,7 @@ import {
   computeStuckSettlements,
   dropLiveTransferredSettlements,
   dropNeverHeartbeatWhileProvisioning,
+  type LiveTransferState,
   countBoxRows,
   countCentralRows,
   formatAlertEmailBody,
@@ -214,8 +217,10 @@ serve(async (req: Request) => {
   );
   // Exclude live transferred calls before telemetry, the error log, and
   // the email: their settlement is unfinalized on purpose until hangup
-  // (or the 4-hour backstop). A failed handoff read returns null and the
-  // rows page as before.
+  // (or the 4-hour backstop). That covers both transfer shapes, the
+  // handoff session and the single-leg marker on the reservation. A
+  // failed read of either ledger returns null and the rows page as
+  // before.
   const stuckSettlements = await dropLiveTransferredSettlements(
     computeStuckSettlements(
       (settleRows ?? []) as Array<{
@@ -237,18 +242,51 @@ serve(async (req: Request) => {
         console.error("voice_handoff_sessions select failed", error);
         return null;
       }
-      const statuses = new Map<string, string[]>();
+      const { data: markerRows, error: markerErr } = await supabase
+        .from("voice_reservations")
+        .select("call_control_id, single_leg_transfer_at, single_leg_transfer_ended_at")
+        .in("call_control_id", callControlIds);
+      if (markerErr) {
+        console.error("voice_reservations select failed", markerErr);
+        return null;
+      }
+      const states = new Map<string, LiveTransferState>();
+      const stateFor = (callControlId: string): LiveTransferState => {
+        let state = states.get(callControlId);
+        if (!state) {
+          state = {
+            handoffStatuses: [],
+            singleLegTransferAt: null,
+            singleLegTransferEndedAt: null
+          };
+          states.set(callControlId, state);
+        }
+        return state;
+      };
       for (const row of (data ?? []) as Array<{
         call_control_id?: string;
         status?: string | null;
       }>) {
         if (typeof row.call_control_id !== "string" || row.call_control_id.length === 0) continue;
         if (typeof row.status !== "string") continue;
-        const existing = statuses.get(row.call_control_id);
-        if (existing) existing.push(row.status);
-        else statuses.set(row.call_control_id, [row.status]);
+        const state = stateFor(row.call_control_id);
+        state.handoffStatuses = [...state.handoffStatuses, row.status];
       }
-      return statuses;
+      for (const row of (markerRows ?? []) as Array<{
+        call_control_id?: string;
+        single_leg_transfer_at?: string | null;
+        single_leg_transfer_ended_at?: string | null;
+      }>) {
+        if (typeof row.call_control_id !== "string" || row.call_control_id.length === 0) continue;
+        const state = stateFor(row.call_control_id);
+        state.singleLegTransferAt =
+          typeof row.single_leg_transfer_at === "string" ? row.single_leg_transfer_at : null;
+        state.singleLegTransferEndedAt =
+          typeof row.single_leg_transfer_ended_at === "string"
+            ? row.single_leg_transfer_ended_at
+            : null;
+      }
+      return states;
     }
   );
 

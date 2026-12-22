@@ -259,6 +259,18 @@ export function computeStuckSettlements(
 export const LIVE_TRANSFER_BACKSTOP_SECONDS = 4 * 60 * 60;
 
 /**
+ * Transfer state for one call, as read by the health cron: the handoff
+ * session statuses (empty when the call has no handoff row) and the
+ * single-leg transfer marker from the reservation (nulls when the call
+ * never single-leg transferred).
+ */
+export type LiveTransferState = {
+  handoffStatuses: readonly string[];
+  singleLegTransferAt: string | null;
+  singleLegTransferEndedAt: string | null;
+};
+
+/**
  * Drop stuck settlements that belong to a live transferred call.
  *
  * After an AI-to-human transfer the bridge stamps `first_signal_at` when
@@ -267,30 +279,44 @@ export const LIVE_TRANSFER_BACKSTOP_SECONDS = 4 * 60 * 60;
  * teammate keep talking. Without this filter every post-transfer
  * conversation longer than the stuck threshold pages admins with a false
  * `voice_settlement_stuck` alert. The exclusion mirrors the sweep guard:
- * a handoff session with status other than 'done', no 'done' handoff row,
- * and `first_signal_at` inside the backstop window. Past the backstop, or
- * once the handoff is done, the row alerts as before. `loadStatuses`
- * returning null means the handoff ledger could not be read. Keep every
- * row and page: hiding an outage on a failed read is worse than one
- * false alarm.
+ * a handoff session with status other than 'done' and no 'done' handoff
+ * row, or a live single-leg transfer marker (recorded, not ended), with
+ * the transfer inside the backstop window. The marker window is measured
+ * from the later of the marker and `first_signal_at`, matching the
+ * sweeps. Past the backstop, once the handoff is done, or once the
+ * marker has ended, the row alerts as before. `loadStates` returning
+ * null means the transfer ledger could not be read. Keep every row and
+ * page: hiding an outage on a failed read is worse than one false alarm.
  */
 export async function dropLiveTransferredSettlements(
   stuck: readonly StuckSettlement[],
   nowMs: number,
-  loadStatuses: (
+  loadStates: (
     callControlIds: string[]
-  ) => Promise<ReadonlyMap<string, readonly string[]> | null>
+  ) => Promise<ReadonlyMap<string, LiveTransferState> | null>
 ): Promise<StuckSettlement[]> {
   if (stuck.length === 0) return [...stuck];
-  const statuses = await loadStatuses(stuck.map((settlement) => settlement.call_control_id));
-  if (statuses === null) return [...stuck];
+  const states = await loadStates(stuck.map((settlement) => settlement.call_control_id));
+  if (states === null) return [...stuck];
   const backstopMs = nowMs - LIVE_TRANSFER_BACKSTOP_SECONDS * 1000;
   return stuck.filter((settlement) => {
-    const rows = statuses.get(settlement.call_control_id) ?? [];
-    const live = rows.some((status) => status !== "done");
-    const done = rows.some((status) => status === "done");
-    if (!live || done) return true;
-    return Date.parse(settlement.first_signal_at) < backstopMs;
+    const state = states.get(settlement.call_control_id);
+    if (!state) return true;
+    const firstSignalMs = Date.parse(settlement.first_signal_at);
+    const liveHandoff =
+      state.handoffStatuses.some((status) => status !== "done") &&
+      !state.handoffStatuses.some((status) => status === "done");
+    if (liveHandoff && !(firstSignalMs < backstopMs)) return false;
+    if (state.singleLegTransferAt !== null && state.singleLegTransferEndedAt === null) {
+      const markerMs = Date.parse(state.singleLegTransferAt);
+      if (Number.isFinite(markerMs)) {
+        const anchorMs = Number.isFinite(firstSignalMs)
+          ? Math.max(markerMs, firstSignalMs)
+          : markerMs;
+        if (anchorMs >= backstopMs) return false;
+      }
+    }
+    return true;
   });
 }
 

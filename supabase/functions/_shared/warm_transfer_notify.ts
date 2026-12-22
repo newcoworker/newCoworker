@@ -34,9 +34,13 @@ export type WtClientState = {
   // ring_handoff legs never carry a wt: client_state (they use handoff:).
   kind?: "bridge" | "caller_rule" | "cue";
   /**
-   * Inbound A-leg call_control_id, carried only on cue legs. The hangup
-   * path needs it to end the A-leg when the cue leg ends unanswered.
-   * Encoded only alongside a kind: a bare fifth segment would be
+   * Inbound A-leg call_control_id, carried on cue legs and bridge legs.
+   * The cue hangup path needs it to end the A-leg when the cue leg ends
+   * unanswered. The bridge hangup path needs it to end the single-leg
+   * transfer marker and settle the A-leg reservation, because the wt:
+   * leg id on the webhook is the B leg, not the reservation id. Bridge
+   * legs tagged by an older bridge carry no A-leg id and parse without
+   * one. Encoded only alongside a kind: a bare fifth segment would be
    * ambiguous with the kind, so an A-leg id without a kind is not encoded.
    */
   aLegCallControlId?: string;
@@ -53,8 +57,9 @@ export type WtClientState = {
 
 /**
  * Plain-text client_state we attach to a warm-transfer leg:
- * `wt:<businessId>:<callerE164>:<recipientE164>` (plus `:bridge` for a voice
- * bridge receptionist leg, `:caller_rule` for a caller-rule transfer leg,
+ * `wt:<businessId>:<callerE164>:<recipientE164>` (plus
+ * `:bridge:<aLegCallControlId>` for a voice bridge receptionist leg,
+ * `:caller_rule` for a caller-rule transfer leg,
  * `:cue:<aLegCallControlId>` for a Clever cue claim transfer leg, and a
  * trailing `:bn:<businessNumberE164>` when the called DID is known).
  * Telnyx requires client_state to be base64; the transfer helpers
@@ -102,11 +107,10 @@ export function parseWtClientState(raw: string | null | undefined): WtClientStat
     businessNumberE164 ? { ...state, businessNumberE164 } : state;
   // businessId is a uuid and both numbers are E.164, so the first four
   // segments never contain ':'. The kind segment is one of bridge,
-  // caller_rule, or cue. The A-leg id (cue legs only) is a Telnyx
+  // caller_rule, or cue. The A-leg id (cue and bridge legs) is a Telnyx
   // call_control_id and CAN contain ':' (real ids start with "v3:"), so
-  // for a cue leg it is everything after the kind segment. Bridge and
-  // caller_rule legs never carry an A-leg id, so any extra segment on
-  // them is rejected.
+  // it is everything after the kind segment. Caller_rule legs never
+  // carry an A-leg id, so any extra segment on them is rejected.
   const parts = text.split(":");
   if (parts.length < 4) return null;
   const [, businessId, callerE164, recipientE164] = parts;
@@ -121,14 +125,14 @@ export function parseWtClientState(raw: string | null | undefined): WtClientStat
       kind: parts[4] as "bridge" | "caller_rule" | "cue"
     });
   }
-  if (parts[4] !== "cue") return null;
+  if (parts[4] !== "cue" && parts[4] !== "bridge") return null;
   const aLegCallControlId = parts.slice(5).join(":");
   if (!aLegCallControlId) return null;
   return withBn({
     businessId,
     callerE164,
     recipientE164,
-    kind: "cue",
+    kind: parts[4] as "bridge" | "cue",
     aLegCallControlId
   });
 }
