@@ -207,6 +207,12 @@ const CREATION_TOOLS: GeminiFunctionDeclaration[] = [
 ];
 
 /**
+ * Exported for the live-AI e2e replay, which must declare the exact
+ * production create_aiflow/create_agent descriptions, not paraphrases.
+ */
+export const CREATION_TOOL_DECLARATIONS: GeminiFunctionDeclaration[] = CREATION_TOOLS;
+
+/**
  * Knowledge-base grounding for the inline path. Same core + staff audience
  * as the Rowboat dashboard agent's `dashboard_business_knowledge_lookup`;
  * only declared when the owner's Settings toggle allows it.
