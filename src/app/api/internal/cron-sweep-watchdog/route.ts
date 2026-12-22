@@ -82,11 +82,15 @@ async function runSweep(request: Request): Promise<Response> {
     // DISTINCT ON could not use (sweep, source, finished_at) because the
     // inequality on source sits in the middle of that key, so it sorted the
     // window, spilled to disk, and hit the Data API role's 8s statement
-    // timeout once the ledger held a few hundred thousand rows. The two
+    // timeout once the ledger held a few hundred thousand rows. The
+    // failing-rows half probes cron_sweep_runs_nondirect_failures_idx
+    // (non-direct rows with ok = false or error_count > 0, newest
+    // finished_at first). Without that partial index the planner walks the
+    // 8-day lookback and the same 8s timeout cancels the watchdog. The two
     // LIMIT 1 reads below have to stay LIMIT 1 with the source filter: the
     // oldest finished_at rides cron_sweep_runs_finished_idx, and yesterday's
-    // summary rides the same partial index. Dropping either makes them sort
-    // the ledger too.
+    // summary rides the latest-row partial index. Dropping either makes them
+    // sort the ledger too.
     const [runsResult, oldestResult, httpResult, prevResult, fallbackResult] = await Promise.all([
       supabase.rpc("cron_sweep_run_evidence", { since_minutes: LOOKBACK_MINUTES }),
       // The ledger's own age. Without it, every sweep looks "missing" on the

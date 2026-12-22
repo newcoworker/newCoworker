@@ -5479,6 +5479,10 @@ thousand rows drains in small transactions instead of one delete that can
 time out and roll back. The watchdog's latest-row read probes
 `cron_sweep_runs_nondirect_latest_idx` once per sweep (non-direct rows,
 ordered by sweep then newest `finished_at`) and does not sort the table.
+The failing-rows read probes `cron_sweep_runs_nondirect_failures_idx`
+(non-direct rows with `ok = false` or `error_count > 0`, newest
+`finished_at` first) so a sparse failure set does not walk the 8-day
+lookback.
 
 Four properties this depends on, none of them incidental:
 
