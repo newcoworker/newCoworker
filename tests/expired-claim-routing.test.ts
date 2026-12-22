@@ -575,3 +575,44 @@ describe("parseRouting keeps the CALL arm", () => {
     expect(bad.expired_call_owner_e164).toBeUndefined();
   });
 });
+
+describe("matchExpiredClaimReply, reversed matchedRunIds constraint", () => {
+  function expiredLead(id: string, name: string, phone: string) {
+    return run({
+      id,
+      routing: warm(),
+      vars: { lead_name: name, lead_phone: phone }
+    });
+  }
+
+  it("never rematches the flattened name when the matched run vanished", () => {
+    const maryJane = expiredLead("run-mary-jane", "Mary Jane", "+15551230021");
+    const r = matchExpiredClaimReply({
+      runs: [maryJane],
+      from: OWNER,
+      digit: "1",
+      timeframe: "Mary-Jane",
+      nowMs: NOW,
+      matchedRunIds: ["run-mary-jane-smith"]
+    });
+    expect(r.outcome).toBe("none");
+    // Sanity: unconstrained, the flattened name does hit Mary Jane.
+    expect(match([maryJane], "Mary-Jane").outcome).toBe("warm");
+  });
+
+  it("still matches the matched run itself when it is in the scan", () => {
+    const maryJane = expiredLead("run-mary-jane", "Mary Jane", "+15551230021");
+    const smith = expiredLead("run-mary-jane-smith", "Mary-Jane Smith", "+15551230020");
+    const r = matchExpiredClaimReply({
+      runs: [maryJane, smith],
+      from: OWNER,
+      digit: "1",
+      timeframe: "Mary-Jane",
+      nowMs: NOW,
+      matchedRunIds: ["run-mary-jane-smith"]
+    });
+    expect(r.outcome).toBe("warm");
+    if (r.outcome !== "warm") return;
+    expect(r.hit.run.id).toBe("run-mary-jane-smith");
+  });
+});

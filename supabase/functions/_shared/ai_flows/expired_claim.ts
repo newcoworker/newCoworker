@@ -263,12 +263,22 @@ export function matchExpiredClaimReply(args: {
   digit: string;
   timeframe: string;
   nowMs: number;
+  /**
+   * Reversed "<name>, <digit>" replies only: the candidate ids the
+   * whole-word live match identified. When set, ONLY those runs may match;
+   * the typed name must never rematch through matchOfferByLeadName, whose
+   * punctuation flattening can close or arm a different lead than the
+   * whole-word match picked after the matched run vanished between reads.
+   */
+  matchedRunIds?: readonly string[] | null;
 }): ExpiredClaimResolution {
   if (args.digit !== "1") return { outcome: "none" };
   const typed = args.timeframe.trim();
   if (!typed || looksLikeTimeframe(typed)) return { outcome: "none" };
+  const matchedIds = args.matchedRunIds;
+  const runs = matchedIds ? args.runs.filter((row) => matchedIds.includes(row.id)) : args.runs;
   const hits: ExpiredClaimHit[] = [];
-  for (const row of args.runs) {
+  for (const row of runs) {
     const hit = candidateOf(row, args.from, args.nowMs);
     if (hit) hits.push(hit);
   }

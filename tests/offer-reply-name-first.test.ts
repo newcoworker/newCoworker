@@ -562,6 +562,15 @@ describe("telnyx-sms-inbound wiring (source pins)", () => {
     expect(webhook).toContain("nameFirstMatchedRunIds !== null");
   });
 
+  it("constrains late and expired claims to the matched ids", () => {
+    // A matched candidate that vanished between reads must not let the
+    // late/expired matchers rematch the flattened typed name onto a
+    // different lead.
+    expect(webhook).toContain("matchedRunIds: nameFirstMatchedRunIds");
+    expect(webhook).toContain("matchedRunIds: args.matchedRunIds");
+    expect(webhook.split("matchedRunIds: nameFirstMatchedRunIds")).toHaveLength(3);
+  });
+
   it("never feeds the comma branch without the live-candidate match", () => {
     // The only assignment from the reversed form goes through the resolver;
     // there is no direct { digit, timeframe: name } shortcut in the webhook.

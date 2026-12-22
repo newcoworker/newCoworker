@@ -1772,6 +1772,13 @@ type LateClaimArgs = {
    * claims omit it: the sender named the lead.
    */
   yieldToPromptAtMs?: number | null;
+  /**
+   * Reversed "<name>, <digit>" replies: candidate ids the whole-word live
+   * match identified. Late/expired matching is constrained to these ids
+   * and must never rematch the typed name (punctuation flattening could
+   * claim a different lead if the matched run vanished between reads).
+   */
+  matchedRunIds?: string[] | null;
 };
 
 /**
@@ -1904,7 +1911,8 @@ async function tryLateClaim(args: LateClaimArgs): Promise<Response | null> {
     digit,
     timeframe: claimTimeframe,
     nowMs: Date.now(),
-    windowMs: LATE_CLAIM_WINDOW_MS
+    windowMs: LATE_CLAIM_WINDOW_MS,
+    matchedRunIds: args.matchedRunIds
   });
   // The typed name fits two of the sender's lapsed leads. Ask rather than
   // guess, exactly as the live path does: handing the wrong lead to the wrong
@@ -1955,7 +1963,8 @@ async function tryLateClaim(args: LateClaimArgs): Promise<Response | null> {
       messagingProfileId,
       smsFromE164,
       digit,
-      timeframe: claimTimeframe
+      timeframe: claimTimeframe,
+      matchedRunIds: args.matchedRunIds
     });
     if (expiredHandled) return expiredHandled;
     return await consumeAmbiguousOfferReply({
@@ -2248,6 +2257,8 @@ type ExpiredClaimHandlerArgs = {
   smsFromE164: string;
   digit: string;
   timeframe: string;
+  /** Reversed-reply constraint, see LateClaimArgs.matchedRunIds. */
+  matchedRunIds?: string[] | null;
 };
 
 /**
@@ -2267,7 +2278,8 @@ async function tryExpiredClaim(args: ExpiredClaimHandlerArgs): Promise<Response 
     from: args.from,
     digit: args.digit,
     timeframe: typed,
-    nowMs
+    nowMs,
+    matchedRunIds: args.matchedRunIds
   });
   if (resolved.outcome === "none") return null;
   if (resolved.outcome === "ambiguous") {
@@ -5126,7 +5138,8 @@ serve(async (req: Request) => {
           messagingProfileId,
           smsFromE164,
           digit: claimTf.digit,
-          timeframe: claimTf.timeframe
+          timeframe: claimTf.timeframe,
+          matchedRunIds: nameFirstMatchedRunIds
         });
         if (passHandled) return passHandled;
 
@@ -5141,7 +5154,8 @@ serve(async (req: Request) => {
           messagingProfileId,
           smsFromE164,
           digit: claimTf.digit,
-          timeframe: claimTf.timeframe
+          timeframe: claimTf.timeframe,
+          matchedRunIds: nameFirstMatchedRunIds
         });
         if (lateHandled) return lateHandled;
 

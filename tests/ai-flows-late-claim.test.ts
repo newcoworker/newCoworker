@@ -83,6 +83,7 @@ function resolve(
     /** Alerts, bookings, or a live claim path for a different lead are still open. */
     otherPendingSurfaces?: boolean;
     otherSurfacePromptAtMs?: readonly (number | null)[];
+    matchedRunIds?: readonly string[] | null;
   } = {}
 ) {
   return matchLateClaimReply({
@@ -93,7 +94,8 @@ function resolve(
     nowMs: NOW,
     windowMs: DAY_MS,
     ...(opts.otherPendingSurfaces ? { otherPendingSurfaces: true } : {}),
-    ...(opts.otherSurfacePromptAtMs ? { otherSurfacePromptAtMs: opts.otherSurfacePromptAtMs } : {})
+    ...(opts.otherSurfacePromptAtMs ? { otherSurfacePromptAtMs: opts.otherSurfacePromptAtMs } : {}),
+    ...(opts.matchedRunIds !== undefined ? { matchedRunIds: opts.matchedRunIds } : {})
   });
 }
 
@@ -1718,5 +1720,59 @@ describe("matchInboundLateClaim, other pending surfaces", () => {
     expect(r.outcome).toBe("ambiguous");
     if (r.outcome !== "ambiguous") return;
     expect(r.labels).toEqual(expect.arrayContaining(["Abbey Villamil", "Summer Lolling"]));
+  });
+});
+
+describe("matchLateClaimReply, reversed matchedRunIds constraint", () => {
+  // "Mary-Jane, 1" whole-word matched the live "Mary-Jane Smith" run, which
+  // then vanished between the webhook's two candidate reads. The flattened
+  // rematch would exact-hit this different lapsed lead, "Mary Jane".
+  function maryJane() {
+    return row({
+      id: "run-mary-jane",
+      status: "done",
+      routing: { tried: [JASON], offered_log: [JASON], step_index: 5 },
+      vars: { lead_name: "Mary Jane", lead_phone: "+15551230021" }
+    });
+  }
+  function maryJaneSmith() {
+    return row({
+      id: "run-mary-jane-smith",
+      status: "done",
+      routing: { tried: [JASON], offered_log: [JASON], step_index: 5 },
+      vars: { lead_name: "Mary-Jane Smith", lead_phone: "+15551230020" }
+    });
+  }
+
+  it("never rematches the flattened name when the matched run vanished", () => {
+    const r = resolve([maryJane()], {
+      timeframe: "Mary-Jane",
+      matchedRunIds: ["run-mary-jane-smith"]
+    });
+    expect(r.outcome).not.toBe("match");
+    // Sanity: unconstrained, the same reply does claim Mary Jane, which is
+    // exactly the different-lead claim the constraint exists to prevent.
+    const free = resolve([maryJane()], { timeframe: "Mary-Jane" });
+    expect(free.outcome).toBe("match");
+  });
+
+  it("still late-claims the matched run itself when it is in the scan", () => {
+    const smith = maryJaneSmith();
+    const r = resolve([maryJane(), smith], {
+      timeframe: "Mary-Jane",
+      matchedRunIds: ["run-mary-jane-smith"]
+    });
+    expect(r.outcome).toBe("match");
+    if (r.outcome !== "match") return;
+    expect(r.match.row.id).toBe("run-mary-jane-smith");
+    expect(r.match.namedLabel).toBe("Mary-Jane Smith");
+  });
+
+  it("alert/booking prefixed ids match no run row", () => {
+    const r = resolve([maryJane()], {
+      timeframe: "Mary-Jane",
+      matchedRunIds: ["alert:abc", "booking:def"]
+    });
+    expect(r.outcome).not.toBe("match");
   });
 });

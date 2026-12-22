@@ -472,8 +472,23 @@ export function matchLateClaimReply(args: {
    * otherPendingSurfaces when the other surface is pending but untimed.
    */
   otherSurfacePromptAtMs?: readonly (number | null)[];
+  /**
+   * Reversed "<name>, <digit>" replies only: the candidate ids the
+   * whole-word live match identified. When set, ONLY those runs may match
+   * here. The typed name must never rematch through matchOfferByLeadName,
+   * whose punctuation flattening can claim a different lead than the
+   * whole-word match picked ("Mary-Jane, 1" flattening onto a lapsed
+   * "Mary Jane" after the matched "Mary-Jane Smith" vanished between the
+   * webhook's two candidate reads). Alert/booking prefixed ids simply
+   * match no run row.
+   */
+  matchedRunIds?: readonly string[] | null;
 }): LateClaimResolution {
-  const { candidates, from, digit, timeframe, nowMs, windowMs, otherPendingSurfaces } = args;
+  const { from, digit, timeframe, nowMs, windowMs, otherPendingSurfaces } = args;
+  const matchedIds = args.matchedRunIds;
+  const candidates = matchedIds
+    ? args.candidates.filter((row) => matchedIds.includes(row.id))
+    : args.candidates;
   const surfaceClocks = args.otherSurfacePromptAtMs;
   const typed = timeframe.trim();
 
@@ -642,6 +657,8 @@ export async function matchInboundLateClaim(args: {
   timeframe: string;
   nowMs: number;
   windowMs: number;
+  /** Reversed-reply constraint, see matchLateClaimReply. */
+  matchedRunIds?: readonly string[] | null;
 }): Promise<LateClaimResolution> {
   const nowIso = new Date(args.nowMs).toISOString();
   const decide = (otherPendingSurfaces: boolean): LateClaimResolution =>
@@ -652,6 +669,7 @@ export async function matchInboundLateClaim(args: {
       timeframe: args.timeframe,
       nowMs: args.nowMs,
       windowMs: args.windowMs,
+      matchedRunIds: args.matchedRunIds,
       otherPendingSurfaces
     });
 
@@ -685,6 +703,7 @@ export async function matchInboundLateClaim(args: {
     timeframe: args.timeframe,
     nowMs: args.nowMs,
     windowMs: args.windowMs,
+    matchedRunIds: args.matchedRunIds,
     otherSurfacePromptAtMs: surfacePrompts
   });
 }
