@@ -99,6 +99,12 @@ describe("allMcpTools", () => {
         "list_outreach_queue",
         "upsert_outreach_prospect",
         "update_outreach_draft",
+        // Smart Lists (saved segments) and email campaigns, drafts only.
+        "list_segments",
+        "create_segment",
+        "update_segment",
+        "list_email_campaigns",
+        "create_email_campaign_draft",
         // Fleet / per-business system logs (admin System Errors feed with
         // filters). Not bounce-only: event/search/level narrow the same rows.
         "list_system_logs"

@@ -46,7 +46,8 @@ export const MCP_BRIDGE_GATE_KEYS = [
   "update_business_profile",
   "update_business_knowledge",
   "manage_coworker_tools",
-  "manage_meetings"
+  "manage_meetings",
+  "manage_marketing"
 ] as const;
 
 export type McpBridgeGateKey = (typeof MCP_BRIDGE_GATE_KEYS)[number];
@@ -90,7 +91,12 @@ export const MCP_BRIDGE_TOOL_GATES: Readonly<Record<string, McpBridgeGateKey>> =
   get_meeting: "manage_meetings",
   create_meeting: "manage_meetings",
   update_meeting: "manage_meetings",
-  delete_meeting: "manage_meetings"
+  delete_meeting: "manage_meetings",
+  list_segments: "manage_marketing",
+  create_segment: "manage_marketing",
+  update_segment: "manage_marketing",
+  list_email_campaigns: "manage_marketing",
+  create_email_campaign_draft: "manage_marketing"
 };
 
 export const MCP_BRIDGE_TOOL_NAMES: readonly string[] = Object.keys(MCP_BRIDGE_TOOL_GATES);
@@ -139,7 +145,14 @@ export const MCP_BRIDGE_TOOL_ACTIONS: Readonly<Record<string, BusinessAction>> =
   get_meeting: "manage_settings",
   create_meeting: "manage_settings",
   update_meeting: "manage_settings",
-  delete_meeting: "manage_settings"
+  delete_meeting: "manage_settings",
+  // Mirrors the dashboard routes: staff work the Smart Lists, writes and
+  // campaigns sit at manage_settings.
+  list_segments: "view_dashboard",
+  create_segment: "manage_settings",
+  update_segment: "manage_settings",
+  list_email_campaigns: "manage_settings",
+  create_email_campaign_draft: "manage_settings"
 };
 
 /** Handlers that additionally require the literal owner role. */
@@ -234,7 +247,10 @@ export const MCP_BRIDGE_SIDE_EFFECT_TOOLS: ReadonlySet<string> = new Set([
   "update_coworker_tool_settings",
   "create_meeting",
   "update_meeting",
-  "delete_meeting"
+  "delete_meeting",
+  "create_segment",
+  "update_segment",
+  "create_email_campaign_draft"
 ]);
 
 /**
@@ -296,6 +312,11 @@ export function mcpBridgeSideEffectNote(name: string, result: unknown): string {
   if (name === "delete_meeting") {
     return "The Meeting was removed from the Bookings page. Appointments already booked still stand.";
   }
+  if (name === "create_segment") return "The Smart List was created on the Contacts page.";
+  if (name === "update_segment") return "The Smart List was updated on the Contacts page.";
+  if (name === "create_email_campaign_draft") {
+    return "The email campaign draft was saved under Marketing. Nothing was sent or scheduled.";
+  }
   return `The ${name} action went through.`;
 }
 
@@ -329,14 +350,28 @@ export function mcpBridgeDeclaresMeetingTools(
   return names.some((decl) => decl.name === "list_meetings");
 }
 
+/** Same declared-this-turn check for the Smart List / campaign tools. */
+export function mcpBridgeDeclaresMarketingTools(
+  extra: { declarations: ReadonlyArray<{ name: string }> } | null | undefined
+): boolean {
+  const names = extra?.declarations;
+  if (!names) return false;
+  return names.some((decl) => decl.name === "list_segments");
+}
+
 export function mcpBridgeToolsPreamble(opts: {
   creationToolsDeclared: boolean;
   /** Omit or false when list_meetings was not declared this turn. */
   meetingToolsDeclared?: boolean;
+  /** Omit or false when list_segments was not declared this turn. */
+  marketingToolsDeclared?: boolean;
 }): string {
   const creationArm = opts.creationToolsDeclared
     ? " create_aiflow drafts a new one for the owner to activate in the builder;"
     : " there is NO creation tool on this surface, to build a new automation point the owner at dashboard chat or the AiFlows builder;";
+  const marketingArm = opts.marketingToolsDeclared
+    ? "- Smart Lists and email campaigns: list_segments, create_segment, and update_segment manage the saved contact segments on the Contacts page; list_email_campaigns reads the campaigns under Marketing, and create_email_campaign_draft saves an UNSENT draft there. A draft never sends or schedules itself: the owner reviews and sends it from Marketing, so never say a campaign was sent or scheduled after creating a draft.\n"
+    : "";
   const meetingsArm = opts.meetingToolsDeclared
     ? "- Meetings (list_meetings, get_meeting, create_meeting, update_meeting, delete_meeting) are the bookable types on the Bookings page, like a 30 minute Discovery call. They are not appointments already on the calendar. Use the calendar tools to book, move, or cancel an appointment. Confirm before delete_meeting. Payment and Square settings stay on the Bookings page.\n"
     : "";
@@ -348,7 +383,7 @@ export function mcpBridgeToolsPreamble(opts: {
 - edit_aiflow changes a live automation only when its result says applied is true. A staged result, or a confirmationToken, has written nothing: say it is waiting for a yes. Never say it was saved, updated, or applied.
 - set_flow_enabled turns one automation on or off. Never tell the owner you cannot turn an automation on or off. There is no tool that deletes an automation: point them at /dashboard/aiflows, and never say you deleted one.
 - Never tell the owner to call or text a number to test the coworker unless that number is the coworker phone in the CONNECTED INTEGRATIONS line. A number they called personal, or their own cell, is not the test number.
-${meetingsArm}- OUT OF SCOPE, never attempt with any tool; direct the owner to Settings or support instead: changing any phone number (business line, owner phone), plan or billing changes, buying/porting numbers, connecting or disconnecting integrations, bulk deletions, refunds.`;
+${meetingsArm}${marketingArm}- OUT OF SCOPE, never attempt with any tool; direct the owner to Settings or support instead: changing any phone number (business line, owner phone), plan or billing changes, buying/porting numbers, connecting or disconnecting integrations, bulk deletions, refunds.`;
 }
 
 /**

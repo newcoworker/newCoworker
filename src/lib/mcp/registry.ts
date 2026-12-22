@@ -43,6 +43,7 @@ import { businessKnowledgeTools } from "@/lib/mcp/tools/business-knowledge";
 import { coworkerToolSettingsTools } from "@/lib/mcp/tools/coworker-tool-settings";
 import { customTableTools } from "@/lib/mcp/tools/custom-tables";
 import { outreachDraftTools } from "@/lib/mcp/tools/outreach-drafts";
+import { marketingTools } from "@/lib/mcp/tools/marketing";
 import { systemLogTools } from "@/lib/mcp/tools/system-logs";
 import {
   MCP_WIDGETS,
@@ -71,6 +72,7 @@ export const allMcpTools: McpToolDef[] = [
   ...coworkerToolSettingsTools,
   ...customTableTools,
   ...outreachDraftTools,
+  ...marketingTools,
   ...systemLogTools
 ];
 

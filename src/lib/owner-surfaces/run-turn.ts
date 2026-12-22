@@ -34,7 +34,10 @@
  */
 
 import { runInlineChatTurn } from "@/lib/dashboard-chat/inline-turn";
-import { mcpBridgeDeclaresMeetingTools } from "@/lib/dashboard-chat/mcp-bridge";
+import {
+  mcpBridgeDeclaresMarketingTools,
+  mcpBridgeDeclaresMeetingTools
+} from "@/lib/dashboard-chat/mcp-bridge";
 import { OWNER_SMS_EMPTY_RETRY_MIN_MS } from "@/lib/owner-sms/budget";
 import { logger } from "@/lib/logger";
 import {
@@ -266,6 +269,7 @@ export async function runOwnerSurfaceTurn(
       businessContextBlock: context.businessContextBlock,
       bridgeToolsDeclared: Boolean(context.bridgeExtraTools),
       meetingToolsDeclared: mcpBridgeDeclaresMeetingTools(context.bridgeExtraTools),
+      marketingToolsDeclared: mcpBridgeDeclaresMarketingTools(context.bridgeExtraTools),
       transcript
     }),
     userMessage: `[${args.userLabel}] ${text}`,
