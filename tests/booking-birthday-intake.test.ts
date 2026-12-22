@@ -6,7 +6,7 @@ vi.mock("@/lib/supabase/server", () => ({
 }));
 
 import { saveBookingBirthday } from "../src/lib/booking-page/birthday-intake";
-import type { BookingIntakeQuestion } from "../src/lib/booking-page/intake";
+import type { BookingIntakeQuestion, IntakeAnswers } from "../src/lib/booking-page/intake";
 
 const BIZ = "00000000-0000-0000-0000-000000000001";
 const PHONE = "+16025550121";
@@ -76,15 +76,16 @@ describe("birthday question matching (via saveBookingBirthday)", () => {
   });
 
   it("ignores non-birthday labels, non-text questions, and blank answers", async () => {
-    for (const [questions, answers] of [
+    const cases: Array<[BookingIntakeQuestion[], IntakeAnswers]> = [
       [[question({ label: "Favorite color?" })], { q1: "March 5" }],
       [[question({ type: "choice", options: ["March 5", "June 1"] })], { q1: "March 5" }],
       [[question()], { q1: "   " }],
       [[question()], {}],
       [[question()], { q1: ["March 5"] }]
-    ] as const) {
+    ];
+    for (const [questions, answers] of cases) {
       const { db, log } = makeDb([]);
-      const saved = await saveBookingBirthday(BIZ, PHONE, [...questions], answers, db);
+      const saved = await saveBookingBirthday(BIZ, PHONE, questions, answers, db);
       expect(saved).toBe(false);
       expect(log).toEqual([]);
     }
