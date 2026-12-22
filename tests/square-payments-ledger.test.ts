@@ -312,7 +312,7 @@ function mockDb(queue: Result[], rpcQueue: Result[] = []) {
     chains.push(c);
     return c;
   });
-  const rpc = vi.fn(() =>
+  const rpc = vi.fn((..._args: unknown[]) =>
     Promise.resolve(rpcRemaining.shift() ?? { data: null, error: null })
   );
   return { from, chains, rpc };
