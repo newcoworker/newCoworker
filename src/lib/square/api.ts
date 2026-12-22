@@ -19,6 +19,7 @@ import {
   customerSearchBody,
   firstCustomerId,
   parseCatalogVariations,
+  parseCustomerIds,
   parseCreatedCustomerId,
   parseMerchantName,
   parsePaymentLink,
@@ -217,6 +218,40 @@ export async function upsertSquareCustomer(
     fetchImpl
   );
   return parseCreatedCustomerId(created.body);
+}
+
+/**
+ * Square customer ids whose profile carries any of these emails or
+ * phones (exact search, no creation). Privacy erasure uses this to
+ * find customer-only ledger rows: a POS payment can store customer_id
+ * before email/phone resolve, and with no local email/phone row the
+ * Square profile is the only link back to the person.
+ */
+export async function findSquareCustomerIds(
+  conn: SquareConnectionRow,
+  input: { emails: string[]; phones: string[] },
+  fetchImpl?: FetchImpl
+): Promise<{ customerIds: string[]; conn: SquareConnectionRow }> {
+  let current = conn;
+  const ids = new Set<string>();
+  const searches: Array<["email_address" | "phone_number", string]> = [
+    ...input.emails.map((email): ["email_address", string] => ["email_address", email]),
+    ...input.phones.map((phone): ["phone_number", string] => ["phone_number", phone])
+  ];
+  for (const [field, value] of searches) {
+    const result = await squareAuthorized(
+      current,
+      {
+        method: "POST",
+        path: "/v2/customers/search",
+        body: customerSearchBody(field, value)
+      },
+      fetchImpl
+    );
+    current = result.conn;
+    for (const id of parseCustomerIds(result.body)) ids.add(id);
+  }
+  return { customerIds: [...ids], conn: current };
 }
 
 export async function createSquarePaymentLink(

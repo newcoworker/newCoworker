@@ -16,6 +16,12 @@ vi.mock("@/lib/logger", () => ({
 vi.mock("@/lib/vps/sync-vault", () => ({
   syncVaultToVps: vi.fn()
 }));
+vi.mock("@/lib/db/square-connections", () => ({
+  getActiveSquareConnection: vi.fn(async () => null)
+}));
+vi.mock("@/lib/square/api", () => ({
+  findSquareCustomerIds: vi.fn(async () => ({ customerIds: [], conn: null }))
+}));
 
 import {
   EndUserDeletionError,
@@ -28,6 +34,8 @@ import { residencyModeFor } from "@/lib/residency/read";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { syncVaultToVps } from "@/lib/vps/sync-vault";
 import { logger } from "@/lib/logger";
+import { getActiveSquareConnection } from "@/lib/db/square-connections";
+import { findSquareCustomerIds } from "@/lib/square/api";
 
 const BIZ = "biz-1";
 const E164 = "+15551234567";
@@ -73,6 +81,11 @@ function makeApi(overrides: Partial<{ select: unknown; delete: unknown }> = {}) 
 beforeEach(() => {
   vi.clearAllMocks();
   vi.mocked(residencyModeFor).mockResolvedValue("supabase");
+  vi.mocked(getActiveSquareConnection).mockResolvedValue(null);
+  vi.mocked(findSquareCustomerIds).mockResolvedValue({
+    customerIds: [],
+    conn: null as never
+  });
   vi.mocked(syncVaultToVps).mockResolvedValue({
     ok: true,
     hostingerVpsId: "h-1",
@@ -527,6 +540,93 @@ describe("deleteEndUserData, central-only tenants", () => {
       );
     }
   );
+
+
+  it("redacts customer-only square_payments rows by collected customer id", async () => {
+    vi.mocked(getActiveSquareConnection).mockResolvedValue({
+      business_id: BIZ
+    } as never);
+    vi.mocked(findSquareCustomerIds).mockResolvedValue({
+      // Found only through the Square profile: no local email/phone row.
+      customerIds: ["cust-search"],
+      conn: null as never
+    });
+    const db = makeCentralDb({
+      // Checkout deletes return their square_customer_id.
+      "square_booking_payments#1": {
+        data: [{ id: "chk-1", square_customer_id: "cust-checkout" }, { id: "chk-2", square_customer_id: null }],
+        error: null
+      },
+      "square_booking_payments#2": { data: [{ id: "chk-3", square_customer_id: "" }], error: null },
+      // Ledger pre-reads: phone axis, then email axis.
+      "square_payments#1": {
+        data: [{ customer_id: "cust-ledger" }, { customer_id: null }, { customer_id: 7 }],
+        error: null
+      },
+      "square_payments#2": { data: [{ customer_id: "cust-ledger" }], error: null },
+      // Redactions: phone, email, then customer-id pass.
+      "square_payments#3": { data: [{ id: "p1" }], error: null },
+      "square_payments#4": { data: [{ id: "p2" }], error: null },
+      "square_payments#5": { data: [{ id: "p3" }, { id: "p4" }], error: null }
+    });
+    const res = await deleteEndUserData(
+      BIZ,
+      { e164: E164, email: EMAIL },
+      { client: db as never }
+    );
+    const byTable = Object.fromEntries(res.tables.map((t) => [t.table, t]));
+    expect(byTable.square_booking_payments.central).toBe(3);
+    expect(byTable.square_payments.central).toBe(4);
+    expect(findSquareCustomerIds).toHaveBeenCalledWith(
+      expect.objectContaining({ business_id: BIZ }),
+      { emails: ["person@example.com"], phones: [E164] }
+    );
+    const squareChains = db.from.mock.calls
+      .map((c, i) => ({ table: c[0], chain: db.from.mock.results[i]?.value }))
+      .filter((entry) => entry.table === "square_payments")
+      .map((entry) => entry.chain as { in: { mock: { calls: unknown[][] } } });
+    expect(squareChains[4].in.mock.calls).toContainEqual([
+      "customer_id",
+      ["cust-checkout", "cust-ledger", "cust-search"]
+    ]);
+  });
+
+  it("Square customer search failure never blocks local erasure", async () => {
+    vi.mocked(getActiveSquareConnection).mockResolvedValue({
+      business_id: BIZ
+    } as never);
+    vi.mocked(findSquareCustomerIds).mockRejectedValueOnce(new Error("square down"));
+    const db = makeCentralDb({
+      "square_payments#1": { data: [{ customer_id: "cust-1" }], error: null },
+      "square_payments#2": { data: [{ id: "p1" }], error: null },
+      "square_payments#3": { data: [{ id: "p2" }], error: null }
+    });
+    const res = await deleteEndUserData(BIZ, { e164: E164 }, { client: db as never });
+    const byTable = Object.fromEntries(res.tables.map((t) => [t.table, t]));
+    expect(byTable.square_payments.central).toBe(2);
+    expect(logger.warn).toHaveBeenCalledWith(
+      "privacy deletion: Square customer search failed",
+      expect.objectContaining({ error: "square down" })
+    );
+
+    vi.mocked(getActiveSquareConnection).mockRejectedValueOnce("string failure");
+    const again = makeCentralDb({});
+    await deleteEndUserData(BIZ, { e164: E164 }, { client: again as never });
+    expect(logger.warn).toHaveBeenCalledWith(
+      "privacy deletion: Square customer search failed",
+      expect.objectContaining({ error: "string failure" })
+    );
+  });
+
+  it("customer-id redaction failure throws the typed error", async () => {
+    const db = makeCentralDb({
+      "square_payments#1": { data: [{ customer_id: "cust-1" }], error: null },
+      "square_payments#5": { data: null, error: { message: "boom" } }
+    });
+    await expect(
+      deleteEndUserData(BIZ, { e164: E164, email: EMAIL }, { client: db as never })
+    ).rejects.toThrow(/square_payments \(customer\): boom/);
+  });
 
   it("uses the default service client when none is injected", async () => {
     const db = makeCentralDb();

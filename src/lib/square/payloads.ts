@@ -163,6 +163,20 @@ export function firstCustomerId(body: unknown): string | null {
   return typeof id === "string" && id.length > 0 ? id : null;
 }
 
+/** Every customer id in a /v2/customers/search response. */
+export function parseCustomerIds(body: unknown): string[] {
+  if (typeof body !== "object" || body === null) return [];
+  const customers = (body as { customers?: unknown }).customers;
+  if (!Array.isArray(customers)) return [];
+  const ids: string[] = [];
+  for (const customer of customers) {
+    if (typeof customer !== "object" || customer === null) continue;
+    const id = (customer as { id?: unknown }).id;
+    if (typeof id === "string" && id.length > 0) ids.push(id);
+  }
+  return ids;
+}
+
 export function parseCreatedCustomerId(body: unknown): string | null {
   if (typeof body !== "object" || body === null) return null;
   const customer = (body as { customer?: unknown }).customer;

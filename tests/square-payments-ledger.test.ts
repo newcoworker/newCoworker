@@ -13,12 +13,14 @@ vi.mock("@/lib/supabase/server", () => ({
 }));
 
 import {
+  parseCustomerIds,
   parseSquareCustomerContact,
   parseSquarePayment,
   parseSquarePaymentsList,
   type SquarePaymentRecord
 } from "@/lib/square/payloads";
 import {
+  findSquareCustomerIds,
   getSquareCustomerContact,
   getSquarePayment,
   listSquarePaymentsPage
@@ -172,6 +174,46 @@ describe("Square customer contact parsing", () => {
     expect(parseSquareCustomerContact({ customer: {} })).toEqual({ email: null, phone: null });
     expect(parseSquareCustomerContact({ customer: null })).toEqual({ email: null, phone: null });
     expect(parseSquareCustomerContact(null)).toEqual({ email: null, phone: null });
+  });
+});
+
+describe("Square customer search", () => {
+  it("parses every customer id, skipping malformed entries", () => {
+    expect(
+      parseCustomerIds({
+        customers: [{ id: "C1" }, { id: "" }, { id: 7 }, null, "x", { id: "C2" }]
+      })
+    ).toEqual(["C1", "C2"]);
+    expect(parseCustomerIds({ customers: "nope" })).toEqual([]);
+    expect(parseCustomerIds(null)).toEqual([]);
+    expect(parseCustomerIds("x")).toEqual([]);
+    expect(parseCustomerIds({})).toEqual([]);
+  });
+
+  it("searches by each email and phone, deduping ids", async () => {
+    const bodies: unknown[] = [];
+    const fetchImpl = vi.fn(async (_url: string, init?: { body?: string }) => {
+      bodies.push(JSON.parse(init?.body ?? "{}"));
+      return jsonResponse(200, {
+        customers: bodies.length === 1 ? [{ id: "C1" }, { id: "C2" }] : [{ id: "C2" }]
+      });
+    });
+    const found = await findSquareCustomerIds(
+      conn(),
+      { emails: ["liz@example.com"], phones: ["+14805550100"] },
+      fetchImpl as never
+    );
+    expect(found.customerIds).toEqual(["C1", "C2"]);
+    expect(bodies).toEqual([
+      { query: { filter: { email_address: { exact: "liz@example.com" } } } },
+      { query: { filter: { phone_number: { exact: "+14805550100" } } } }
+    ]);
+
+    const none = vi.fn(async () => jsonResponse(200, { customers: [] }));
+    await expect(
+      findSquareCustomerIds(conn(), { emails: [], phones: [] }, none as never)
+    ).resolves.toMatchObject({ customerIds: [] });
+    expect(none).not.toHaveBeenCalled();
   });
 });
 
