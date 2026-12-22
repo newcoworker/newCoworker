@@ -464,8 +464,39 @@ describe("dropLiveTransferredSettlements", () => {
   });
   const load =
     (byId: Record<string, string[]>) =>
-    async (ids: string[]): Promise<ReadonlyMap<string, readonly string[]>> =>
-      new Map(ids.filter((id) => id in byId).map((id) => [id, byId[id]]));
+    async (ids: string[]) =>
+      new Map(
+        ids
+          .filter((id) => id in byId)
+          .map((id) => [
+            id,
+            {
+              handoffStatuses: byId[id],
+              singleLegTransferAt: null,
+              singleLegTransferEndedAt: null
+            }
+          ])
+      );
+  const loadMarker =
+    (
+      byId: Record<
+        string,
+        { at: string | null; endedAt?: string | null; statuses?: string[] }
+      >
+    ) =>
+    async (ids: string[]) =>
+      new Map(
+        ids
+          .filter((id) => id in byId)
+          .map((id) => [
+            id,
+            {
+              handoffStatuses: byId[id].statuses ?? [],
+              singleLegTransferAt: byId[id].at,
+              singleLegTransferEndedAt: byId[id].endedAt ?? null
+            }
+          ])
+      );
 
   it("does not load handoffs when nothing is stuck", async () => {
     const loader = vi.fn(async () => null);
@@ -516,6 +547,89 @@ describe("dropLiveTransferredSettlements", () => {
     expect(
       await dropLiveTransferredSettlements(rows, NOW_MS, load({ "cc-edge": ["ringing"] }))
     ).toEqual([]);
+  });
+
+  it("drops a live single-leg transfer with no handoff session", async () => {
+    // transfer_to_owner / place_ai_call live transfer: no handoff row,
+    // only the marker on the reservation. 49 minutes into the human
+    // conversation the settlement is unfinalized on purpose.
+    const rows = [stuck("cc-single-leg", 49 * 60_000)];
+    const at = new Date(NOW_MS - 49 * 60_000).toISOString();
+    expect(
+      await dropLiveTransferredSettlements(
+        rows,
+        NOW_MS,
+        loadMarker({ "cc-single-leg": { at } })
+      )
+    ).toEqual([]);
+  });
+
+  it("keeps a single-leg transfer whose marker has ended", async () => {
+    const rows = [stuck("cc-single-leg-done", 49 * 60_000)];
+    const at = new Date(NOW_MS - 49 * 60_000).toISOString();
+    const endedAt = new Date(NOW_MS - 40 * 60_000).toISOString();
+    expect(
+      await dropLiveTransferredSettlements(
+        rows,
+        NOW_MS,
+        loadMarker({ "cc-single-leg-done": { at, endedAt } })
+      )
+    ).toEqual(rows);
+  });
+
+  it("keeps a row with no marker and no handoff session", async () => {
+    const rows = [stuck("cc-no-marker", 49 * 60_000)];
+    expect(
+      await dropLiveTransferredSettlements(
+        rows,
+        NOW_MS,
+        loadMarker({ "cc-no-marker": { at: null } })
+      )
+    ).toEqual(rows);
+  });
+
+  it("alerts again once the single-leg marker passes the 4-hour backstop", async () => {
+    const rows = [stuck("cc-single-leg-abandoned", 4 * 3_600_000 + 60_000)];
+    const at = new Date(NOW_MS - (4 * 3_600_000 + 60_000)).toISOString();
+    expect(
+      await dropLiveTransferredSettlements(
+        rows,
+        NOW_MS,
+        loadMarker({ "cc-single-leg-abandoned": { at } })
+      )
+    ).toEqual(rows);
+  });
+
+  it("measures the marker backstop from the later of marker and first signal", async () => {
+    // First signal (AI media end) is past the backstop, but the marker
+    // is younger: the transfer is still inside its window.
+    const rows = [stuck("cc-single-leg-late-marker", 4 * 3_600_000 + 60_000)];
+    const at = new Date(NOW_MS - 60 * 60_000).toISOString();
+    expect(
+      await dropLiveTransferredSettlements(
+        rows,
+        NOW_MS,
+        loadMarker({ "cc-single-leg-late-marker": { at } })
+      )
+    ).toEqual([]);
+  });
+
+  it("keeps a row whose marker timestamp is unparseable", async () => {
+    const rows = [stuck("cc-single-leg-junk", 49 * 60_000)];
+    expect(
+      await dropLiveTransferredSettlements(
+        rows,
+        NOW_MS,
+        loadMarker({ "cc-single-leg-junk": { at: "nope" } })
+      )
+    ).toEqual(rows);
+  });
+
+  it("keeps every row when the transfer-state read fails", async () => {
+    const rows = [stuck("cc-single-leg-live", 49 * 60_000)];
+    expect(await dropLiveTransferredSettlements(rows, NOW_MS, async () => null)).toEqual(
+      rows
+    );
   });
 });
 
@@ -1984,6 +2098,9 @@ describe("voice health cron stays on the auto-recovery path", () => {
     expect(stuckLog).toBeGreaterThan(dropLive);
     expect(handler).toContain('from("voice_handoff_sessions")');
     expect(handler).toContain("voice_handoff_sessions select failed");
+    expect(handler).toContain('from("voice_reservations")');
+    expect(handler).toContain("single_leg_transfer_at");
+    expect(handler).toContain("voice_reservations select failed");
     expect(handler).toContain("planVoiceHealthEmails");
     expect(handler).toContain("loadBridgeActivityCounts");
     expect(handler).toContain("also_close");

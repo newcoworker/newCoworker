@@ -212,6 +212,41 @@ describe("warm_transfer_notify client_state", () => {
     expect(cs).toBe(`wt:${BIZ}:+16025550101:+16025550102`);
   });
 
+  it("round-trips a bridge leg carrying the A-leg id and business number", () => {
+    // The wt: webhook leg id is the B leg, not the reservation id, so a
+    // bridge leg carries the A-leg id for the hangup path to end the
+    // single-leg transfer marker and settle the A-leg reservation. The
+    // id contains ':' and the bn segment still trails it.
+    const aLeg = "v3:AbC123xyz";
+    const cs = encodeWtClientState({
+      businessId: BIZ,
+      callerE164: "+16025550101",
+      recipientE164: "+16025550102",
+      kind: "bridge",
+      aLegCallControlId: aLeg,
+      businessNumberE164: "+15550001002"
+    });
+    expect(cs).toBe(
+      `wt:${BIZ}:+16025550101:+16025550102:bridge:${aLeg}:bn:+15550001002`
+    );
+    expect(parseWtClientState(cs)).toEqual({
+      businessId: BIZ,
+      callerE164: "+16025550101",
+      recipientE164: "+16025550102",
+      kind: "bridge",
+      aLegCallControlId: aLeg,
+      businessNumberE164: "+15550001002"
+    });
+    const b64 = Buffer.from(cs, "utf8").toString("base64");
+    expect(parseWtClientState(b64)?.aLegCallControlId).toBe(aLeg);
+    // An empty A-leg id on a bridge leg is malformed, and a caller_rule
+    // leg still never carries one.
+    expect(parseWtClientState(`wt:${BIZ}:+1602:+1603:bridge:`)).toBeNull();
+    expect(
+      parseWtClientState(`wt:${BIZ}:+1602:+1603:caller_rule:v3:AbC123xyz`)
+    ).toBeNull();
+  });
+
   it("returns null for a six-segment state with an unknown kind", () => {
     expect(
       parseWtClientState(`wt:${BIZ}:+1602:+1603:mystery:v3:AbC123xyz`)
@@ -380,10 +415,12 @@ describe("round 5: cue legs with Telnyx v3: call_control_ids", () => {
     expect(shouldSendDelayedSuccess(true)).toBe(false);
   });
 
-  it("still returns null for bridge and caller_rule legs with an extra segment", () => {
+  it("reads a bridge extra segment as the A-leg id, still rejects caller_rule", () => {
+    // Bridge legs now carry the A-leg id after :bridge: so the hangup
+    // path can settle the A-leg reservation. Caller-rule legs never do.
     expect(
-      parseWtClientState(`wt:${R5_BIZ}:+16025550100:+16025550101:bridge:extra`)
-    ).toBeNull();
+      parseWtClientState(`wt:${R5_BIZ}:+16025550100:+16025550101:bridge:v3:AbC123xyz`)
+    ).toMatchObject({ kind: "bridge", aLegCallControlId: "v3:AbC123xyz" });
     expect(
       parseWtClientState(`wt:${R5_BIZ}:+16025550100:+16025550101:caller_rule:extra`)
     ).toBeNull();

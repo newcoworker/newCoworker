@@ -25,7 +25,11 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
 import type { SupabaseClient } from "@supabase/supabase-js";
-import { stampTransferInitiated } from "../vps/voice-bridge/src/transfer-stamps";
+import {
+  clearSingleLegTransfer,
+  recordSingleLegTransfer,
+  stampTransferInitiated
+} from "../vps/voice-bridge/src/transfer-stamps";
 
 const stamps = readFileSync("vps/voice-bridge/src/transfer-stamps.ts", "utf8");
 const index = readFileSync("vps/voice-bridge/src/index.ts", "utf8");
@@ -54,9 +58,9 @@ describe("stampTransferInitiated uses only the atomic RPC", () => {
   });
 
   it("source pin: index.ts wires both transfer sites to the imported stamp", () => {
-    expect(index).toContain(
-      'import { stampTransferInitiated } from "./transfer-stamps.js";'
-    );
+    expect(index).toContain("recordSingleLegTransfer");
+    expect(index).toContain("clearSingleLegTransfer");
+    expect(index).toContain("stampTransferInitiated");
     expect(index.split("await stampTransferInitiated(supabase, callControlId);").length - 1).toBe(
       2
     );
@@ -96,6 +100,86 @@ describe("stampTransferInitiated uses only the atomic RPC", () => {
       await expect(stampTransferInitiated(client, "cc-1")).resolves.toBeUndefined();
       expect(err).toHaveBeenCalledWith(
         "voice-bridge: transfer_initiated stamp failed",
+        expect.any(Error)
+      );
+    } finally {
+      err.mockRestore();
+    }
+  });
+});
+
+describe("single-leg transfer marker stamps", () => {
+  it("source pin: both single-leg paths record on success and clear on failure", () => {
+    // Receptionist transfer_to_owner and place_ai_call live transfer.
+    // The reach_teammate ladder is a handoff chain and never marks.
+    expect(
+      index.split("await recordSingleLegTransfer(supabase, callControlId);").length - 1
+    ).toBe(2);
+    expect(
+      index.split("await clearSingleLegTransfer(supabase, callControlId);").length - 1
+    ).toBe(2);
+    // The wt: client_state carries the A-leg id after :bridge: on both
+    // paths, so the hangup webhook can settle the A-leg reservation.
+    expect(
+      index.split(":bridge:${callControlId}:bn:${fromDid}").length - 1
+    ).toBe(2);
+    expect(stamps).toContain('supabase.rpc("voice_record_single_leg_transfer"');
+    expect(stamps).toContain('supabase.rpc("voice_clear_single_leg_transfer"');
+  });
+
+  it("records the marker through the RPC and never touches from()", async () => {
+    const { client, rpc, from } = fakeSupabase();
+    await recordSingleLegTransfer(client, "cc-1");
+    expect(rpc).toHaveBeenCalledTimes(1);
+    expect(rpc).toHaveBeenCalledWith("voice_record_single_leg_transfer", {
+      p_call_control_id: "cc-1"
+    });
+    expect(from).not.toHaveBeenCalled();
+  });
+
+  it("clears the marker through the RPC and never touches from()", async () => {
+    const { client, rpc, from } = fakeSupabase();
+    await clearSingleLegTransfer(client, "cc-1");
+    expect(rpc).toHaveBeenCalledTimes(1);
+    expect(rpc).toHaveBeenCalledWith("voice_clear_single_leg_transfer", {
+      p_call_control_id: "cc-1"
+    });
+    expect(from).not.toHaveBeenCalled();
+  });
+
+  it("logs RPC errors and does not throw, so a transfer never fails on bookkeeping", async () => {
+    const { client, rpc } = fakeSupabase();
+    rpc.mockResolvedValue({ error: { message: "marker failed" } });
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await expect(recordSingleLegTransfer(client, "cc-1")).resolves.toBeUndefined();
+      await expect(clearSingleLegTransfer(client, "cc-1")).resolves.toBeUndefined();
+      expect(err).toHaveBeenCalledWith(
+        "voice-bridge: single_leg_transfer stamp failed",
+        { message: "marker failed" }
+      );
+      expect(err).toHaveBeenCalledWith(
+        "voice-bridge: single_leg_transfer clear failed",
+        { message: "marker failed" }
+      );
+    } finally {
+      err.mockRestore();
+    }
+  });
+
+  it("logs thrown RPC errors and does not throw", async () => {
+    const { client, rpc } = fakeSupabase();
+    rpc.mockRejectedValue(new Error("rpc down"));
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await expect(recordSingleLegTransfer(client, "cc-1")).resolves.toBeUndefined();
+      await expect(clearSingleLegTransfer(client, "cc-1")).resolves.toBeUndefined();
+      expect(err).toHaveBeenCalledWith(
+        "voice-bridge: single_leg_transfer stamp failed",
+        expect.any(Error)
+      );
+      expect(err).toHaveBeenCalledWith(
+        "voice-bridge: single_leg_transfer clear failed",
         expect.any(Error)
       );
     } finally {

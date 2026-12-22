@@ -823,3 +823,95 @@ describe("voice sweep live transferred call migration", () => {
   });
 });
 
+
+const voiceSingleLegTransferMigration = readFileSync(
+  join(
+    repoRoot,
+    "supabase/migrations/20261222210414_voice_single_leg_transfer_marker.sql"
+  ),
+  "utf8"
+);
+
+describe("voice single-leg transfer marker migration", () => {
+  it("adds the marker columns to voice_reservations, not a handoff row", () => {
+    expect(voiceSingleLegTransferMigration).toMatch(
+      /alter table voice_reservations\s+add column if not exists single_leg_transfer_at timestamptz,\s+add column if not exists single_leg_transfer_ended_at timestamptz/
+    );
+    expect(voiceSingleLegTransferMigration).not.toMatch(
+      /insert into voice_handoff_sessions/
+    );
+    expect(voiceSingleLegTransferMigration).not.toMatch(/create table/);
+  });
+
+  it("grants the marker RPCs to service_role", () => {
+    for (const fn of [
+      "voice_record_single_leg_transfer",
+      "voice_clear_single_leg_transfer",
+      "voice_end_single_leg_transfer"
+    ]) {
+      expect(voiceSingleLegTransferMigration).toMatch(
+        new RegExp(`create or replace function ${fn}\\(p_call_control_id text\\)`)
+      );
+      expect(voiceSingleLegTransferMigration).toMatch(
+        new RegExp(`grant execute on function ${fn}\\(text\\) to service_role`)
+      );
+    }
+    // Ending returns true only for a live marker on a slot-holding
+    // reservation, which is the webhook signal to settle the A leg.
+    expect(voiceSingleLegTransferMigration).toMatch(
+      /voice_end_single_leg_transfer[\s\S]*?single_leg_transfer_at is not null\s+and single_leg_transfer_ended_at is null/
+    );
+  });
+
+  it("gives the ended-media case a 2-minute grace and skips a live marker", () => {
+    expect(voiceSingleLegTransferMigration).toMatch(
+      /create or replace function voice_sweep_finished_reservations\(\)/
+    );
+    // Hangup race: the latest ended_at must be at least 2 minutes old.
+    expect(voiceSingleLegTransferMigration).toMatch(
+      /select max\(a\.ended_at\)[\s\S]*?\) <= now\(\) - interval '2 minutes'/
+    );
+    // Live marker: recorded, not ended, inside the 4-hour backstop
+    // measured from the later of the marker and the media end.
+    expect(voiceSingleLegTransferMigration).toMatch(
+      /r\.single_leg_transfer_at is not null\s+and r\.single_leg_transfer_ended_at is null\s+and greatest\(\s*r\.single_leg_transfer_at,/
+    );
+    expect(voiceSingleLegTransferMigration).toMatch(
+      /grant execute on function voice_sweep_finished_reservations\(\) to service_role/
+    );
+    // Scoped change: no maintenance bundle, finalize, or billing rewrite.
+    expect(voiceSingleLegTransferMigration).not.toMatch(
+      /create or replace function voice_run_maintenance_sweeps/
+    );
+    expect(voiceSingleLegTransferMigration).not.toMatch(
+      /create or replace function voice_try_finalize_settlement/
+    );
+    expect(voiceSingleLegTransferMigration).not.toMatch(
+      /create or replace function voice_sweep_stale_reservations/
+    );
+    expect(voiceSingleLegTransferMigration).not.toMatch(
+      /create or replace function voice_reap_ended_active_sessions/
+    );
+  });
+
+  it("stale-settlement and zombie sweeps skip a live marker", () => {
+    expect(voiceSingleLegTransferMigration).toMatch(
+      /create or replace function voice_sweep_stale_settlements\(p_min_age text default '15 minutes'\)/
+    );
+    expect(voiceSingleLegTransferMigration).toMatch(
+      /greatest\(r\.single_leg_transfer_at, s\.first_signal_at\)\s+>= now\(\) - interval '4 hours'/
+    );
+    expect(voiceSingleLegTransferMigration).toMatch(
+      /grant execute on function voice_sweep_stale_settlements\(text\) to service_role/
+    );
+    expect(voiceSingleLegTransferMigration).toMatch(
+      /create or replace function voice_sweep_zombie_active_sessions\(\s*p_stale interval default interval '15 minutes',\s*p_hard interval default interval '24 hours'\s*\)/
+    );
+    expect(voiceSingleLegTransferMigration).toMatch(
+      /greatest\(r\.single_leg_transfer_at, s\.last_seen_at\)\s+>= now\(\) - interval '4 hours'/
+    );
+    expect(voiceSingleLegTransferMigration).toMatch(
+      /grant execute on function voice_sweep_zombie_active_sessions\(interval, interval\) to service_role/
+    );
+  });
+});
