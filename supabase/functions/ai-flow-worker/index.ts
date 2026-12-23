@@ -4704,7 +4704,10 @@ function reminderPhoneVar(scope: Scope, key: string): string | null {
  * skip) is eligible. Teammate, toRef, group, and owner-facing sends
  * keep their existing semantics untouched.
  */
-function reminderPhoneFallbackApplicable(step: FlowStep, scope: Scope): boolean {
+function reminderPhoneFallbackApplicable(
+  step: FlowStep,
+  scope: Scope
+): step is Extract<FlowStep, { type: "send_sms" } | { type: "send_whatsapp" }> {
   if (step.type !== "send_sms" && step.type !== "send_whatsapp") return false;
   if (step.toAgentName || step.toAgentNameVar || step.toRef) return false;
   if (step.type === "send_sms" && (step.replyToGroup || step.ownerFacing)) return false;
