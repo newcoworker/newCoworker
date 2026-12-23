@@ -20,6 +20,7 @@ import {
   type PhoneCountry
 } from "./engine.ts";
 import { normalizeMarkerValue } from "./page_markers.ts";
+import type { ReminderPhoneSource } from "./reminder_phone_fallback.ts";
 import { triggeringMessageText } from "./referral_identity.ts";
 import { branchChoiceVar, chooseBranchArm } from "./branching.ts";
 import { isHomeLightContactDetailRead } from "./homelight_contact_retry.ts";
@@ -574,6 +575,17 @@ export type StepAction =
        * failing the run, a lead-data gap is not a flow-config bug.
        */
       skipReason?: string;
+      /**
+       * Set by the worker (never the planner) when a calendar
+       * event_start reminder's missing recipient was resolved from a
+       * saved contact / lead record (NCPO-134). The worker runs the
+       * full lead-send protections on the resolved number, including
+       * do-not-contact on reminderPhoneEmail, and records the source
+       * in the step result.
+       */
+      reminderPhoneSource?: ReminderPhoneSource;
+      /** Invitee email paired with a reminderPhoneSource resolution. */
+      reminderPhoneEmail?: string;
     }
   | {
       /**
@@ -592,6 +604,10 @@ export type StepAction =
       body: string;
       /** Templated recipient resolved to nothing usable → skip, not fail. */
       skipReason?: string;
+      /** Worker-set reminder phone fallback source; see send_sms. */
+      reminderPhoneSource?: ReminderPhoneSource;
+      /** Invitee email paired with a reminderPhoneSource resolution. */
+      reminderPhoneEmail?: string;
     }
   | {
       /**

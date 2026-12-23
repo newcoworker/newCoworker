@@ -52,6 +52,18 @@ import {
   type ReminderGuardLookups,
   type ReminderGuardMessage
 } from "../_shared/ai_flows/reminder_reschedule_guard.ts";
+import {
+  eventTitleFromWindowText,
+  formatReminderEventTime,
+  inviteeNameFromWindowText,
+  reminderNoPhoneOwnerMessage,
+  resolveReminderPhoneFallback,
+  websiteHostsFromWindowText,
+  type ReminderFallbackContactRow,
+  type ReminderFallbackLeadRow,
+  type ReminderPhoneResolution,
+  type ReminderPhoneSource
+} from "../_shared/ai_flows/reminder_phone_fallback.ts";
 import { edgeIsVpsReadMode, edgeReadMovedRowsOrNull } from "../_shared/residency.ts";
 import {
   BOOKING_LINK_CLICK_LOOKBACK_DAYS,
@@ -123,6 +135,7 @@ import {
 import {
   contactAliasOrFilter,
   contactKeyEmail,
+  emailContactKey,
   emailIlikePattern,
   isEmailContactKey,
   isEmptyPhoneValue
@@ -259,6 +272,7 @@ import {
 } from "../_shared/ai_flows/notify_batch.ts";
 import {
   CALL_NOT_PLACED_SENTINEL,
+  EMPTYISH_RECIPIENTS,
   MAX_WAIT_MINUTES,
   SHARE_URL_TOKEN,
   emailExtractTransportOutcome,
@@ -2647,6 +2661,13 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
       // A step whose `when` guard is unmet skips inside runStep anyway.
       (!step.when || evaluateStepCondition(step.when, scope))
     ) {
+      // Reminder phone fallback (NCPO-134) resolves BEFORE the guard
+      // so a fallback recipient is still held on a reschedule/cancel
+      // signal, and a no-phone reminder alerts the owner once here
+      // instead of skipping silently in the send step.
+      if (step.type === "send_sms" || step.type === "send_whatsapp") {
+        await maybeResolveReminderPhoneFallback(supabase, run, def, index, step, scope);
+      }
       const reminderSkip = await reminderGuardStepSkip(supabase, run, def, index, step, scope);
       if (reminderSkip !== null) {
         await recordStep(supabase, run, index, step, "skipped", { skipped: reminderSkip });
@@ -4069,6 +4090,15 @@ async function reminderGuardRecipients(
     to = resolved?.phone ?? "";
   } else {
     to = renderTemplate(step.to ?? "", scope).trim();
+    // Reminder phone fallback (NCPO-134): the event carried no phone
+    // but a saved contact / lead record did. Gate that recipient
+    // exactly like an extracted one.
+    if (
+      (!to || EMPTYISH_RECIPIENTS.includes(to.toLowerCase())) &&
+      reminderPhoneVar(scope, REMINDER_PHONE_TEMPLATE_VAR) === (step.to ?? "")
+    ) {
+      to = reminderPhoneVar(scope, REMINDER_PHONE_PHONE_VAR) ?? to;
+    }
   }
   const phone = normalizeE164(to);
   if (phone === null) return [];
@@ -4136,12 +4166,32 @@ function reminderGuardInvitee(scope: Scope, recipient: ReminderGuardRecipient): 
   const coworkerEmail = scope.coworker?.email?.trim().toLowerCase() ?? "";
   if (coworkerEmail.length > 0) emails.delete(coworkerEmail);
 
+  // Reminder phone fallback (NCPO-134): the resolved number is the
+  // invitee by construction, paired with the invitee email, even
+  // though no event/var phone named it. phoneKnownInvitee stays
+  // based on the event-known phones so the caller's staff check
+  // still runs on a fallback number.
+  const fallbackPhone = reminderPhoneVar(scope, REMINDER_PHONE_PHONE_VAR);
+  const fallbackEmail = reminderPhoneVar(scope, REMINDER_PHONE_EMAIL_VAR);
+  const recipientIsFallback =
+    fallbackPhone !== null && recipient.phone === fallbackPhone;
+  if (recipientIsFallback) {
+    pairs.push({ phone: fallbackPhone, email: fallbackEmail });
+    if (fallbackEmail !== null) emails.add(fallbackEmail);
+  }
   const phoneKnownInvitee = recipient.phone !== null && phones.has(recipient.phone);
   const emailKnownInvitee = recipient.email !== null && emails.has(recipient.email);
   let isInvitee = true;
   if (recipient.email !== null && recipient.email === fromText.organizerEmail) isInvitee = false;
   if (recipient.email !== null && recipient.email === coworkerEmail) isInvitee = false;
-  if (recipient.phone !== null && phones.size > 0 && !phoneKnownInvitee) isInvitee = false;
+  if (
+    recipient.phone !== null &&
+    phones.size > 0 &&
+    !phoneKnownInvitee &&
+    !recipientIsFallback
+  ) {
+    isInvitee = false;
+  }
   if (recipient.email !== null && emails.size > 0 && !emailKnownInvitee) isInvitee = false;
 
   const nameRaw =
@@ -4156,7 +4206,8 @@ function reminderGuardInvitee(scope: Scope, recipient: ReminderGuardRecipient): 
     recipientPhone: recipient.phone,
     recipientEmail: recipient.email,
     pairs,
-    knownPhones: [...phones],
+    knownPhones:
+      recipientIsFallback && fallbackPhone !== null ? [...phones, fallbackPhone] : [...phones],
     knownEmails: [...emails]
   });
   return {
@@ -4616,6 +4667,326 @@ async function reminderGuardStepSkip(
     }
   }
   return decision.skipReason;
+}
+
+/**
+ * Reminder phone fallback (NCPO-134). A calendar event_start reminder
+ * whose templated recipient rendered empty/"none" plans
+ * no_recipient_phone and used to skip silently, even when the saved
+ * contact or a lead record held the invitee's number (KYP Ads
+ * pre-call reminders, Dec 23 2026). Before the reschedule guard runs,
+ * resolve the number from the matched contact, a same-email duplicate
+ * contact, or a lead record tied by email / website answer (pure
+ * decision in reminder_phone_fallback.ts; never by name). The result
+ * is stamped in run vars so the guard gates the resolved recipient
+ * as the invitee, runStep rewrites the planned skip into a send, and
+ * repeat steps / quiet-hours resumes never re-query or re-alert.
+ * No unambiguous number: alert the owner once per run and log it,
+ * then the step skips with its usual actions_taken note.
+ */
+const REMINDER_PHONE_STATUS_VAR = "__reminder_phone_fallback_status";
+const REMINDER_PHONE_PHONE_VAR = "__reminder_phone_fallback_phone";
+const REMINDER_PHONE_SOURCE_VAR = "__reminder_phone_fallback_source";
+const REMINDER_PHONE_EMAIL_VAR = "__reminder_phone_fallback_email";
+const REMINDER_PHONE_ALERTED_VAR = "__reminder_phone_fallback_owner_alerted";
+const REMINDER_PHONE_TEMPLATE_VAR = "__reminder_phone_fallback_template";
+const REMINDER_PHONE_CONTACT_LIMIT = 50;
+const REMINDER_PHONE_LEAD_LIMIT = 200;
+
+function reminderPhoneVar(scope: Scope, key: string): string | null {
+  const value = scope.vars[key];
+  return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
+}
+
+/**
+ * Only a customer-facing templated send_sms / send_whatsapp whose
+ * recipient rendered emptyish (the planner's no_recipient_phone
+ * skip) is eligible. Teammate, toRef, group, and owner-facing sends
+ * keep their existing semantics untouched.
+ */
+function reminderPhoneFallbackApplicable(step: FlowStep, scope: Scope): boolean {
+  if (step.type !== "send_sms" && step.type !== "send_whatsapp") return false;
+  if (step.toAgentName || step.toAgentNameVar || step.toRef) return false;
+  if (step.type === "send_sms" && (step.replyToGroup || step.ownerFacing)) return false;
+  if (!(step.to ?? "").includes("{{")) return false;
+  // A plain templated recipient is customer-facing by platform
+  // semantics, except the known internal forms (a claimed-agent /
+  // owner / staff phone var). Those keep the plain skip.
+  if (/\{\{\s*vars\.[^}]*?(?:agent|teammate|owner|staff|employee|claimer|claimed)/i.test(step.to ?? "")) {
+    return false;
+  }
+  const rendered = renderTemplate(step.to ?? "", scope).trim().toLowerCase();
+  return !rendered || EMPTYISH_RECIPIENTS.includes(rendered);
+}
+
+function reminderInviteeIdentity(scope: Scope): { email: string | null; name: string | null } {
+  const windowText = triggerString(scope, "windowText") ?? "";
+  const fromText = inviteeIdentityFromWindowText(windowText);
+  let email: string | null = null;
+  for (const key of ["guest_email", "invitee_email", "lead_email"]) {
+    const value = scope.vars[key];
+    if (typeof value === "string" && value.trim().includes("@")) {
+      email = value.trim().toLowerCase();
+      break;
+    }
+  }
+  if (email === null) email = fromText.emails[0] ?? null;
+  const usableName = (value: unknown): value is string =>
+    typeof value === "string" &&
+    value.trim().length > 0 &&
+    !EMPTYISH_RECIPIENTS.includes(value.trim().toLowerCase());
+  let name: string | null = null;
+  for (const key of ["guest_name", "invitee_name", "lead_name"]) {
+    const value = scope.vars[key];
+    if (usableName(value)) {
+      name = value.trim();
+      break;
+    }
+  }
+  if (name === null) {
+    const first = scope.vars.invitee_first_name;
+    const last = scope.vars.invitee_last_name;
+    const parts = [first, last].filter(usableName);
+    if (parts.length > 0) name = parts.map((part) => part.trim()).join(" ");
+  }
+  if (name === null) name = inviteeNameFromWindowText(windowText);
+  return { email, name };
+}
+
+async function maybeResolveReminderPhoneFallback(
+  supabase: Supabase,
+  run: RunRow,
+  def: AiFlowDefinition,
+  index: number,
+  step: FlowStep,
+  scope: Scope
+): Promise<void> {
+  if (!reminderPhoneFallbackApplicable(step, scope)) return;
+  if (reminderPhoneVar(scope, REMINDER_PHONE_STATUS_VAR) !== null) return;
+  // Bind the resolution to this recipient template: a later step
+  // addressed through a different var must never inherit the
+  // invitee's number (mutually exclusive reminder variants share
+  // the template, so they still resolve once).
+  scope.vars[REMINDER_PHONE_TEMPLATE_VAR] = step.to ?? "";
+  // A mixed-trigger flow's event_created / event_canceled run is not
+  // a reminder: the dedupe-key check the guard uses decides.
+  let isEventStart = false;
+  try {
+    isEventStart = await reminderGuardRunIsEventStart(supabase, run, def, scope);
+  } catch (e) {
+    console.error("reminder phone fallback event_start check failed", e);
+  }
+  if (!isEventStart) {
+    scope.vars[REMINDER_PHONE_STATUS_VAR] = "not_event_start";
+    return;
+  }
+  const windowText = triggerString(scope, "windowText") ?? "";
+  const identity = reminderInviteeIdentity(scope);
+  const websiteHosts = websiteHostsFromWindowText(windowText);
+  let resolution: ReminderPhoneResolution = { kind: "not_found" };
+  let lookupDetail: string | null = null;
+  try {
+    let matchedContact: ReminderFallbackContactRow | null = null;
+    const matchedId = reminderPhoneVar(scope, "__lead_contact_id");
+    if (matchedId !== null) {
+      const { data, error } = await supabase
+        .from("contacts")
+        .select("id,customer_e164,alias_e164s,email")
+        .eq("business_id", run.business_id)
+        .eq("id", matchedId)
+        .maybeSingle();
+      if (error) throw new Error(`matched contact lookup: ${error.message}`);
+      matchedContact = (data as ReminderFallbackContactRow | null) ?? null;
+    }
+    let sameEmailContacts: ReminderFallbackContactRow[] = [];
+    let truncated = false;
+    if (identity.email !== null) {
+      const key = emailContactKey(identity.email);
+      const orFilter = key
+        ? `email.ilike.${emailIlikePattern(identity.email)},customer_e164.eq.${key}`
+        : `email.ilike.${emailIlikePattern(identity.email)}`;
+      const { data, error } = await supabase
+        .from("contacts")
+        .select("id,customer_e164,alias_e164s,email")
+        .eq("business_id", run.business_id)
+        .or(orFilter)
+        .limit(REMINDER_PHONE_CONTACT_LIMIT + 1);
+      if (error) throw new Error(`same-email contact lookup: ${error.message}`);
+      sameEmailContacts = (data ?? []) as ReminderFallbackContactRow[];
+      if (sameEmailContacts.length > REMINDER_PHONE_CONTACT_LIMIT) truncated = true;
+    }
+    // No matched id: a single contact carrying the invitee email IS
+    // the contact found by invitee email (tier 1). Several stay tier
+    // 2, where exactly one distinct phone must result.
+    if (matchedContact === null && sameEmailContacts.length === 1) {
+      matchedContact = sameEmailContacts[0];
+    }
+    const leadById = new Map<string, ReminderFallbackLeadRow>();
+    const collectLeads = async (
+      query: PromiseLike<{ data: unknown; error: { message: string } | null }>
+    ): Promise<void> => {
+      const { data, error } = await query;
+      if (error) throw new Error(`lead record lookup: ${error.message}`);
+      const rows = (data ?? []) as Array<ReminderFallbackLeadRow & { id?: string }>;
+      if (rows.length > REMINDER_PHONE_LEAD_LIMIT) truncated = true;
+      for (const row of rows) {
+        if (typeof row.id === "string") leadById.set(row.id, row);
+      }
+    };
+    if (identity.email !== null) {
+      await collectLeads(
+        supabase
+          .from("lead_submissions")
+          .select("id,email,phone_e164,fields")
+          .eq("business_id", run.business_id)
+          .ilike("email", emailIlikePattern(identity.email))
+          .limit(REMINDER_PHONE_LEAD_LIMIT + 1)
+      );
+    }
+    for (const host of websiteHosts) {
+      // Contains match is a superset (www/scheme/path variants); the
+      // pure resolver re-normalizes and compares hosts exactly.
+      await collectLeads(
+        supabase
+          .from("lead_submissions")
+          .select("id,email,phone_e164,fields")
+          .eq("business_id", run.business_id)
+          .filter("fields->>website", "ilike", `%${host}%`)
+          .limit(REMINDER_PHONE_LEAD_LIMIT + 1)
+      );
+    }
+    resolution = resolveReminderPhoneFallback({
+      matchedContact,
+      sameEmailContacts,
+      leadRows: [...leadById.values()],
+      inviteeEmail: identity.email,
+      websiteHosts,
+      truncated
+    });
+  } catch (e) {
+    // A lookup failure must not silently eat the reminder: fall into
+    // the not-found path so the owner is alerted and can text the
+    // invitee directly, with the failure logged for operators.
+    lookupDetail = e instanceof Error ? e.message : String(e);
+    console.error("reminder phone fallback lookup failed", e);
+    resolution = { kind: "not_found" };
+  }
+  scope.vars[REMINDER_PHONE_STATUS_VAR] = resolution.kind;
+  if (identity.email !== null) scope.vars[REMINDER_PHONE_EMAIL_VAR] = identity.email;
+  if (resolution.kind === "resolved") {
+    scope.vars[REMINDER_PHONE_PHONE_VAR] = resolution.phone;
+    scope.vars[REMINDER_PHONE_SOURCE_VAR] = resolution.source;
+    return;
+  }
+  if (reminderPhoneVar(scope, REMINDER_PHONE_ALERTED_VAR) !== null) return;
+  const ambiguous = resolution.kind === "ambiguous";
+  const timeZone =
+    reminderPhoneVar(scope, "invitee_timezone") ??
+    triggerString(scope, "timezone") ??
+    triggerString(scope, "event_timezone");
+  const message = reminderNoPhoneOwnerMessage({
+    inviteeName: identity.name,
+    inviteeEmail: identity.email,
+    eventTitle:
+      triggerString(scope, "event_title") ??
+      triggerString(scope, "title") ??
+      eventTitleFromWindowText(windowText),
+    eventTimeLabel: formatReminderEventTime(triggerString(scope, "starts_at"), timeZone),
+    ambiguous
+  });
+  let alerted = false;
+  try {
+    // The notify_owner ladder (SMS, alpha, email fallback) with a
+    // run-scoped idempotency key, so a retry after a crash between
+    // the alert and the context persist cannot text the owner twice.
+    const outcome = await notifyOwnerStep(
+      supabase,
+      run,
+      index,
+      { kind: "notify_owner", message },
+      undefined,
+      { skipRender: true, idempotencyKey: `aiflow-reminder-nophone:${run.id}` }
+    );
+    alerted =
+      outcome.kind === "ok" &&
+      typeof (outcome.result as { notified?: unknown } | undefined)?.notified === "string";
+  } catch (e) {
+    console.error("reminder no-phone owner alert failed", e);
+  }
+  scope.vars[REMINDER_PHONE_ALERTED_VAR] = alerted ? "1" : "failed";
+  try {
+    await systemLog(supabase, {
+      businessId: run.business_id,
+      source: "aiflow",
+      level: lookupDetail !== null ? "warn" : "info",
+      event: "ai_flow_reminder_skipped_no_phone",
+      message: ambiguous
+        ? "Appointment reminder skipped: more than one possible phone number matched the invitee, so none was texted and the owner was alerted"
+        : "Appointment reminder skipped: no phone number could be found for the invitee, so the owner was alerted",
+      payload: {
+        run_id: run.id,
+        flow_id: run.flow_id,
+        step_index: index,
+        invitee_email: identity.email,
+        reason: resolution.kind,
+        owner_alerted: alerted,
+        event_id: triggerString(scope, "event_id"),
+        starts_at: triggerString(scope, "starts_at"),
+        ...(lookupDetail !== null ? { lookup_detail: lookupDetail } : {})
+      }
+    });
+  } catch (e) {
+    console.error("reminder no-phone system log failed", e);
+  }
+  if (alerted) {
+    appendActionTaken(
+      scope,
+      ambiguous
+        ? "alerted the owner that more than one possible phone number matched the invitee"
+        : "alerted the owner that no phone number could be found for the invitee"
+    );
+  }
+}
+
+/**
+ * Every lead-send protection on a fallback-resolved number, checked
+ * before the roster classification could re-read a staff number as
+ * an intentional teammate text. A blocked number is skipped, never
+ * replaced by another candidate, and never owner-alerted (the block
+ * is deliberate). Returns the skip reason, or null when clear.
+ * Lookup trouble throws into the step's normal retry path rather
+ * than texting past an unread protection.
+ */
+async function reminderPhoneFallbackBlockReason(
+  supabase: Supabase,
+  run: RunRow,
+  phone: string,
+  inviteeEmail: string | undefined
+): Promise<string | null> {
+  const staff = await staffNumberCheck(supabase, run.business_id, [phone], null);
+  if (staff.readFailed) throw new Error("reminder phone fallback staff lookup failed");
+  if (staff.staff) return "staff_number";
+  if (isSelfPhone(phone, await businessSelfNumbers(supabase, run.business_id))) {
+    return "business_own_number";
+  }
+  if (await isContactDoNotContact(supabase, run.business_id, phone)) {
+    return DO_NOT_CONTACT_SKIP_REASON;
+  }
+  // The email-only duplicate may carry the flag even when the phone
+  // contact does not (and vice versa): check the invitee email too.
+  if (
+    inviteeEmail &&
+    (await isContactEmailDoNotContact(supabase, run.business_id, inviteeEmail))
+  ) {
+    return DO_NOT_CONTACT_SKIP_REASON;
+  }
+  if (await isContactPhoneUnreachable(supabase, run.business_id, phone)) {
+    return PHONE_UNREACHABLE_SKIP_REASON;
+  }
+  if (await isRecipientOptedOut(supabase, run.business_id, phone)) {
+    return "recipient_opted_out";
+  }
+  return null;
 }
 
 /** The pre-send gate must answer well inside a tick. Past this, the read is unread and the send waits. */
@@ -6309,6 +6680,31 @@ async function runStep(
   }
   const action = plan.action;
   scope.compiledStep = { id: step.id, type: step.type };
+  // Reminder phone fallback (NCPO-134): the planner skipped for lack
+  // of an extracted phone, but the pre-guard resolution found one on
+  // a saved contact / lead record. Rewrite the skip into a send to
+  // that number; the send step runs every lead-send protection on
+  // it and records the source. Test runs never reach here with a
+  // stamped phone (resolution is live-only), so simulation is
+  // unchanged.
+  if (
+    (action.kind === "send_sms" || action.kind === "send_whatsapp") &&
+    action.skipReason === "no_recipient_phone" &&
+    !scope.testMode
+  ) {
+    const fallbackPhone = reminderPhoneVar(scope, REMINDER_PHONE_PHONE_VAR);
+    const fallbackSource = reminderPhoneVar(scope, REMINDER_PHONE_SOURCE_VAR);
+    const templateMatches =
+      (step.type === "send_sms" || step.type === "send_whatsapp") &&
+      reminderPhoneVar(scope, REMINDER_PHONE_TEMPLATE_VAR) === (step.to ?? "");
+    if (fallbackPhone !== null && fallbackSource !== null && templateMatches) {
+      action.to = fallbackPhone;
+      delete action.skipReason;
+      action.reminderPhoneSource = fallbackSource as ReminderPhoneSource;
+      const fallbackEmail = reminderPhoneVar(scope, REMINDER_PHONE_EMAIL_VAR);
+      if (fallbackEmail !== null) action.reminderPhoneEmail = fallbackEmail;
+    }
+  }
 
   switch (action.kind) {
     case "set_vars":
@@ -12476,7 +12872,43 @@ async function sendWhatsAppStep(
         ? "skipped the teammate WhatsApp message, no teammate was named at this point in the flow"
         : "skipped the WhatsApp message, no valid phone number was extracted"
     );
-    return { kind: "ok", skipped: true, result: { skipped: action.skipReason } };
+    const fallbackStatus = reminderPhoneVar(scope, REMINDER_PHONE_STATUS_VAR);
+    return {
+      kind: "ok",
+      skipped: true,
+      result: {
+        skipped: action.skipReason,
+        ...(action.skipReason === "no_recipient_phone" &&
+        (fallbackStatus === "not_found" || fallbackStatus === "ambiguous")
+          ? {
+              reminder_phone_fallback: fallbackStatus,
+              owner_alerted: reminderPhoneVar(scope, REMINDER_PHONE_ALERTED_VAR) === "1"
+            }
+          : {})
+      }
+    };
+  }
+  // Reminder phone fallback (NCPO-134): same protection gate as
+  // send_sms, including the opt-out / unreachable checks the normal
+  // WhatsApp path does not run on an extracted number.
+  if (action.reminderPhoneSource) {
+    const blocked = await reminderPhoneFallbackBlockReason(
+      supabase,
+      run,
+      action.to,
+      action.reminderPhoneEmail
+    );
+    if (blocked !== null) {
+      appendActionTaken(
+        scope,
+        "skipped the reminder WhatsApp message, the resolved number is not textable"
+      );
+      return {
+        kind: "ok",
+        skipped: true,
+        result: { skipped: blocked, to: action.to, phone_source: action.reminderPhoneSource }
+      };
+    }
   }
 
   // Named-agent / var-named / contact-ref recipients: resolve the live number
@@ -12704,7 +13136,14 @@ async function sendWhatsAppStep(
       toE164
     }` + (result.via === "template" ? " (via approved template, outside the 24h window)" : "")
   );
-  return { kind: "ok", result: { to: toE164, via: result.via ?? "text" } };
+  return {
+    kind: "ok",
+    result: {
+      to: toE164,
+      via: result.via ?? "text",
+      ...(action.reminderPhoneSource ? { phone_source: action.reminderPhoneSource } : {})
+    }
+  };
 }
 
 /**
@@ -12933,7 +13372,41 @@ async function sendSmsStep(
         ? "skipped the teammate text, no teammate was named at this point in the flow"
         : "skipped texting the lead, no valid phone number was extracted"
     );
-    return { kind: "ok", skipped: true, result: { skipped: action.skipReason } };
+    const fallbackStatus = reminderPhoneVar(scope, REMINDER_PHONE_STATUS_VAR);
+    return {
+      kind: "ok",
+      skipped: true,
+      result: {
+        skipped: action.skipReason,
+        ...(action.skipReason === "no_recipient_phone" &&
+        (fallbackStatus === "not_found" || fallbackStatus === "ambiguous")
+          ? {
+              reminder_phone_fallback: fallbackStatus,
+              owner_alerted: reminderPhoneVar(scope, REMINDER_PHONE_ALERTED_VAR) === "1"
+            }
+          : {})
+      }
+    };
+  }
+  // Reminder phone fallback (NCPO-134): every lead-send protection
+  // on the resolved number before anything else can reclassify it
+  // (a staff number would otherwise read as a teammate text). A
+  // blocked number skips with no replacement and no owner alert.
+  if (action.reminderPhoneSource) {
+    const blocked = await reminderPhoneFallbackBlockReason(
+      supabase,
+      run,
+      action.to,
+      action.reminderPhoneEmail
+    );
+    if (blocked !== null) {
+      appendActionTaken(scope, "skipped the reminder text, the resolved number is not textable");
+      return {
+        kind: "ok",
+        skipped: true,
+        result: { skipped: blocked, to: action.to, phone_source: action.reminderPhoneSource }
+      };
+    }
   }
   // Named-agent send: resolve the roster member's current phone and render the
   // body with {{agent.*}} in scope (the planner left both pending, only the
@@ -13653,6 +14126,9 @@ async function sendSmsStep(
       result: {
         to: toE164,
         messageId,
+        ...(action.reminderPhoneSource
+          ? { phone_source: action.reminderPhoneSource }
+          : {}),
         ...(lookedForMedia ? { media_sent: flowMediaSent(mediaUrls) } : {})
       }
     };
@@ -14875,7 +15351,7 @@ async function notifyOwnerStep(
   index: number,
   action: Extract<StepAction, { kind: "notify_owner" }>,
   mediaUrls?: string[],
-  opts?: { skipRender?: boolean }
+  opts?: { skipRender?: boolean; idempotencyKey?: string }
 ): Promise<StepOutcome> {
   // A batched no-reply result and a flush send both skip the render: the
   // planned message already carries its lead header, and rendering would
@@ -15202,7 +15678,7 @@ async function notifyOwnerStep(
       // Step-indexed, like send_sms: a run whose branches fire two
       // notify_owner steps must not have the second one swallowed by Telnyx
       // as a replay of the first.
-      idempotencyKey: `aiflow-notify:${run.id}:${index}`,
+      idempotencyKey: opts?.idempotencyKey ?? `aiflow-notify:${run.id}:${index}`,
       // Domestic long-code only. The alpha and email paths above return
       // before this send, so an international owner never gets the image.
       ...(mediaUrls && mediaUrls.length > 0 ? { mediaUrls } : {})

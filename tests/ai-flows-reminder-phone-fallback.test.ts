@@ -1,0 +1,558 @@
+/**
+ * Reminder phone fallback (NCPO-134): a calendar event_start reminder
+ * whose templated recipient rendered empty/"none" resolves the
+ * invitee's number from the matched contact, a same-email duplicate,
+ * or a lead record tied by email / website answer, and alerts the
+ * owner when no unambiguous number exists. Never by name.
+ *
+ * Fixtures are fake (555 numbers, example domains) per repo rules;
+ * they mirror the shape of the KYP Ads cases in the brief: a matched
+ * contact with a real phone, an email-only matched contact with the
+ * phone on a same-email duplicate, and email-only matched contacts
+ * whose phone sits on a lead record under a different email, tied
+ * only by the website answer.
+ */
+import { readFileSync } from "node:fs";
+import { describe, expect, it } from "vitest";
+import {
+  dialablePhonesFromContact,
+  eventTitleFromWindowText,
+  formatReminderEventTime,
+  inviteeNameFromWindowText,
+  normalizeWebsiteHost,
+  reminderNoPhoneOwnerMessage,
+  resolveReminderPhoneFallback,
+  websiteHostsFromWindowText,
+  type ReminderPhoneFallbackInput
+} from "../supabase/functions/_shared/ai_flows/reminder_phone_fallback";
+
+const MATCHED_PHONE = "+16475550147";
+const DUPLICATE_PHONE = "+13105550190";
+const LEAD_PHONE = "+17805550140";
+const OTHER_PHONE = "+16025550177";
+
+function input(over: Partial<ReminderPhoneFallbackInput> = {}): ReminderPhoneFallbackInput {
+  return {
+    matchedContact: null,
+    sameEmailContacts: [],
+    leadRows: [],
+    inviteeEmail: "invitee@example.com",
+    websiteHosts: [],
+    ...over
+  };
+}
+
+describe("resolveReminderPhoneFallback", () => {
+  it("tier 1: matched contact with a real phone sends to it", () => {
+    expect(
+      resolveReminderPhoneFallback(
+        input({
+          matchedContact: {
+            id: "c1",
+            customer_e164: MATCHED_PHONE,
+            alias_e164s: [OTHER_PHONE],
+            email: "invitee@example.com"
+          }
+        })
+      )
+    ).toEqual({ kind: "resolved", phone: MATCHED_PHONE, source: "matched_contact" });
+  });
+
+  it("tier 1: email-only matched contact falls to its single dialable alias", () => {
+    expect(
+      resolveReminderPhoneFallback(
+        input({
+          matchedContact: {
+            id: "c1",
+            customer_e164: "email:invitee@example.com",
+            alias_e164s: [MATCHED_PHONE, "not-a-phone"],
+            email: "invitee@example.com"
+          }
+        })
+      )
+    ).toEqual({ kind: "resolved", phone: MATCHED_PHONE, source: "matched_contact" });
+  });
+
+  it("tier 1: matched contact with no primary key at all uses its alias", () => {
+    expect(
+      resolveReminderPhoneFallback(
+        input({
+          matchedContact: { id: "c1", customer_e164: null, alias_e164s: [MATCHED_PHONE] }
+        })
+      )
+    ).toEqual({ kind: "resolved", phone: MATCHED_PHONE, source: "matched_contact" });
+  });
+
+  it("tier 1: two dialable aliases and no primary is ambiguous, later tiers do not paper over it", () => {
+    expect(
+      resolveReminderPhoneFallback(
+        input({
+          matchedContact: {
+            id: "c1",
+            customer_e164: "email:invitee@example.com",
+            alias_e164s: [MATCHED_PHONE, OTHER_PHONE],
+            email: "invitee@example.com"
+          },
+          leadRows: [{ email: "invitee@example.com", phone_e164: LEAD_PHONE, fields: {} }]
+        })
+      )
+    ).toEqual({ kind: "ambiguous" });
+  });
+
+  it("tier 2: email-only matched contact, phone on a same-email duplicate", () => {
+    expect(
+      resolveReminderPhoneFallback(
+        input({
+          matchedContact: {
+            id: "c1",
+            customer_e164: "email:invitee@example.com",
+            alias_e164s: [],
+            email: "invitee@example.com"
+          },
+          sameEmailContacts: [
+            {
+              id: "c1",
+              customer_e164: "email:invitee@example.com",
+              alias_e164s: [],
+              email: "invitee@example.com"
+            },
+            {
+              id: "c2",
+              customer_e164: DUPLICATE_PHONE,
+              alias_e164s: [],
+              email: "Invitee@Example.com"
+            }
+          ]
+        })
+      )
+    ).toEqual({ kind: "resolved", phone: DUPLICATE_PHONE, source: "same_email_contact" });
+  });
+
+  it("tier 2: an email-keyed duplicate row counts, two distinct phones is ambiguous", () => {
+    expect(
+      resolveReminderPhoneFallback(
+        input({
+          sameEmailContacts: [
+            { id: "c2", customer_e164: DUPLICATE_PHONE, alias_e164s: [], email: "invitee@example.com" },
+            {
+              id: "c3",
+              customer_e164: OTHER_PHONE,
+              alias_e164s: [],
+              email: "invitee@example.com"
+            }
+          ]
+        })
+      )
+    ).toEqual({ kind: "ambiguous" });
+    // The email: key alone does not carry a phone, so it adds nothing.
+    expect(
+      resolveReminderPhoneFallback(
+        input({
+          sameEmailContacts: [
+            {
+              id: "c2",
+              customer_e164: "email:invitee@example.com",
+              alias_e164s: [DUPLICATE_PHONE],
+              email: null
+            }
+          ]
+        })
+      )
+    ).toEqual({ kind: "resolved", phone: DUPLICATE_PHONE, source: "same_email_contact" });
+  });
+
+  it("tier 2: contacts carrying a different email never count", () => {
+    expect(
+      resolveReminderPhoneFallback(
+        input({
+          sameEmailContacts: [
+            {
+              id: "c2",
+              customer_e164: DUPLICATE_PHONE,
+              alias_e164s: [],
+              email: "someone-else@example.com"
+            }
+          ]
+        })
+      )
+    ).toEqual({ kind: "not_found" });
+  });
+
+  it("tier 3: website answer ties the booking to exactly one lead phone (different emails)", () => {
+    const windowText = [
+      "title: Free Strategy Call",
+      "invitee name: Megan Example",
+      "invitee email: meg@example.com",
+      'answer "Your Business Website": Megandjohn.example.com'
+    ].join("\n");
+    expect(
+      resolveReminderPhoneFallback(
+        input({
+          matchedContact: {
+            id: "c1",
+            customer_e164: "email:meg@example.com",
+            alias_e164s: [],
+            email: "meg@example.com"
+          },
+          inviteeEmail: "meg@example.com",
+          websiteHosts: websiteHostsFromWindowText(windowText),
+          leadRows: [
+            {
+              email: "megan-personal@example.com",
+              phone_e164: LEAD_PHONE,
+              fields: { website: "Megandjohn.example.com" }
+            },
+            {
+              email: "unrelated@example.com",
+              phone_e164: OTHER_PHONE,
+              fields: { website: "other.example.com" }
+            }
+          ]
+        })
+      )
+    ).toEqual({ kind: "resolved", phone: LEAD_PHONE, source: "lead_record" });
+  });
+
+  it("tier 3: www/scheme/path variants of the website answer still tie", () => {
+    expect(
+      resolveReminderPhoneFallback(
+        input({
+          inviteeEmail: "admin@glam.example.com",
+          websiteHosts: websiteHostsFromWindowText(
+            'answer "Your Business Website": Www.glam.example.com'
+          ),
+          leadRows: [
+            {
+              email: "personal@example.com",
+              phone_e164: LEAD_PHONE,
+              fields: { website: "https://www.glam.example.com/book?x=1" }
+            }
+          ]
+        })
+      )
+    ).toEqual({ kind: "resolved", phone: LEAD_PHONE, source: "lead_record" });
+  });
+
+  it("tier 3: lead row tied by invitee email alone", () => {
+    expect(
+      resolveReminderPhoneFallback(
+        input({
+          leadRows: [
+            { email: "INVITEE@example.com", phone_e164: LEAD_PHONE, fields: {} },
+            { email: "invitee@example.com", phone_e164: LEAD_PHONE, fields: null }
+          ]
+        })
+      )
+    ).toEqual({ kind: "resolved", phone: LEAD_PHONE, source: "lead_record" });
+  });
+
+  it("tier 3: website shared by two phones is ambiguous", () => {
+    expect(
+      resolveReminderPhoneFallback(
+        input({
+          websiteHosts: ["shared.example.com"],
+          leadRows: [
+            {
+              email: "a@example.com",
+              phone_e164: LEAD_PHONE,
+              fields: { website: "shared.example.com" }
+            },
+            {
+              email: "b@example.com",
+              phone_e164: OTHER_PHONE,
+              fields: { website: "www.shared.example.com" }
+            }
+          ]
+        })
+      )
+    ).toEqual({ kind: "ambiguous" });
+  });
+
+  it("tier 3: email row and website row naming different phones is ambiguous", () => {
+    expect(
+      resolveReminderPhoneFallback(
+        input({
+          websiteHosts: ["acme.example.com"],
+          leadRows: [
+            { email: "invitee@example.com", phone_e164: LEAD_PHONE, fields: {} },
+            {
+              email: "other@example.com",
+              phone_e164: OTHER_PHONE,
+              fields: { website: "acme.example.com" }
+            }
+          ]
+        })
+      )
+    ).toEqual({ kind: "ambiguous" });
+  });
+
+  it("tier 3: generic and placeholder website answers never tie", () => {
+    for (const answer of [
+      "facebook.com",
+      "www.instagram.com",
+      "linkedin.com",
+      "none.com",
+      "na.com",
+      "google.com",
+      "m.facebook.com",
+      "none",
+      "n/a",
+      "na",
+      "no website"
+    ]) {
+      expect(normalizeWebsiteHost(answer)).toBeNull();
+      expect(
+        resolveReminderPhoneFallback(
+          input({
+            websiteHosts: websiteHostsFromWindowText(
+              `answer "Your Business Website": ${answer}`
+            ),
+            leadRows: [
+              {
+                email: "other@example.com",
+                phone_e164: LEAD_PHONE,
+                fields: { website: answer }
+              }
+            ]
+          })
+        )
+      ).toEqual({ kind: "not_found" });
+    }
+  });
+
+  it("no phone anywhere is not_found; a truncated fetch downgrades a hit to ambiguous", () => {
+    expect(resolveReminderPhoneFallback(input())).toEqual({ kind: "not_found" });
+    expect(
+      resolveReminderPhoneFallback(
+        input({
+          matchedContact: { id: "c1", customer_e164: MATCHED_PHONE, alias_e164s: [] },
+          truncated: true
+        })
+      )
+    ).toEqual({ kind: "ambiguous" });
+  });
+
+  it("undialable lead phones and malformed fields are ignored", () => {
+    expect(
+      resolveReminderPhoneFallback(
+        input({
+          leadRows: [
+            { email: "invitee@example.com", phone_e164: "555-0140", fields: "junk" },
+            { email: "invitee@example.com", phone_e164: null, fields: ["junk"] },
+            { email: null, phone_e164: LEAD_PHONE, fields: { website: 42 } }
+          ]
+        })
+      )
+    ).toEqual({ kind: "not_found" });
+  });
+
+  it("no invitee email: email tiers are skipped, website tier still works", () => {
+    expect(
+      resolveReminderPhoneFallback(
+        input({
+          inviteeEmail: null,
+          sameEmailContacts: [
+            { id: "c2", customer_e164: DUPLICATE_PHONE, alias_e164s: [], email: "x@example.com" }
+          ],
+          websiteHosts: ["acme.example.com"],
+          leadRows: [
+            {
+              email: "other@example.com",
+              phone_e164: LEAD_PHONE,
+              fields: { website: "acme.example.com" }
+            }
+          ]
+        })
+      )
+    ).toEqual({ kind: "resolved", phone: LEAD_PHONE, source: "lead_record" });
+  });
+});
+
+describe("normalizeWebsiteHost / websiteHostsFromWindowText", () => {
+  it("normalizes scheme, www, port, path, case, and trailing dot", () => {
+    expect(normalizeWebsiteHost("HTTPS://WWW.Acme-Widgets.example.com:8443/book?x=1#y")).toBe(
+      "acme-widgets.example.com"
+    );
+    expect(normalizeWebsiteHost("acme.example.com.")).toBe("acme.example.com");
+    expect(normalizeWebsiteHost("owner@acme.example.com")).toBe("acme.example.com");
+  });
+
+  it("rejects non-hosts", () => {
+    for (const raw of ["", "   ", "localhost", "-bad.example.com", "bad-.example.com", "a b.com"]) {
+      expect(normalizeWebsiteHost(raw)).toBeNull();
+    }
+  });
+
+  it("extracts answer and plain website lines, de-duped", () => {
+    const text = [
+      'answer "Your Business Website": Acme.example.com',
+      "website: https://www.acme.example.com/about",
+      "Your Business Website: other.example.com",
+      "answer \"How did you hear about us\": google.com",
+      "notes: see acme.example.com"
+    ].join("\n");
+    expect(websiteHostsFromWindowText(text)).toEqual([
+      "acme.example.com",
+      "other.example.com"
+    ]);
+    expect(websiteHostsFromWindowText("")).toEqual([]);
+  });
+});
+
+describe("dialablePhonesFromContact", () => {
+  it("collects primary plus aliases, de-duped, skipping email keys and junk", () => {
+    expect(
+      dialablePhonesFromContact({
+        customer_e164: MATCHED_PHONE,
+        alias_e164s: [MATCHED_PHONE, OTHER_PHONE, "email:x@example.com", 42, null]
+      })
+    ).toEqual([MATCHED_PHONE, OTHER_PHONE]);
+    expect(dialablePhonesFromContact({ customer_e164: null, alias_e164s: "junk" })).toEqual([]);
+    expect(dialablePhonesFromContact({})).toEqual([]);
+  });
+});
+
+describe("owner alert copy and event labels", () => {
+  it("names the invitee, email, event, and time; ambiguous says more than one number", () => {
+    expect(
+      reminderNoPhoneOwnerMessage({
+        inviteeName: "Megan Example",
+        inviteeEmail: "meg@example.com",
+        eventTitle: "Free Strategy Call",
+        eventTimeLabel: "Dec 23, 2026, 8:00 AM America/Phoenix",
+        ambiguous: false
+      })
+    ).toBe(
+      "Reminder not sent: I couldn't find a phone number for Megan Example " +
+        "(meg@example.com) for Free Strategy Call at Dec 23, 2026, 8:00 AM " +
+        "America/Phoenix. Please text them yourself if they should get a reminder."
+    );
+    expect(
+      reminderNoPhoneOwnerMessage({
+        inviteeName: null,
+        inviteeEmail: null,
+        eventTitle: null,
+        eventTimeLabel: null,
+        ambiguous: true
+      })
+    ).toBe(
+      "Reminder not sent: I found more than one possible number for the invitee. " +
+        "Please text them yourself if they should get a reminder."
+    );
+  });
+
+  it("formats the event time in a known timezone, else keeps the ISO", () => {
+    expect(formatReminderEventTime("2026-12-23T15:00:00.000Z", "America/Phoenix")).toBe(
+      "Dec 23, 2026, 8:00 AM America/Phoenix"
+    );
+    expect(formatReminderEventTime("2026-12-23T15:00:00.000Z", null)).toBe(
+      "2026-12-23T15:00:00.000Z"
+    );
+    expect(formatReminderEventTime("2026-12-23T15:00:00.000Z", "Not/AZone")).toBe(
+      "2026-12-23T15:00:00.000Z"
+    );
+    expect(formatReminderEventTime("not-a-date", "America/Phoenix")).toBe("not-a-date");
+    expect(formatReminderEventTime(null, "America/Phoenix")).toBeNull();
+  });
+
+  it("reads invitee name and title lines from windowText", () => {
+    const text = "title: Free Strategy Call\ninvitee name: Megan Example\ninvitee email: meg@example.com";
+    expect(inviteeNameFromWindowText(text)).toBe("Megan Example");
+    expect(eventTitleFromWindowText(text)).toBe("Free Strategy Call");
+    expect(inviteeNameFromWindowText("invitee name: \ntitle: ")).toBeNull();
+    expect(eventTitleFromWindowText("title: \ntitle: Real Title")).toBe("Real Title");
+    expect(inviteeNameFromWindowText("invitee name: \ninvitee name: Real Name")).toBe(
+      "Real Name"
+    );
+    expect(eventTitleFromWindowText("")).toBeNull();
+  });
+});
+
+describe("worker wiring (source pins)", () => {
+  const worker = readFileSync("supabase/functions/ai-flow-worker/index.ts", "utf8");
+
+  it("resolves before the reschedule guard, only on live calendar event_start sends", () => {
+    const resolveAt = worker.indexOf("await maybeResolveReminderPhoneFallback(");
+    const guardAt = worker.indexOf("const reminderSkip = await reminderGuardStepSkip(");
+    expect(resolveAt).toBeGreaterThan(-1);
+    expect(guardAt).toBeGreaterThan(resolveAt);
+    // Live-only, calendar channel, event_start trigger, when-guard
+    // respected: the enclosing condition is shared with the guard.
+    const enclosing = worker.slice(worker.lastIndexOf("Reminder reschedule guard (NCPO-132", resolveAt), resolveAt);
+    expect(enclosing).toContain("!scope.testMode");
+    expect(enclosing).toContain('scope.trigger.channel === "calendar"');
+    expect(enclosing).toContain("flowHasEventStartTrigger(def)");
+    // This run really fired from event_start (mixed-trigger flows).
+    expect(worker).toContain("reminderGuardRunIsEventStart(supabase, run, def, scope)");
+  });
+
+  it("excludes teammate, toRef, group, owner-facing, and internal-var recipients", () => {
+    const applicable = worker.slice(
+      worker.indexOf("function reminderPhoneFallbackApplicable"),
+      worker.indexOf("function reminderInviteeIdentity")
+    );
+    expect(applicable).toContain("step.toAgentName || step.toAgentNameVar || step.toRef");
+    expect(applicable).toContain("step.replyToGroup || step.ownerFacing");
+    expect(applicable).toContain("agent|teammate|owner|staff|employee|claimer|claimed");
+    expect(applicable).toContain("EMPTYISH_RECIPIENTS.includes(rendered)");
+  });
+
+  it("binds the resolution to the recipient template so later steps never inherit it", () => {
+    expect(worker).toContain("scope.vars[REMINDER_PHONE_TEMPLATE_VAR] = step.to ?? \"\"");
+    expect(worker).toContain(
+      "reminderPhoneVar(scope, REMINDER_PHONE_TEMPLATE_VAR) === (step.to ?? \"\")"
+    );
+  });
+
+  it("guard gates the fallback recipient as the invitee, paired with the invitee email", () => {
+    expect(worker).toContain("pairs.push({ phone: fallbackPhone, email: fallbackEmail })");
+    expect(worker).toContain("!recipientIsFallback");
+    // Staff check still runs: phoneKnownInvitee is event-known only.
+    expect(worker).toContain(
+      "const phoneKnownInvitee = recipient.phone !== null && phones.has(recipient.phone)"
+    );
+  });
+
+  it("runs every lead-send protection on the resolved number, email DNC included", () => {
+    const gate = worker.slice(
+      worker.indexOf("async function reminderPhoneFallbackBlockReason"),
+      worker.indexOf("async function reminderPhoneFallbackBlockReason") + 2200
+    );
+    expect(gate).toContain("staffNumberCheck");
+    expect(gate).toContain("businessSelfNumbers");
+    expect(gate).toContain("isContactDoNotContact");
+    expect(gate).toContain("isContactEmailDoNotContact");
+    expect(gate).toContain("isContactPhoneUnreachable");
+    expect(gate).toContain("isRecipientOptedOut");
+    // Both send paths consult it before sending, and a block skips
+    // with the source recorded and no owner alert.
+    expect(worker.match(/reminderPhoneFallbackBlockReason\(/g)?.length).toBe(3);
+    expect(worker).toContain("phone_source: action.reminderPhoneSource");
+  });
+
+  it("alerts the owner once per run with the no-phone idempotency key and logs the skip", () => {
+    expect(worker).toContain("`aiflow-reminder-nophone:${run.id}`");
+    expect(worker).toContain("{ skipRender: true, idempotencyKey: `aiflow-reminder-nophone:${run.id}` }");
+    expect(worker).toContain('event: "ai_flow_reminder_skipped_no_phone"');
+    expect(worker).toContain("reason: resolution.kind");
+    expect(worker).toContain("invitee_email: identity.email");
+    // Once per run: status stamp short-circuits repeat steps, and
+    // the alerted stamp records the outcome for the step result.
+    expect(worker).toContain(
+      "if (reminderPhoneVar(scope, REMINDER_PHONE_STATUS_VAR) !== null) return;"
+    );
+    expect(worker).toContain('scope.vars[REMINDER_PHONE_ALERTED_VAR] = alerted ? "1" : "failed"');
+  });
+
+  it("queries contacts and lead_submissions scoped to the business", () => {
+    const resolve = worker.slice(
+      worker.indexOf("async function maybeResolveReminderPhoneFallback"),
+      worker.indexOf("async function reminderPhoneFallbackBlockReason")
+    );
+    expect(resolve).toContain('.from("contacts")');
+    expect(resolve).toContain('.from("lead_submissions")');
+    expect(resolve).toContain('.eq("business_id", run.business_id)');
+    expect(resolve).toContain('.filter("fields->>website", "ilike"');
+    expect(resolve).toContain("emailContactKey(identity.email)");
+  });
+});
