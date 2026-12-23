@@ -333,7 +333,14 @@ describe("setCustomerBirthday", () => {
       .mockResolvedValueOnce(null);
     vi.mocked(setCustomerBirthdayIfEmpty).mockResolvedValueOnce(false);
     const result = await setCustomerBirthday(BIZ, PHONE, "1990-03-05", "sms");
-    expect(result).toMatchObject({ ok: true, data: { updated: true } });
+    expect(result).toMatchObject({
+      ok: false,
+      detail: "birthday_not_saved",
+      data: { updated: false }
+    });
+    expect(
+      (result.data as { message: string }).message
+    ).toContain("NOT SAVED");
     expect(setCustomerBirthdayIfEmpty).toHaveBeenCalledWith(BIZ, PHONE, "1990-03-05");
   });
 

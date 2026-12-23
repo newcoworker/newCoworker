@@ -354,6 +354,18 @@ export async function setCustomerBirthday(
     const reread = await getCustomerMemory(businessId, phone);
     const winner = reread?.birthday ? reread.birthday.slice(0, 10) : null;
     if (winner) return alreadyOnFile(winner);
+    // Nothing was persisted (the contact row never materialized):
+    // never report a save that did not happen.
+    return {
+      ok: false,
+      detail: "birthday_not_saved",
+      data: {
+        updated: false,
+        message:
+          "NOT SAVED. The birthday could not be written to this contact. " +
+          "Do not tell them it was saved; a teammate can add it."
+      }
+    };
   }
   return {
     ok: true,

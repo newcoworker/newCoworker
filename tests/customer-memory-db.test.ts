@@ -880,6 +880,24 @@ describe("setCustomerBirthdayIfEmpty", () => {
       setCustomerBirthdayIfEmpty(BIZ, CUSTOMER, "1990-03-05", client)
     ).rejects.toThrow("setCustomerBirthdayIfEmpty: boom");
   });
+
+  it("reports no write when the update returns null data", async () => {
+    const { client } = makeClient({ fromTerminator: { data: null, error: null } });
+    await expect(
+      setCustomerBirthdayIfEmpty(BIZ, CUSTOMER, "1990-03-05", client)
+    ).resolves.toBe(false);
+  });
+
+  it("falls back to createSupabaseServiceClient without a client arg", async () => {
+    const { client } = makeClient({
+      fromTerminator: { data: [{ customer_e164: CUSTOMER }], error: null }
+    });
+    defaultClientSpy.mockReturnValue(client);
+    await expect(
+      setCustomerBirthdayIfEmpty(BIZ, CUSTOMER, "1990-03-05")
+    ).resolves.toBe(true);
+    expect(createSupabaseServiceClient).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("updateCustomerOwnerFields", () => {
