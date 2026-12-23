@@ -494,10 +494,9 @@ describe("normalizeWebsiteHost / websiteHostsFromWindowText", () => {
       'answer "Your Business Website": Megandjohn.example.com ' +
       'answer "What is your monthly revenue?": $10k ' +
       "website: (second.example.com), answer \"Phone\": none";
-    expect(websiteHostsFromWindowText(flattened)).toEqual([
-      "megandjohn.example.com",
-      "second.example.com"
-    ]);
+    // Only the structured answer counts on the flattened line: the
+    // plain "website:" label mid-line is prose, not a field.
+    expect(websiteHostsFromWindowText(flattened)).toEqual(["megandjohn.example.com"]);
     // The flattened host ties the lead exactly like the line form.
     expect(
       resolveReminderPhoneFallback(
@@ -525,6 +524,43 @@ describe("normalizeWebsiteHost / websiteHostsFromWindowText", () => {
         'description: answer "Your Business Website": someone@gmail.com answer "Phone": none'
       )
     ).toEqual([]);
+  });
+
+  it("plain website labels count only at a trimmed line start, never mid-prose", () => {
+    // Unflattened field lines, every plain variant, still normalize
+    // (scheme/www/path, punctuation around the token).
+    const lines = [
+      "  website: (https://www.Line.example.com/about),",
+      "Business Website: biz.example.com",
+      "your website: your.example.com",
+      "Your Business Website: both.example.com"
+    ].join("\n");
+    expect(websiteHostsFromWindowText(lines)).toEqual([
+      "line.example.com",
+      "biz.example.com",
+      "your.example.com",
+      "both.example.com"
+    ]);
+    // The same words mid-prose name someone else's site (organizer,
+    // company, venue) and must not tie the booking to that host.
+    for (const prose of [
+      "description: organizer website: organizer.example.com",
+      "description: company website: company.example.com",
+      "Please see our website: prose.example.com for details",
+      "notes: your website: your-prose.example.com",
+      "notes: business website: biz-prose.example.com",
+      "notes: your business website: both-prose.example.com",
+      "description: invitee name: Megan Example website: flattened.example.com"
+    ]) {
+      expect(websiteHostsFromWindowText(prose)).toEqual([]);
+    }
+    // A prose mention does not shadow a real structured answer.
+    expect(
+      websiteHostsFromWindowText(
+        "description: organizer website: organizer.example.com " +
+          'answer "Your Business Website": Megandjohn.example.com'
+      )
+    ).toEqual(["megandjohn.example.com"]);
   });
 });
 

@@ -141,20 +141,29 @@ export function normalizeWebsiteHost(raw: string): string | null {
  * Returns the distinct normalized hosts (generic/placeholder answers
  * dropped by normalizeWebsiteHost).
  *
- * The label may sit anywhere, not only at a line start: the calendar
- * trigger flattens the whole description through htmlToText onto one
- * `description:` line, so several Q&A answers share that line. The
+ * The structured `answer "...website...":` label may sit anywhere,
+ * not only at a line start: the calendar trigger flattens the whole
+ * description through htmlToText onto one `description:` line, so
+ * several Q&A answers share that line, and the quoted question makes
+ * it unambiguous that the value is the invitee's own answer. The
  * answer value is the first whitespace-delimited token after the
  * label, which stops exactly at the next flattened label, and the
  * host must still normalize exactly (no substring host matching).
+ *
+ * A plain "website:" / "your business website:" label is only
+ * trusted at the trimmed start of a line, where it reads as a field.
+ * Mid-prose the same words usually name someone else's site (the
+ * organizer's or company's website in a description blurb), and
+ * tying the booking to that host could text a reminder to the wrong
+ * lead, so prose mentions are ignored.
  */
 export function websiteHostsFromWindowText(windowText: string): string[] {
-  const hosts: string[] = [];
   const label =
-    /(?:^|\s)(?:answer\s+"[^"]*website[^"]*"\s*:\s*|(?:your\s+)?(?:business\s+)?website\s*:\s*)(\S+)/gi;
+    /(?:(?:^|\s)answer\s+"[^"]*website[^"]*"\s*:\s*(\S+)|^[ \t]*(?:your\s+)?(?:business\s+)?website\s*:\s*(\S+))/gim;
+  const hosts: string[] = [];
   for (const match of windowText.matchAll(label)) {
     const host = normalizeWebsiteHost(
-      match[1].replace(/^["'(\[]+/, "").replace(/[,;)\]}"']+$/, "")
+      (match[1] ?? match[2]).replace(/^["'(\[]+/, "").replace(/[,;)\]}"']+$/, "")
     );
     if (host !== null && !hosts.includes(host)) hosts.push(host);
   }
