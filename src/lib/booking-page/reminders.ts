@@ -40,6 +40,10 @@ import { getContactLanguage } from "@/lib/db/contact-language";
 import { fmtEmail } from "@/lib/i18n/email-copy";
 import type { AppLocale } from "@/i18n/routing";
 import { logger } from "@/lib/logger";
+import {
+  bookingReminderGuardDecision,
+  notifyBookingReminderHeld
+} from "@/lib/booking-page/reminder-reschedule-guard";
 
 type SupabaseClient = Awaited<ReturnType<typeof createSupabaseServiceClient>>;
 
@@ -69,6 +73,8 @@ type ReminderRow = {
   zoom_meeting_id: string | null;
   meet_join_url: string | null;
   manage_token: string | null;
+  event_id: string | null;
+  created_at: string;
   /** The page the booking was made on; null on rows written before it was stamped. */
   booking_page_id?: string | null;
   reminders_sent: Record<string, unknown> | null;
@@ -76,7 +82,7 @@ type ReminderRow = {
 
 const COLUMNS =
   "id,business_id,attendee_key,attendee_email,attendee_name,start_at," +
-  "duration_minutes,zoom_meeting_id,meet_join_url,manage_token,booking_page_id,reminders_sent";
+  "duration_minutes,zoom_meeting_id,meet_join_url,manage_token,booking_page_id,reminders_sent,event_id,created_at";
 
 /** SMS reminder copy. Kept beside the email catalog entry it mirrors. */
 function reminderSmsCopy(locale: AppLocale): { body: string; change: string } {
@@ -157,7 +163,9 @@ async function upcomingBookings(db: SupabaseClient, nowMs: number): Promise<Remi
 async function claimReminder(
   db: SupabaseClient,
   row: ReminderRow,
-  channel: ReminderChannel
+  // "reschedule_guard" is the notify-once stamp for a held reminder: the
+  // same atomic jsonb claim, under a key no channel reader consults.
+  channel: ReminderChannel | "reschedule_guard"
 ): Promise<boolean> {
   // Server-side jsonb concat, not a read-modify-write: spreading the scan
   // row's stamps here would let the second channel's write drop the first
@@ -395,8 +403,51 @@ export async function sweepBookingReminders(
       // would stamp it and stop every later pass from trying.
       const canEmail = Boolean(row.attendee_email);
       const canText = attendeePhoneFromKey(row.attendee_key) !== null;
+      const emailDue =
+        canEmail && !stamps.email && reminderDue(startMs, page.reminder_email_hours, nowMs);
+      const smsDue =
+        canText && !stamps.sms && reminderDue(startMs, page.reminder_sms_hours, nowMs);
 
-      if (canEmail && !stamps.email && reminderDue(startMs, page.reminder_email_hours, nowMs)) {
+      // Reminder reschedule guard (NCPO-132), before claim/send: a human
+      // already sent this booking's manage link asking to move, or said
+      // the business is moving it, after the booking was made. The
+      // reminder is skipped without claiming either channel (a later
+      // human confirmation can still let the remaining channel send)
+      // and the owner is notified once, under an atomic stamp. Lookup
+      // trouble fails OPEN: the reminder sends as normal.
+      if (emailDue || smsDue) {
+        const guardRow = {
+          id: row.id,
+          business_id: row.business_id,
+          attendee_email: row.attendee_email,
+          attendee_name: row.attendee_name,
+          start_at: row.start_at,
+          created_at: row.created_at,
+          event_id: row.event_id,
+          manage_token: row.manage_token,
+          phone: attendeePhoneFromKey(row.attendee_key)
+        };
+        let held: Awaited<ReturnType<typeof bookingReminderGuardDecision>> | null = null;
+        try {
+          const decision = await bookingReminderGuardDecision(db, guardRow, nowMs);
+          if (decision.action === "skip") held = decision;
+        } catch (err) {
+          logger.warn("booking-reminders: reschedule guard lookup failed, sending as normal", {
+            businessId: row.business_id,
+            bookingId: row.id,
+            error: err instanceof Error ? err.message : String(err)
+          });
+        }
+        if (held !== null) {
+          if (await claimReminder(db, row, "reschedule_guard")) {
+            await notifyBookingReminderHeld(guardRow, held);
+          }
+          result.skipped += 1;
+          continue;
+        }
+      }
+
+      if (emailDue) {
         // Claimed BEFORE sending: a crash after this point costs one
         // reminder, while claiming after would risk sending twice.
         if (await claimReminder(db, row, "email")) {
@@ -420,7 +471,7 @@ export async function sweepBookingReminders(
         }
       }
 
-      if (canText && !stamps.sms && reminderDue(startMs, page.reminder_sms_hours, nowMs)) {
+      if (smsDue) {
         if (await claimReminder(db, row, "sms")) {
           if (
             await sendSmsReminder(

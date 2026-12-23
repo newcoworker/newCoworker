@@ -32,6 +32,10 @@ vi.mock("@/lib/do-not-contact/guard", () => ({
 vi.mock("@/lib/zoom/meetings", () => ({ getZoomJoinUrl: vi.fn() }));
 vi.mock("@/lib/db/contact-language", () => ({ getContactLanguage: vi.fn() }));
 vi.mock("@/lib/logger", () => ({ logger: { warn: vi.fn(), info: vi.fn(), error: vi.fn() } }));
+vi.mock("@/lib/booking-page/reminder-reschedule-guard", () => ({
+  bookingReminderGuardDecision: vi.fn(),
+  notifyBookingReminderHeld: vi.fn()
+}));
 
 import {
   REMINDER_BATCH_LIMIT,
@@ -48,6 +52,11 @@ import { checkSmsOptOut } from "@/lib/sms/opt-outs";
 import { checkDoNotContactByEmail, checkDoNotContactByPhone } from "@/lib/do-not-contact/guard";
 import { getZoomJoinUrl } from "@/lib/zoom/meetings";
 import { getContactLanguage } from "@/lib/db/contact-language";
+import {
+  bookingReminderGuardDecision,
+  notifyBookingReminderHeld
+} from "@/lib/booking-page/reminder-reschedule-guard";
+import { logger } from "@/lib/logger";
 
 const BIZ = "11111111-1111-4111-8111-111111111111";
 const SITE = "https://www.newcoworker.com";
@@ -63,6 +72,8 @@ const mockSendSms = vi.mocked(sendTelnyxSms);
 const mockOptOut = vi.mocked(checkSmsOptOut);
 const mockJoinUrl = vi.mocked(getZoomJoinUrl);
 const mockLanguage = vi.mocked(getContactLanguage);
+const mockGuard = vi.mocked(bookingReminderGuardDecision);
+const mockGuardNotify = vi.mocked(notifyBookingReminderHeld);
 
 function booking(over: Record<string, unknown> = {}) {
   return {
@@ -78,6 +89,8 @@ function booking(over: Record<string, unknown> = {}) {
     meet_join_url: null,
     manage_token: `ncbm_${"a".repeat(64)}`,
     reminders_sent: {},
+    event_id: "event-1",
+    created_at: new Date(NOW - 3 * 24 * 60 * 60 * 1000).toISOString(),
     ...over
   };
 }
@@ -134,6 +147,8 @@ beforeEach(() => {
   });
   mockJoinUrl.mockResolvedValue(null);
   mockLanguage.mockResolvedValue({ preferred_language: null, language_source: null } as never);
+  mockGuard.mockResolvedValue({ action: "send" });
+  mockGuardNotify.mockResolvedValue(undefined);
 });
 
 describe("reminderDue", () => {
@@ -699,6 +714,60 @@ describe("sweepBookingReminders", () => {
     const out = await sweepBookingReminders(SITE, nullClaim.client, NOW);
     expect(out.emailsSent).toBe(0);
     expect(out.textsSent).toBe(0);
+  });
+
+
+  it("holds a due reminder when the reschedule guard hits, notifying the owner once", async () => {
+    mockGuard.mockResolvedValue({
+      action: "skip",
+      skipReason: "reminder_superseded_by_reschedule_request",
+      signal: "per_booking_link",
+      kind: "reschedule",
+      matchedId: "sms-1",
+      matchedAt: new Date(NOW - 60 * 60 * 1000).toISOString()
+    });
+    const { client, claims } = db([booking()]);
+    const out = await sweepBookingReminders(SITE, client, NOW);
+    expect(out).toMatchObject({ scanned: 1, emailsSent: 0, textsSent: 0, skipped: 1 });
+    expect(mockSendEmail).not.toHaveBeenCalled();
+    expect(mockSendSms).not.toHaveBeenCalled();
+    // Only the notify-once stamp is claimed, neither reminder channel:
+    // a later human confirmation can still let the remaining channel send.
+    expect(claims).toEqual([{ p_booking_id: "row-1", p_channel: "reschedule_guard" }]);
+    expect(mockGuardNotify).toHaveBeenCalledTimes(1);
+    expect(mockGuard).toHaveBeenCalledWith(
+      client,
+      expect.objectContaining({ id: "row-1", phone: "+14805550177", event_id: "event-1" }),
+      NOW
+    );
+  });
+
+  it("a held reminder whose notify stamp is already claimed does not notify again", async () => {
+    mockGuard.mockResolvedValue({
+      action: "skip",
+      skipReason: "reminder_superseded_by_cancelled",
+      signal: "human_move_request",
+      kind: "cancelled",
+      matchedId: "sms-1",
+      matchedAt: new Date(NOW - 60 * 60 * 1000).toISOString()
+    });
+    const { client } = db([booking()], [{ data: false }]);
+    const out = await sweepBookingReminders(SITE, client, NOW);
+    expect(out).toMatchObject({ emailsSent: 0, textsSent: 0, skipped: 1 });
+    expect(mockGuardNotify).not.toHaveBeenCalled();
+  });
+
+  it("a guard lookup failure fails open and the reminder still sends", async () => {
+    mockGuard.mockRejectedValue(new Error("guard down"));
+    const first = await sweepBookingReminders(SITE, db([booking()]).client, NOW);
+    expect(first.emailsSent).toBe(1);
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.stringContaining("reschedule guard lookup failed"),
+      expect.objectContaining({ bookingId: "row-1", error: "guard down" })
+    );
+    mockGuard.mockRejectedValue("string failure");
+    const second = await sweepBookingReminders(SITE, db([booking()]).client, NOW);
+    expect(second.emailsSent).toBe(1);
   });
 
   it("falls back to the service client", async () => {
