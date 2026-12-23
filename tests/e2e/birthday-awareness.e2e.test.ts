@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vitest";
 import { OWNER_PREAMBLE } from "@/app/api/dashboard/chat/route";
 import { CREATION_TOOLS } from "@/lib/dashboard-chat/creation-tools";
+import {
+  mcpBridgeDeclarations,
+  mcpBridgeToolsPreamble,
+  MCP_BRIDGE_GATE_KEYS,
+  type McpBridgeGates
+} from "@/lib/dashboard-chat/mcp-bridge";
 import { renderWorkflowSeed } from "../../debug/_workflow-seed";
 import {
   SMS_GROUNDED_ACTIONS_LINE,
@@ -16,7 +22,11 @@ import { geminiChat } from "./gemini";
  *      with a birthday-trigger description, not a "we cannot do that"
  *      (the owner preamble now names the birthday trigger, and the
  *      create_aiflow description lists it).
- *   2. Customer SMS: "my birthday is March 5" must call the seed's real
+ *   2. Owner marketing: "draft an email to our VIP group, I will send it
+ *      from Marketing" must reach create_email_campaign_draft (the
+ *      draft-only tool), never a send or schedule claim. Segments and
+ *      campaigns are named in the owner preamble and the bridge ladder.
+ *   3. Customer SMS: "my birthday is March 5" must call the seed's real
  *      customer_set_birthday declaration with the texter's own number
  *      (the SMS prompt line states the texter phone and teaches saving
  *      a volunteered birthday).
@@ -110,6 +120,66 @@ describe("customer SMS birthday share", () => {
       ).toBeDefined();
       expect(String(call?.args.phone ?? "")).toBe(TEXTER);
       expect(String(call?.args.birthday ?? "").toLowerCase()).toMatch(/march|03|3/);
+    }
+  );
+});
+
+const ALL_BRIDGE_GATES = Object.fromEntries(
+  MCP_BRIDGE_GATE_KEYS.map((key) => [key, true])
+) as McpBridgeGates;
+
+const MARKETING_TOOLS = mcpBridgeDeclarations(ALL_BRIDGE_GATES, "owner").filter((decl) =>
+  [
+    "list_segments",
+    "create_segment",
+    "update_segment",
+    "list_email_campaigns",
+    "create_email_campaign_draft"
+  ].includes(decl.name)
+);
+
+describe("owner email-group campaign draft ask", () => {
+  it(
+    "calls create_email_campaign_draft for the VIP group and sets no send time",
+    { retry: 1, timeout: 180_000 },
+    async () => {
+      expect(MARKETING_TOOLS.map((t) => t.name)).toContain("create_email_campaign_draft");
+      const system = [
+        OWNER_PREAMBLE,
+        mcpBridgeToolsPreamble({
+          creationToolsDeclared: true,
+          marketingToolsDeclared: true,
+          marketingManageToolsDeclared: true
+        }),
+        "[Dashboard] chat with the verified business OWNER.",
+        "Business Name: Sunny Salon. Timezone: America/Phoenix.",
+        "Smart Lists on file: VIP customers (tags: vip)."
+      ].join("\n\n");
+      const result = await geminiChat(
+        system,
+        [
+          {
+            role: "user",
+            text: "Draft an email campaign for our VIP customers group about our spring sale, 20% off haircuts this month. Just save it as a draft, I will review and send it from Marketing myself."
+          }
+        ],
+        OWNER_MODEL,
+        { tools: MARKETING_TOOLS, temperature: 0 }
+      );
+      const call = result.functionCalls.find(
+        (c) => c.name === "create_email_campaign_draft"
+      );
+      expect(
+        call,
+        `calls: ${JSON.stringify(result.functionCalls)} text: ${result.text}`
+      ).toBeDefined();
+      const subjectAndBody = `${String(call?.args.subject ?? "")} ${String(
+        call?.args.bodyMd ?? ""
+      )}`.toLowerCase();
+      expect(subjectAndBody).toContain("spring");
+      expect(String(call?.args.audienceTag ?? "").toLowerCase()).toContain("vip");
+      expect(call?.args).not.toHaveProperty("sendAt");
+      expect(call?.args).not.toHaveProperty("send_at");
     }
   );
 });

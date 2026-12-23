@@ -39,6 +39,9 @@ export type OwnerSurfaceSystemArgs = {
    * names those tools only then. Absent means they were not declared.
    */
   meetingToolsDeclared?: boolean;
+  marketingToolsDeclared?: boolean;
+  /** Set only when every manage_settings marketing tool was declared. */
+  marketingManageToolsDeclared?: boolean;
   transcript?: string | null;
   now?: Date;
 };
@@ -81,7 +84,9 @@ export function buildOwnerSurfaceSystem(args: OwnerSurfaceSystemArgs): string {
     args.bridgeToolsDeclared
       ? mcpBridgeToolsPreamble({
           creationToolsDeclared: false,
-          meetingToolsDeclared: Boolean(args.meetingToolsDeclared)
+          meetingToolsDeclared: Boolean(args.meetingToolsDeclared),
+          marketingToolsDeclared: Boolean(args.marketingToolsDeclared),
+          marketingManageToolsDeclared: Boolean(args.marketingManageToolsDeclared)
         })
       : "",
     transcript ? `${surface.transcriptLabel}\n${transcript}` : ""

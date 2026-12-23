@@ -355,6 +355,14 @@ export const AGENT_TOOL_REGISTRY: AgentDefinition[] = [
           "List, create, rename, and delete the Meetings on your Bookings page (a Discovery call, a 30 minute support call) when you ask in chat or by text. These are bookable meeting types, not appointments already on the calendar. Managers and owners only. Payment and Square settings stay on the Bookings page.",
         defaultEnabled: true, // pragma: allowlist secret
         configurable: true // pragma: allowlist secret
+      },
+      {
+        toolKey: "manage_marketing",
+        label: "Smart Lists and email campaign drafts",
+        description:
+          "List, create, and update your Smart Lists (saved contact segments) and list email campaigns or save an unsent campaign draft under Marketing when you ask in chat. Drafts never send or schedule themselves; you review and send them from Marketing. Managers and owners only, except listing Smart Lists.",
+        defaultEnabled: true,
+        configurable: true
       }
     ]
   },
@@ -997,6 +1005,14 @@ export const AGENT_TOOL_REGISTRY: AgentDefinition[] = [
           "List, create, rename, and delete the Meetings on the Bookings page when the verified owner asks. These are bookable meeting types, not appointments already on the calendar. Payment and Square settings stay on the Bookings page.",
         defaultEnabled: true, // pragma: allowlist secret
         configurable: true // pragma: allowlist secret
+      },
+      {
+        toolKey: "manage_marketing",
+        label: "Smart Lists and campaign drafts (owner only)",
+        description:
+          "List, create, and update Smart Lists (saved contact segments) and list email campaigns or save an unsent campaign draft under Marketing when the verified owner asks. Drafts never send or schedule themselves; the owner sends them from Marketing.",
+        defaultEnabled: true,
+        configurable: true
       }
     ]
   }

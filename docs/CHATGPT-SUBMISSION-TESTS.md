@@ -651,6 +651,36 @@ re-annotated without this file being updated in the same PR.
 - **Open World: True** The delete is in our own database, but it takes the public booking link away from outside visitors. No cancellation notice is sent and no calendar provider is called.
 - **Destructive: True** Destructive because the Meeting leaves the booking page immediately and new visitors cannot book it. Appointments already booked under it stay on the calendar. <!-- // pragma: allowlist secret -->
 
+### `list_segments`
+
+- **Read Only: True** Lists the business's Smart Lists (saved contact segments with their filters) from our own database. It creates, edits, and messages nothing.
+- **Open World: False** Reads segment rows from our own tables. No customer is contacted and no external service is called.
+- **Destructive: False** Nothing is created, changed, or removed. Contacts and their tags are not touched by a listing.
+
+### `create_segment`
+
+- **Read Only: False** It inserts a new Smart List (a name plus saved contact filters) for the business.
+- **Open World: False** A segment is a saved view in our own database. Creating one tags nobody, messages nobody, and the nightly tag action is not settable through this tool.
+- **Destructive: False** Additive only: a new list is created and existing lists are not overwritten. A duplicate name or the per-business cap returns a clear error instead.
+
+### `update_segment`
+
+- **Read Only: False** It renames an existing Smart List and/or replaces its saved contact filters.
+- **Open World: False** The change stays in our own database. Membership follows the new filters as a view; no contact is tagged or messaged by the edit itself.
+- **Destructive: True** Destructive because supplied fields replace the stored name and filter set as a whole, so the previous filters are gone once saved.
+
+### `list_email_campaigns`
+
+- **Read Only: True** Lists the business's email campaigns (subject, audience tag, status, send time, recipient counts) from our own database. It sends and schedules nothing.
+- **Open World: False** Reads campaign rows from our own tables. No email is sent and no external service is contacted by a listing.
+- **Destructive: False** Nothing is created, changed, or removed. Drafts stay drafts and scheduled campaigns keep their send time.
+
+### `create_email_campaign_draft`
+
+- **Read Only: False** It inserts a new email campaign row as an unsent draft under Marketing.
+- **Open World: False** The draft is stored in our own database and this tool has no send or schedule input, so nothing reaches a customer. The owner reviews and sends it from Marketing.
+- **Destructive: False** Additive only: a new draft is created and existing campaigns are not overwritten. On a plan without marketing automation it creates nothing and returns an upgrade message.
+
 ### `list_system_logs`
 
 - **Read Only: True** Reads operational system log rows. No writes, no sends, and nothing is marked read or resolved.
