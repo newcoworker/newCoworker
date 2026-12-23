@@ -510,18 +510,20 @@ export function matchLateClaimReply(args: {
         // candidate reads. Stay unmatched, never rematch or claim another
         // lead, but still tell the teammate which other leads are waiting
         // and whether someone else took the named one, exactly like the
-        // digit-first named-no-match path below. Both scans run over the
-        // unfiltered candidates: the remaining leads are by definition not
-        // in matchedIds, and a taken run is what classifyCandidate drops.
+        // digit-first named-no-match path below. The labels scan runs over
+        // the unfiltered candidates: the remaining leads are by definition
+        // not in matchedIds. claimedElsewhere must NOT: rematching the typed
+        // name over every candidate lets punctuation flattening, a prefix,
+        // or a shared first name report a different lead as taken, so it is
+        // decided only from the matched rows themselves.
         const claimable = collapseByLead(
           args.candidates
             .map((row) => classifyCandidate({ row, from, digit, nowMs, windowMs }))
             .filter((m): m is LateClaimMatch => m !== null)
         ).filter((m) => m.kind !== "mine" && m.kind !== "owner_ack");
-        const claimedElsewhere = findClaimedElsewhere({
-          candidates: args.candidates,
+        const claimedElsewhere = findMatchedClaimedElsewhere({
+          candidates,
           from,
-          query: typed,
           nowMs,
           windowMs
         });
@@ -892,14 +894,13 @@ export function lateClaimOwnerNotice(claimerLabel: string, leadLabel: string): s
  * Returns null when the name fits two claimed leads: the ask-back's generic
  * wording is better than naming the wrong one.
  */
-function findClaimedElsewhere(args: {
+function claimedTaken(args: {
   candidates: readonly LateClaimCandidate[];
   from: string;
-  query: string;
   nowMs: number;
   windowMs: number;
-}): { label: string; claimedName: string } | null {
-  const { candidates, from, query, nowMs, windowMs } = args;
+}): LateClaimMatch[] {
+  const { candidates, from, nowMs, windowMs } = args;
   const claimedRows: LateClaimCandidate[] = [];
   for (const row of candidates) {
     if (nowMs - Date.parse(row.updated_at) > windowMs) continue;
@@ -913,9 +914,42 @@ function findClaimedElsewhere(args: {
   // several routed runs per lead, and without this one lead showing up twice
   // reads as two leads answering to the name, which silences the explanation.
   // The synthetic "late" kind is inert here, every row shares it.
-  const taken = collapseByLead(
+  return collapseByLead(
     claimedRows.map((row) => ({ kind: "late" as const, row, stepIndex: -1 }))
   );
+}
+
+/**
+ * Reversed replies only: was the lead the whole-word match identified
+ * claimed by someone else? Decided from the matched rows alone, never by
+ * rematching the typed name, whose flattening could report a different
+ * lead as taken. Exactly one distinct matched lead taken reports it;
+ * zero or several omit it rather than guess.
+ */
+function findMatchedClaimedElsewhere(args: {
+  candidates: readonly LateClaimCandidate[];
+  from: string;
+  nowMs: number;
+  windowMs: number;
+}): { label: string; claimedName: string } | null {
+  const taken = claimedTaken(args);
+  if (taken.length !== 1) return null;
+  const routing = routingOfContext(taken[0].row.context);
+  return {
+    label: offerCandidateOf(taken[0]).leadLabel,
+    claimedName: routing?.claimed_name ?? ""
+  };
+}
+
+function findClaimedElsewhere(args: {
+  candidates: readonly LateClaimCandidate[];
+  from: string;
+  query: string;
+  nowMs: number;
+  windowMs: number;
+}): { label: string; claimedName: string } | null {
+  const { candidates, from, query, nowMs, windowMs } = args;
+  const taken = claimedTaken({ candidates, from, nowMs, windowMs });
   const hit = matchOfferByLeadName(
     // The matcher treats the id as opaque, so the position is the most useful
     // thing to put there, exactly as the eligible-set lookup does.

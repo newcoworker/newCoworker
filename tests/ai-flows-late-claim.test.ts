@@ -1789,7 +1789,6 @@ describe("matchLateClaimReply, reversed matchedRunIds constraint", () => {
         tried: [JASON],
         offered_log: [JASON],
         claimed_by: DAVE,
-        claimed_name: "Dave Lane",
         step_index: 5
       },
       vars: { lead_name: "Mary-Jane Smith", lead_phone: "+15551230020" }
@@ -1803,8 +1802,72 @@ describe("matchLateClaimReply, reversed matchedRunIds constraint", () => {
     expect(r.labels).toEqual([]);
     expect(r.claimedElsewhere).toEqual({
       label: "Mary-Jane Smith",
+      claimedName: ""
+    });
+  });
+
+  it("never reports a flattened different lead as claimed elsewhere", () => {
+    // The matched "Mary-Jane Smith" run vanished; a different lead whose
+    // name the typed text flattens onto ("Mary Jane") was recently claimed
+    // by Dave. Identity comes from matchedRunIds alone, so she must not be
+    // reported as the taken lead.
+    const flattenedTaken = row({
+      id: "run-mary-jane",
+      status: "done",
+      routing: {
+        tried: [JASON],
+        offered_log: [JASON],
+        claimed_by: DAVE,
+        claimed_name: "Dave Lane",
+        step_index: 5
+      },
+      vars: { lead_name: "Mary Jane", lead_phone: "+15551230021" }
+    });
+    const r = resolve([flattenedTaken], {
+      timeframe: "Mary-Jane",
+      matchedRunIds: ["run-mary-jane-smith"]
+    });
+    expect(r.outcome).toBe("unmatched");
+    if (r.outcome !== "unmatched") return;
+    expect(r.claimedElsewhere).toBeUndefined();
+    // Sanity: unconstrained digit-first matching does report her, which is
+    // exactly the different-lead report the constraint exists to prevent.
+    const free = resolve([flattenedTaken], { timeframe: "Mary-Jane" });
+    expect(free.outcome).toBe("unmatched");
+    if (free.outcome !== "unmatched") return;
+    expect(free.claimedElsewhere).toEqual({
+      label: "Mary Jane",
       claimedName: "Dave Lane"
     });
+  });
+
+  it("omits claimedElsewhere when two matched leads were taken", () => {
+    const taken = (id: string, name: string, phone: string) =>
+      row({
+        id,
+        status: "done",
+        routing: {
+          tried: [JASON],
+          offered_log: [JASON],
+          claimed_by: DAVE,
+          claimed_name: "Dave Lane",
+          step_index: 5
+        },
+        vars: { lead_name: name, lead_phone: phone }
+      });
+    const r = resolve(
+      [
+        taken("run-mary-jane-smith", "Mary-Jane Smith", "+15551230020"),
+        taken("run-mary-jane-jones", "Mary-Jane Jones", "+15551230022")
+      ],
+      {
+        timeframe: "Mary-Jane",
+        matchedRunIds: ["run-mary-jane-smith", "run-mary-jane-jones"]
+      }
+    );
+    expect(r.outcome).toBe("unmatched");
+    if (r.outcome !== "unmatched") return;
+    expect(r.claimedElsewhere).toBeUndefined();
   });
 
   it("still late-claims the matched run itself when it is in the scan", () => {
