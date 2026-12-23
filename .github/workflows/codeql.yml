@@ -67,7 +67,7 @@ jobs:
       - name: Initialize CodeQL
         if: steps.pointer.outputs.pointer_only != 'true'
 
-        uses: github/codeql-action/init@v4.39.6
+        uses: github/codeql-action/init@v4.39.7
         with:
           languages: ${{ matrix.language }}
           config-file: ./.github/codeql/codeql-config.yml
@@ -75,9 +75,9 @@ jobs:
       - name: Autobuild
         if: steps.pointer.outputs.pointer_only != 'true'
 
-        uses: github/codeql-action/autobuild@v4.39.6
+        uses: github/codeql-action/autobuild@v4.39.7
 
       - name: Perform CodeQL Analysis
         if: steps.pointer.outputs.pointer_only != 'true'
 
-        uses: github/codeql-action/analyze@v4.39.6
+        uses: github/codeql-action/analyze@v4.39.7
