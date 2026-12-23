@@ -42,6 +42,7 @@ export const REGISTERED_TOOL_NAMES = [
   "customer_lookup_by_phone",
   "customer_set_display_name",
   "customer_append_pinned_note",
+  "customer_set_birthday",
   "document_share",
   "run_aiflow",
   "start_translator_mode",

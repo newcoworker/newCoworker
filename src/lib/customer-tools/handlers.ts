@@ -1,7 +1,7 @@
 /**
  * Channel-agnostic cores for the customer-memory tools
  * (`customer_lookup_by_phone`, `customer_set_display_name`,
- * `customer_append_pinned_note`).
+ * `customer_append_pinned_note`, `customer_set_birthday`).
  *
  * Two callers share these:
  *   - the /api/voice/tools/* adapters (Gemini Live voice bridge), and
@@ -18,11 +18,16 @@
 import {
   getCustomerMemory,
   recordInteractionAndIncrement,
+  setCustomerBirthdayIfEmpty,
   updateCustomerOwnerFields
 } from "@/lib/customer-memory/db";
 import { summarizeCustomerMemoryAndLog } from "@/lib/customer-memory/summarizer";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { loadContactTimeline } from "../../../supabase/functions/_shared/contact_context";
+import {
+  BIRTHDAY_PLACEHOLDER_YEAR,
+  parseBirthdayInput
+} from "../../../supabase/functions/_shared/birthday_input";
 
 export type CustomerToolResult = {
   ok: boolean;
@@ -90,6 +95,10 @@ export async function lookupCustomerByPhone(
         // server-side; the agent uses them for steering but doesn't
         // read them back to the customer.
         summary: memory.summary_md,
+        // The stored birth date (YYYY-MM-DD, placeholder year when only
+        // the month/day are known) or null. For the agent's awareness;
+        // prompts tell it not to volunteer the value.
+        birthday: memory.birthday ? memory.birthday.slice(0, 10) : null,
         lastChannel: memory.last_channel,
         lastInteractionAt: memory.last_interaction_at,
         totalInteractionCount: memory.total_interaction_count,
@@ -243,6 +252,127 @@ export async function appendCustomerPinnedNote(
       appended: true,
       pinnedChars: combined.length,
       truncated: combined.length < wanted.length
+    }
+  };
+}
+
+const BIRTHDAY_UNCHANGED_MESSAGE =
+  "NOT UPDATED. This contact already has a DIFFERENT birthday on file, and customer " +
+  "channels never overwrite one. Do not tell them their birthday was changed, added, " +
+  "corrected, or noted. If the saved birthday is wrong, say a teammate will fix it.";
+
+const BIRTHDAY_ALREADY_MATCHES_MESSAGE =
+  "No change needed: this contact's saved birthday is already exactly this, so " +
+  "nothing was overwritten. The birthday IS on file. Acknowledging that you have " +
+  "it is fine; just do not claim you changed or corrected it.";
+
+/**
+ * `customer_set_birthday` core. The customer tells the coworker their
+ * birthday ("my birthday is March 5"); month/day alone is enough, the
+ * shared parser stores a placeholder year so the age stays unknown.
+ * No-clobber exactly like setCustomerDisplayName: a DIFFERENT birthday
+ * already on file is never overwritten from a customer channel (the
+ * owner can change it on the contact page), the same one reports
+ * already-on-file, and a missing contact is force-created like the
+ * sibling tools. Email-keyed and malformed phones are refused: this
+ * tool is keyed by the texter/caller number, never an address.
+ */
+export async function setCustomerBirthday(
+  businessId: string,
+  phone: string,
+  birthdayRaw: string,
+  channel: CustomerToolChannel
+): Promise<CustomerToolResult> {
+  if (!E164_RE.test(phone)) {
+    return {
+      ok: false,
+      detail: "invalid_phone",
+      data: {
+        updated: false,
+        message:
+          "NOT SAVED. A birthday can only be saved against a phone number, and this " +
+          "contact key is not one. Do not tell them it was saved."
+      }
+    };
+  }
+  const parsed = parseBirthdayInput(birthdayRaw);
+  if (!parsed.ok) {
+    return {
+      ok: false,
+      detail: parsed.reason === "future" ? "future_birthday" : "invalid_birthday",
+      data: {
+        updated: false,
+        message:
+          parsed.reason === "future"
+            ? "NOT SAVED. That birthday is in the future. Ask them to repeat it; do not guess a correction."
+            : "NOT SAVED. That did not read as a real birthday date. Ask them to repeat it, month and day is enough; do not guess a correction."
+      }
+    };
+  }
+  let existing = await getCustomerMemory(businessId, phone);
+  if (!existing) {
+    await recordInteractionAndIncrement(businessId, phone, channel, {});
+    existing = await getCustomerMemory(businessId, phone);
+  }
+  const alreadyOnFile = (current: string): CustomerToolResult => {
+    // A yearless side (placeholder year) agrees on month/day alone:
+    // "March 5" against a stored 1990-03-05 is the same birthday, not
+    // a conflict, and a full date against a stored yearless birthday
+    // is not filled in either (customer channels never overwrite).
+    const yearless =
+      !parsed.hasYear || current.startsWith(`${BIRTHDAY_PLACEHOLDER_YEAR}-`);
+    const matches =
+      current === parsed.iso ||
+      (yearless && current.slice(5) === parsed.iso.slice(5));
+    return {
+      ok: true,
+      data: matches
+        ? {
+            updated: false,
+            reason: "birthday_already_set_matches",
+            savedBirthday: current,
+            message: BIRTHDAY_ALREADY_MATCHES_MESSAGE
+          }
+        : {
+            updated: false,
+            reason: "birthday_already_set",
+            savedBirthday: current,
+            message: BIRTHDAY_UNCHANGED_MESSAGE
+          }
+    };
+  };
+  const current = existing?.birthday ? existing.birthday.slice(0, 10) : null;
+  if (current) return alreadyOnFile(current);
+  const wrote = await setCustomerBirthdayIfEmpty(
+    businessId,
+    existing?.customer_e164 ?? phone,
+    parsed.iso
+  );
+  if (!wrote) {
+    // Lost the race (or the force-created row never materialized):
+    // re-read so a concurrent save is reported, never overwritten.
+    const reread = await getCustomerMemory(businessId, phone);
+    const winner = reread?.birthday ? reread.birthday.slice(0, 10) : null;
+    if (winner) return alreadyOnFile(winner);
+    // Nothing was persisted (the contact row never materialized):
+    // never report a save that did not happen.
+    return {
+      ok: false,
+      detail: "birthday_not_saved",
+      data: {
+        updated: false,
+        message:
+          "NOT SAVED. The birthday could not be written to this contact. " +
+          "Do not tell them it was saved; a teammate can add it."
+      }
+    };
+  }
+  return {
+    ok: true,
+    data: {
+      updated: true,
+      birthday: parsed.iso,
+      message: "Saved. This contact's birthday is now on file."
     }
   };
 }

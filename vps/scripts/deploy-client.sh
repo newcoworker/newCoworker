@@ -785,6 +785,7 @@ WORKFLOW_JSON=$(jq -nc \
         "customer_lookup_by_phone",
         "customer_set_display_name",
         "customer_append_pinned_note",
+        "customer_set_birthday",
         "business_knowledge_lookup",
         "calendar_find_slots",
         "calendar_search_events",
@@ -824,6 +825,7 @@ WORKFLOW_JSON=$(jq -nc \
         "customer_lookup_by_phone",
         "customer_set_display_name",
         "customer_append_pinned_note",
+        "customer_set_birthday",
         "business_knowledge_lookup",
         "calendar_find_slots",
         "calendar_search_events",
@@ -1076,6 +1078,25 @@ WORKFLOW_JSON=$(jq -nc \
           }
         },
         required: ["note", "phone"]
+      }
+    },
+    {
+      name: "customer_set_birthday",
+      description: "Save the customer birthday on their profile when they tell you it, so birthday automations can fire. Month and day alone is enough, pass it as they said it. Will not overwrite a different birthday already on file. Read the result message and never claim you changed or corrected a birthday unless it says it was stored. Do not volunteer a birthday a lookup returned.",
+      isWebhook: $toolsAreReal,
+      parameters: {
+        type: "object",
+        properties: {
+          birthday: {
+            type: "string",
+            description: "The customer birthday as they said it, for example March 5 or 1990-03-05."
+          },
+          phone: {
+            type: "string",
+            description: "E.164 phone to attribute the birthday to."
+          }
+        },
+        required: ["birthday", "phone"]
       }
     },
     {
@@ -1854,7 +1875,7 @@ WORKFLOW_JSON=$(jq -nc \
     },
     {
       name: "dashboard_edit_aiflow",
-      description: "Change one EXISTING AiFlow automation for this business: wording, timing, recipients, or larger restructuring, keeping its id, run history and enabled state. THIS TAKES TWO CALLS. Call it FIRST without confirmationToken: nothing is changed, and you get back a plain-English summary of exactly what the edit would do plus a confirmationToken. Read that summary back to the owner in your own words and wait for a clear yes. ONLY then call it again with the same flow and instructions plus that confirmationToken, which applies it. If the owner says no or anything ambiguous, do not call it again. flow is the flow id or its exact-enough name; instructions is the complete, specific change including any exact wording the owner gave. The platform validates the edit and refuses anything unsafe; when it refuses, the flow is unchanged, so relay the reason honestly and never claim a change was applied.",
+      description: "Change one EXISTING AiFlow automation for this business: wording, trigger type or timing (including birthday, schedule, tag, and appointment-end triggers), recipients, goal steps, or larger restructuring, keeping its id, run history and enabled state. THIS TAKES TWO CALLS. Call it FIRST without confirmationToken: nothing is changed, and you get back a plain-English summary of exactly what the edit would do plus a confirmationToken. Read that summary back to the owner in your own words and wait for a clear yes. ONLY then call it again with the same flow and instructions plus that confirmationToken, which applies it. If the owner says no or anything ambiguous, do not call it again. flow is the flow id or its exact-enough name; instructions is the complete, specific change including any exact wording the owner gave. The platform validates the edit and refuses anything unsafe; when it refuses, the flow is unchanged, so relay the reason honestly and never claim a change was applied.",
       isWebhook: $toolsAreReal,
       parameters: {
         type: "object",

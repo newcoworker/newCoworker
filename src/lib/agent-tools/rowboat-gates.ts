@@ -35,6 +35,10 @@ export const CUSTOMER_TOOL_SURFACES: Record<
   customer_lookup_by_phone: { agentKey: "sms", channel: "sms", stamp: "text" },
   customer_set_display_name: { agentKey: "sms", channel: "sms", stamp: "text" },
   customer_append_pinned_note: { agentKey: "sms", channel: "sms", stamp: "text" },
+  // SMS + voice only, deliberately NO dashboard_ twin: the owner edits a
+  // birthday on the contact page, and a dashboard declaration would let
+  // the owner coworker no-clobber-refuse its own owner.
+  customer_set_birthday: { agentKey: "sms", channel: "sms", stamp: "text" },
   dashboard_customer_lookup_by_phone: { agentKey: "dashboard", channel: "dashboard", stamp: "dashboard" },
   dashboard_customer_set_display_name: { agentKey: "dashboard", channel: "dashboard", stamp: "dashboard" },
   dashboard_customer_append_pinned_note: { agentKey: "dashboard", channel: "dashboard", stamp: "dashboard" }

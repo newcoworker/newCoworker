@@ -89,6 +89,7 @@ function contactRow(overrides: Record<string, unknown> = {}) {
     last_interaction_at: "2026-06-01T00:00:00Z",
     total_interaction_count: 7,
     created_at: "2026-05-01T00:00:00Z",
+    birthday: "1990-03-05",
     ...overrides
   };
 }
@@ -112,7 +113,8 @@ describe("exportContactsCsv", () => {
             tags: null,
             alias_e164s: null,
             last_channel: null,
-            last_interaction_at: null
+            last_interaction_at: null,
+            birthday: null
           })
         ],
         error: null
@@ -129,7 +131,8 @@ describe("exportContactsCsv", () => {
       name: "Jane Doe",
       tags: "VIP, spanish",
       aliases: "+15550009999",
-      total_interactions: "7"
+      total_interactions: "7",
+      birthday: "1990-03-05"
     });
     expect(parsed.rows[1]).toMatchObject({
       phone: "+15550002222",
@@ -137,7 +140,8 @@ describe("exportContactsCsv", () => {
       email: "",
       tags: "",
       aliases: "",
-      last_channel: ""
+      last_channel: "",
+      birthday: ""
     });
     // Wire shape: contacts table, business filter, created_at order, range page.
     expect(log[0].table).toBe("contacts");
@@ -195,7 +199,8 @@ describe("contactsCsvTemplate", () => {
       "email",
       "sms_reply_mode",
       "pinned_notes",
-      "tags"
+      "tags",
+      "birthday"
     ]);
     expect(parsed.rows).toHaveLength(2);
     expect(parsed.rows[0].phone).toBe("+16025550121");
@@ -203,6 +208,8 @@ describe("contactsCsvTemplate", () => {
     // and showing it is how an owner finds out.
     expect(parsed.rows[1].phone).toBe("");
     expect(parsed.rows[1].email).toBe("sam@example.com");
+    expect(parsed.rows[0].birthday).toBe("1990-03-05");
+    expect(parsed.rows[1].birthday).toBe("03/05");
   });
 });
 
@@ -1112,5 +1119,164 @@ describe("importContactsCsv", () => {
     const summary = await importContactsCsv(BIZ, "phone\n+16025550121");
     expect(summary.created).toBe(1);
     expect(defaultClientSpy).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("importContactsCsv birthday column", () => {
+  it("stores the birthday on create, in any accepted format", async () => {
+    const { db, log } = makeDb([
+      { data: null, error: null },
+      { data: [], error: null },
+      { data: null, error: null }
+    ]);
+    const summary = await importContactsCsv(
+      BIZ,
+      "phone,name,email,birthday\n+16025550121,Jane,jane@example.com,3/5/1990",
+      db
+    );
+    expect(summary).toMatchObject({ created: 1, skipped: 0, warnings: [] });
+    expect(log[2].calls.find((c) => c.name === "insert")?.args[0]).toMatchObject({
+      birthday: "1990-03-05"
+    });
+  });
+
+  it("stores a placeholder year for a month/day-only birthday on update", async () => {
+    const { db, log } = makeDb([
+      { data: { id: "existing-1" }, error: null },
+      { data: null, error: null }
+    ]);
+    const summary = await importContactsCsv(
+      BIZ,
+      "phone,birthday\n+16025550121,March 5",
+      db
+    );
+    expect(summary).toMatchObject({ updated: 1, warnings: [] });
+    expect(log[1].calls.find((c) => c.name === "update")?.args[0]).toMatchObject({
+      birthday: "1600-03-05"
+    });
+  });
+
+  it.each(["birth_date", "birthdate", "dob", "date_of_birth"])(
+    "accepts the %s alias header",
+    async (header) => {
+      const { db, log } = makeDb([
+        { data: { id: "existing-1" }, error: null },
+        { data: null, error: null }
+      ]);
+      const summary = await importContactsCsv(
+        BIZ,
+        `phone,${header}\n+16025550121,1990-03-05`,
+        db
+      );
+      expect(summary.updated).toBe(1);
+      expect(log[1].calls.find((c) => c.name === "update")?.args[0]).toMatchObject({
+        birthday: "1990-03-05"
+      });
+    }
+  );
+
+  it("applies the row and warns when the birthday does not parse", async () => {
+    const { db, log } = makeDb([
+      { data: { id: "existing-1" }, error: null },
+      { data: null, error: null }
+    ]);
+    const summary = await importContactsCsv(
+      BIZ,
+      "phone,name,birthday\n+16025550121,Jane,02/30/1990",
+      db
+    );
+    expect(summary).toMatchObject({ updated: 1, skipped: 0, errors: [] });
+    expect(summary.warnings).toEqual([
+      { row: 2, message: 'birthday: "02/30/1990" is not a valid date, so it was not saved.' }
+    ]);
+    const patch = log[1].calls.find((c) => c.name === "update")?.args[0] as Record<
+      string,
+      unknown
+    >;
+    expect(patch).toMatchObject({ display_name: "Jane" });
+    expect(patch).not.toHaveProperty("birthday");
+  });
+
+  it("warns on a future birthday and still applies the row", async () => {
+    const { db } = makeDb([
+      { data: null, error: null },
+      { data: [], error: null },
+      { data: null, error: null }
+    ]);
+    const summary = await importContactsCsv(
+      BIZ,
+      "phone,email,birthday\n+16025550121,jane@example.com,2999-01-01",
+      db
+    );
+    expect(summary).toMatchObject({ created: 1, skipped: 0 });
+    expect(summary.warnings).toEqual([
+      { row: 2, message: 'birthday: "2999-01-01" is in the future, so it was not saved.' }
+    ]);
+  });
+
+  it("leaves the birthday alone when the cell is blank", async () => {
+    const { db, log } = makeDb([
+      { data: { id: "existing-1" }, error: null },
+      { data: null, error: null }
+    ]);
+    const summary = await importContactsCsv(BIZ, "phone,name,birthday\n+16025550121,Jane,", db);
+    expect(summary).toMatchObject({ updated: 1, warnings: [] });
+    const patch = log[1].calls.find((c) => c.name === "update")?.args[0] as Record<
+      string,
+      unknown
+    >;
+    expect(patch).not.toHaveProperty("birthday");
+  });
+
+  it("writes the birthday to the established contact on an email-merged row", async () => {
+    const { db, log } = makeDb([
+      { data: null, error: null },
+      {
+        data: [{ id: "email-1", customer_e164: "email:arcely@example.com", type: "customer" }],
+        error: null
+      },
+      {
+        data: {
+          id: "email-1",
+          customer_e164: "+17205550118",
+          email: "arcely@example.com",
+          tags: []
+        },
+        error: null
+      },
+      { error: null }
+    ]);
+    const summary = await importContactsCsv(
+      BIZ,
+      "phone,name,email,birthday\n+17205550118,Arcely,arcely@example.com,1990-03-05",
+      db
+    );
+    expect(summary).toMatchObject({ updated: 1, merged: 1, warnings: [] });
+    const patchCall = log
+      .flatMap((entry) => entry.calls)
+      .find(
+        (c) =>
+          c.name === "update" &&
+          typeof c.args[0] === "object" &&
+          c.args[0] !== null &&
+          "birthday" in (c.args[0] as Record<string, unknown>)
+      );
+    expect(patchCall?.args[0]).toMatchObject({ birthday: "1990-03-05" });
+  });
+
+  it("round-trips: an exported birthday re-imports onto the same contact", async () => {
+    const exported = await exportContactsCsv(
+      BIZ,
+      makeDb([{ data: [contactRow()], error: null }]).db
+    );
+    const { db, log } = makeDb([
+      { data: { id: "row-1" }, error: null },
+      { data: null, error: null }
+    ]);
+    const summary = await importContactsCsv(BIZ, exported, db);
+    expect(summary).toMatchObject({ updated: 1, skipped: 0, warnings: [] });
+    expect(log[1].calls.find((c) => c.name === "update")?.args[0]).toMatchObject({
+      birthday: "1990-03-05"
+    });
   });
 });

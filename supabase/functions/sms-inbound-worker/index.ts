@@ -3381,7 +3381,7 @@ serve(async (req: Request) => {
         "Help them as their internal assistant: answer questions about the business from what you know, help look something up, take a message for someone on the team, or help them schedule. Keep replies concise and natural for text.",
         // Staff are not customers, do not create or edit a customer profile
         // for their number.
-        "Do NOT use the customer CRM tools (customer_lookup_by_phone, customer_set_display_name, customer_append_pinned_note) on this texter.",
+        "Do NOT use the customer CRM tools (customer_lookup_by_phone, customer_set_display_name, customer_append_pinned_note, customer_set_birthday) on this texter.",
         identityLine,
         groundedActionsLine,
         // Staff compose outbound customer texts, so the no-phantom-visit
@@ -3677,8 +3677,13 @@ serve(async (req: Request) => {
       const phoneLine =
         `Current texter phone: ${fromE164}. When calling customer tools ` +
         `(customer_lookup_by_phone, customer_set_display_name, ` +
-        `customer_append_pinned_note), pass this exact value as the phone ` +
-        `argument unless the texter explicitly refers to a different number.`;
+        `customer_append_pinned_note, customer_set_birthday), pass this exact value as the phone ` +
+        `argument unless the texter explicitly refers to a different number. ` +
+        `When the texter tells you their birthday, save it with customer_set_birthday ` +
+        `(month and day alone is enough) so birthday automations can fire; it never ` +
+        `overwrites a different birthday already on file, so read the result message ` +
+        `and never claim you changed or corrected one unless it says it was stored. ` +
+        `Do not volunteer a birthday a lookup returned.`;
       const dateAndPhoneLines = [identityLine, groundedActionsLine, SMS_NO_PHYSICAL_PRESENCE_LINE, SMS_NO_CALL_CLAIM_LINE, SMS_BOOKING_PICK_LINE, conversationQualityLine, SMS_TIMEZONE_LINE, unknownTimezoneLine, SMS_TIME_HONESTY_LINE, emojiIntensityLine, NO_EM_DASH_PROMPT_LINE, US_SPELLING_PROMPT_LINE, dateLine, phoneLine, languageLine]
         .filter(Boolean)
         .join("\n\n");

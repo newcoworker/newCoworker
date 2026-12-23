@@ -19,6 +19,7 @@ import {
 import { defineMcpTool, TOOL_BEHAVIOR } from "@/lib/mcp/tooling";
 import { normalizePhoneArg } from "@/lib/mcp/tools/read";
 import { CONTACT_TYPES, normalizeContactTags } from "@/lib/customer-memory/types";
+import { parseBirthdayInput } from "../../../../supabase/functions/_shared/birthday_input";
 
 const businessIdField = z
   .string()
@@ -37,7 +38,8 @@ export const createContactTool = defineMcpTool({
     phone: z.string(),
     name: z.string().nullable(),
     email: z.string().nullable(),
-    type: z.string().nullable()
+    type: z.string().nullable(),
+    birthday: z.string().nullable()
   }),
   description:
     "Add a new contact to the business's CRM. Fires the business's contact_created automations, same as adding from the dashboard.",
@@ -47,12 +49,31 @@ export const createContactTool = defineMcpTool({
     name: z.string().trim().min(1).max(120).optional(),
     email: z.string().trim().email().max(254).optional(),
     notes: z.string().trim().max(4000).optional().describe("Pinned notes on the profile."),
-    type: z.enum(CONTACT_TYPES).optional().describe("Contact classification; defaults to customer.")
+    type: z.enum(CONTACT_TYPES).optional().describe("Contact classification; defaults to customer."),
+    birthday: z
+      .string()
+      .regex(/^\d{4}-\d{2}-\d{2}$/)
+      .optional()
+      .describe(
+        "Birth date YYYY-MM-DD for birthday automations. A placeholder year is allowed when only the month/day are known."
+      )
   },
   handler: async (args, auth) => {
     const businessId = await resolveMcpBusinessId(auth, args.business_id);
     await requireMcpBusinessRole(auth, businessId, "operate_messages");
     const phone = normalizePhoneArg(args.phone);
+    // Same real-date, non-future bar the CSV import applies; a placeholder
+    // year in the past stays allowed, matching update_contact.
+    if (args.birthday !== undefined) {
+      const parsedBirthday = parseBirthdayInput(args.birthday);
+      if (!parsedBirthday.ok) {
+        throw new McpToolError(
+          parsedBirthday.reason === "future"
+            ? `Birthday ${args.birthday} is in the future.`
+            : `Birthday ${args.birthday} is not a real calendar date.`
+        );
+      }
+    }
 
     const { createCustomerMemory, CustomerExistsError } = await import(
       "@/lib/customer-memory/db"
@@ -64,7 +85,8 @@ export const createContactTool = defineMcpTool({
         displayName: args.name ?? null,
         email: args.email ?? null,
         pinnedMd: args.notes ?? null,
-        ...(args.type ? { type: args.type } : {})
+        ...(args.type ? { type: args.type } : {}),
+        ...(args.birthday ? { birthday: args.birthday } : {})
       });
     } catch (err) {
       if (err instanceof CustomerExistsError) {
@@ -91,7 +113,8 @@ export const createContactTool = defineMcpTool({
       phone: row.customer_e164,
       name: row.display_name,
       email: row.email,
-      type: row.type
+      type: row.type,
+      birthday: row.birthday
     };
   }
 });

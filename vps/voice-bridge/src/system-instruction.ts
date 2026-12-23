@@ -283,7 +283,7 @@ export function systemInstructionForBusiness(
           : []),
         // Staff are not customers: do not create/edit a customer profile for
         // their number (the SMS gate avoids this too).
-        "Do NOT use the customer CRM tools (`customer_lookup_by_phone`, `customer_set_display_name`, `customer_append_pinned_note`, `capture_caller_details`) on this caller, they are staff, not a customer.",
+        "Do NOT use the customer CRM tools (`customer_lookup_by_phone`, `customer_set_display_name`, `customer_append_pinned_note`, `customer_set_birthday`, `capture_caller_details`) on this caller, they are staff, not a customer.",
         "When they hand you work one of their automations covers (most often a new lead: a name, a number, what the person wants, who should handle it), use `run_aiflow`: call it with no arguments to see the automations, then run the matching one and pass along everything they told you. It is the only way to start one from a call, so never promise to run something without it.",
         "If you say you'll pass a message along, call `notify_team` before the call ends, it is your only channel to the rest of the team.",
         PLAIN_ACTION_LINE
@@ -316,6 +316,7 @@ export function systemInstructionForBusiness(
         "- `customer_lookup_by_phone` AT THE START of every call to recognize repeat callers, defaults to the current caller's number; if it returns a profile, use the summary as your own working notes (never quote it verbatim).",
         "- `customer_set_display_name` once the caller gives you their name. It only fills a BLANK name: if this contact already has a DIFFERENT one saved, the write is refused. Do not read `ok: true` as \"the name was changed\", read the result's `message`, which tells you whether it was stored, was already on file, or was refused, and never claim you updated or corrected a name unless the message says it was stored.",
         "- `customer_append_pinned_note` for facts the owner needs to remember across conversations (preferences, allergies, recurring scheduling constraints). Use sparingly, only for facts that should reach the next conversation unchanged.",
+        "- `customer_set_birthday` when the caller tells you their birthday, so it is saved for birthday automations. Month and day alone is enough. It only fills a BLANK birthday: read the result message and never claim you changed or corrected one unless it says it was stored. Do not volunteer a birthday a lookup returned.",
         PLAIN_ACTION_LINE,
         // Two honesty rules born from a real call where the assistant promised
         // "let me reach out to Amy or one of the agents ... I'll get back to

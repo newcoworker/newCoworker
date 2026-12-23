@@ -26,7 +26,8 @@ export const CONTACTS_EXPORT_HEADERS = [
   "last_channel",
   "last_interaction_at",
   "total_interactions",
-  "created_at"
+  "created_at",
+  "birthday"
 ] as const;
 
 /** The slice of a loaded customers-list row the selected export can carry. */
@@ -43,6 +44,8 @@ export type SelectedContactExportRow = {
   lastInteractionAt: string | null;
   totalInteractions: number;
   createdAt: string;
+  /** Stored birth date (YYYY-MM-DD) when the list row carries it. */
+  birthday?: string | null;
 };
 
 /**
@@ -76,7 +79,8 @@ export function selectedContactsCsv(rows: SelectedContactExportRow[]): string {
       r.lastChannel ?? "",
       r.lastInteractionAt ?? "",
       r.totalInteractions,
-      r.createdAt
+      r.createdAt,
+      r.birthday ?? ""
     ])
   ]);
 }

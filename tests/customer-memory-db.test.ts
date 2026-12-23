@@ -52,6 +52,7 @@ import {
   mergeCustomerMemories,
   recordInteractionAndIncrement,
   setContactSmsReplyMode,
+  setCustomerBirthdayIfEmpty,
   updateCustomerOwnerFields,
   updateCustomerSummary
 } from "../src/lib/customer-memory/db";
@@ -586,7 +587,7 @@ describe("createCustomerMemory", () => {
     });
     await createCustomerMemory(
       BIZ,
-      { customerE164: CUSTOMER, displayName: "Lead Source", type: "company" },
+      { customerE164: CUSTOMER, displayName: "Lead Source", type: "company", birthday: "1990-03-05" },
       client
     );
     const insert = fromCalls[0]!.calls.find((c) => c.name === "insert")?.args[0] as Record<
@@ -594,6 +595,7 @@ describe("createCustomerMemory", () => {
       unknown
     >;
     expect(insert.type).toBe("company");
+    expect(insert.birthday).toBe("1990-03-05");
   });
 
   it("trims fields and coerces blank/omitted optionals to null", async () => {
@@ -845,6 +847,56 @@ describe("normalizeContactTags", () => {
   it("caps at 25 tags", () => {
     const many = Array.from({ length: 30 }, (_, i) => `tag-${i}`);
     expect(normalizeContactTags(many)).toHaveLength(25);
+  });
+});
+
+describe("setCustomerBirthdayIfEmpty", () => {
+  it("writes only while birthday IS NULL and reports the win", async () => {
+    const { client, fromCalls } = makeClient({
+      fromTerminator: { data: [{ customer_e164: CUSTOMER }], error: null }
+    });
+    await expect(
+      setCustomerBirthdayIfEmpty(BIZ, CUSTOMER, "1990-03-05", client)
+    ).resolves.toBe(true);
+    const calls = fromCalls[0]!.calls;
+    expect(calls.find((c) => c.name === "update")?.args[0]).toMatchObject({
+      birthday: "1990-03-05"
+    });
+    expect(calls.find((c) => c.name === "is")?.args).toEqual(["birthday", null]);
+  });
+
+  it("reports zero rows when a concurrent save already filled it", async () => {
+    const { client } = makeClient({ fromTerminator: { data: [], error: null } });
+    await expect(
+      setCustomerBirthdayIfEmpty(BIZ, CUSTOMER, "1990-03-05", client)
+    ).resolves.toBe(false);
+  });
+
+  it("throws on a write error", async () => {
+    const { client } = makeClient({
+      fromTerminator: { data: null, error: { message: "boom" } }
+    });
+    await expect(
+      setCustomerBirthdayIfEmpty(BIZ, CUSTOMER, "1990-03-05", client)
+    ).rejects.toThrow("setCustomerBirthdayIfEmpty: boom");
+  });
+
+  it("reports no write when the update returns null data", async () => {
+    const { client } = makeClient({ fromTerminator: { data: null, error: null } });
+    await expect(
+      setCustomerBirthdayIfEmpty(BIZ, CUSTOMER, "1990-03-05", client)
+    ).resolves.toBe(false);
+  });
+
+  it("falls back to createSupabaseServiceClient without a client arg", async () => {
+    const { client } = makeClient({
+      fromTerminator: { data: [{ customer_e164: CUSTOMER }], error: null }
+    });
+    defaultClientSpy.mockReturnValue(client);
+    await expect(
+      setCustomerBirthdayIfEmpty(BIZ, CUSTOMER, "1990-03-05")
+    ).resolves.toBe(true);
+    expect(createSupabaseServiceClient).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -1759,7 +1811,12 @@ describe("ensureEmailContact", () => {
       { data: created, error: null } // createCustomerMemory insert
     ]);
 
-    const result = await ensureEmailContact(BIZ, "  Redacted20@Example.com ", { displayName: "Val" }, client);
+    const result = await ensureEmailContact(
+      BIZ,
+      "  Redacted20@Example.com ",
+      { displayName: "Val", birthday: "1600-03-05" },
+      client
+    );
     expect(result).toEqual({ row: created, created: true });
 
     const insert = fromCalls[1]!.calls.find((c) => c.name === "insert")?.args[0] as Record<
@@ -1771,6 +1828,7 @@ describe("ensureEmailContact", () => {
     expect(insert.customer_e164).toBe(EMAIL_KEY);
     expect(insert.email).toBe(ADDRESS);
     expect(insert.display_name).toBe("Val");
+    expect(insert.birthday).toBe("1600-03-05");
   });
 
   it("stamps an origin tag on the newly created row only", async () => {

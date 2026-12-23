@@ -115,6 +115,7 @@ import { parseBusinessHours } from "@/lib/business-profile/profile";
 import { normalizeContactNumber } from "@/lib/telnyx/format";
 import { getSmsOptOutKind } from "@/lib/sms/opt-outs";
 import { ensureCapturedContact } from "@/lib/customer-memory/capture-contact";
+import { saveBookingBirthday } from "./birthday-intake";
 import {
   bookingAttendeeKey,
   claimBookingDedupe,
@@ -1601,6 +1602,10 @@ async function submitResolvedBooking(
     channel: "booking_page",
     sourceTag: BOOKING_PAGE_SOURCE_TAG
   });
+  // A birthday-labeled text intake answer fills contacts.birthday when
+  // empty (never overwrites, never fails the booking). See
+  // birthday-intake.ts for the label contract.
+  await saveBookingBirthday(context.businessId, phone, intakeQuestions, intakeAnswers);
   // After the row exists. The booking core (provider mode) and the old
   // platform-mode call both ran before this filing, so a first-time
   // visitor came back no_contact and never received Booked. A second

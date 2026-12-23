@@ -934,6 +934,8 @@ function voiceToolPath(name: string): string {
       return "/api/voice/tools/customer-set-display-name";
     case "customer_append_pinned_note":
       return "/api/voice/tools/customer-append-pinned-note";
+    case "customer_set_birthday":
+      return "/api/voice/tools/customer-set-birthday";
     // Business documents: text the caller an expiring link to a
     // client-facing document (audience + expiration enforced server-side).
     case "document_share":
@@ -2350,7 +2352,8 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
     "capture_caller_details",
     "customer_lookup_by_phone",
     "customer_set_display_name",
-    "customer_append_pinned_note"
+    "customer_append_pinned_note",
+    "customer_set_birthday"
   ]);
   // The mirror image: starting one of the business's own automations, or asking
   // the receptionist to stop assisting and become an interpreter for the rest of

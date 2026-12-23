@@ -32,6 +32,7 @@ import { CONTACT_TYPES, type CustomerMemoryRow } from "@/lib/customer-memory/typ
 import { fireContactEvent } from "@/lib/ai-flows/contact-event-hooks";
 import { loadContactDirectoryPage } from "@/lib/dashboard/contact-directory";
 import { segmentFiltersSchema } from "@/lib/segments/core";
+import { parseBirthdayInput } from "../../../../../supabase/functions/_shared/birthday_input";
 
 export const dynamic = "force-dynamic";
 
@@ -67,7 +68,13 @@ const createSchema = z
     displayName: z.string().trim().min(1).max(120).optional(),
     email: z.string().trim().email("Enter a valid email").max(254).optional(),
     pinnedMd: z.string().trim().max(4000).optional(),
-    type: z.enum(CONTACT_TYPES).optional()
+    type: z.enum(CONTACT_TYPES).optional(),
+    // Birth date for the AiFlow birthday trigger; placeholder year allowed.
+    birthday: z
+      .string()
+      .regex(/^\d{4}-\d{2}-\d{2}$/, "Use YYYY-MM-DD")
+      .refine((v) => parseBirthdayInput(v).ok, "Enter a real birth date that is not in the future")
+      .optional()
   })
   .refine((v) => Boolean(v.customerE164 || v.email), {
     message: "Enter a phone number or an email address",
@@ -190,7 +197,8 @@ export async function POST(request: Request) {
       displayName: body.displayName === "" ? undefined : body.displayName,
       email: body.email === "" ? undefined : body.email,
       pinnedMd: body.pinnedMd === "" ? undefined : body.pinnedMd,
-      type: body.type === "" ? undefined : body.type
+      type: body.type === "" ? undefined : body.type,
+      birthday: body.birthday === "" ? undefined : body.birthday
     });
 
     if (!user.isAdmin) await requireBusinessRole(parsed.businessId, "operate_messages");
@@ -213,13 +221,15 @@ export async function POST(request: Request) {
         displayName: parsed.displayName ?? null,
         email: parsed.email ?? null,
         pinnedMd: parsed.pinnedMd ?? null,
-        ...(parsed.type ? { type: parsed.type } : {})
+        ...(parsed.type ? { type: parsed.type } : {}),
+        ...(parsed.birthday ? { birthday: parsed.birthday } : {})
       });
     } else {
       const ensured = await ensureEmailContact(parsed.businessId, parsed.email as string, {
         displayName: parsed.displayName ?? null,
         pinnedMd: parsed.pinnedMd ?? null,
-        ...(parsed.type ? { type: parsed.type } : {})
+        ...(parsed.type ? { type: parsed.type } : {}),
+        ...(parsed.birthday ? { birthday: parsed.birthday } : {})
       });
       // Zod already accepted the address, so a null here would mean the two
       // validators disagree. Refuse rather than pretend something saved.
