@@ -33,8 +33,11 @@
 -- transfer's marker, and only a terminal bridged hangup (human or
 -- machine answered) stamps single_leg_transfer_ended_at
 -- (voice_end_single_leg_transfer) and settles the A leg like a normal
--- hangup; a rejected/busy/unanswered B leg clears its attempt's
--- marker instead, because the caller's A leg is still alive. Columns on voice_reservations instead of a new table: the
+-- hangup; a rejected/busy/unanswered B leg holds its attempt's
+-- marker, because the caller's A leg is still alive and the AI media
+-- fork already detached, so the marker is its only sweep protection
+-- until the caller's own hangup settles it (4-hour backstop if that
+-- webhook is lost). Columns on voice_reservations instead of a new table: the
 -- reservation is already keyed by the unique A-leg call_control_id,
 -- already carries the state and business the sweeps need, and already
 -- has RLS and service_role grants, so the marker needs no new table,
@@ -47,8 +50,10 @@
 -- the marker and the AI media end), the finished, stale-settlement, and
 -- zombie sweeps skip the call, exactly like a live handoff session. Past
 -- 4 hours the backstop settles anyway, so a lost hangup webhook cannot
--- hold the slot forever. A transfer that fails while the caller stays
--- with the AI clears the marker (voice_clear_single_leg_transfer), and a
+-- hold the slot forever. A transfer command that fails while the
+-- caller stays with the AI clears the marker as a tombstone
+-- (voice_clear_single_leg_transfer keeps the attempt id and stamps
+-- ended, so a late confirm for that attempt cannot revive it), and a
 -- voicemail pickup on the transferred leg keeps the marker live until
 -- the final hangup, because that leg is still the live call.
 --
@@ -117,7 +122,10 @@ begin
   where call_control_id = p_call_control_id
     and state in ('pending_answer', 'active')
     and (
-      single_leg_transfer_at is null
+      (
+        single_leg_transfer_at is null
+        and single_leg_transfer_ended_at is null
+      )
       or (
         p_attempt_id is not null
         and single_leg_transfer_attempt_id = p_attempt_id
@@ -144,12 +152,17 @@ comment on function voice_record_single_leg_transfer(text, text) is
 
 grant execute on function voice_record_single_leg_transfer(text, text) to service_role;
 
--- Clear one attempt's marker when its transfer failed (command error
--- or rejected/busy/unanswered B leg) and the caller stayed alive.
--- Attempt-scoped: a failed retry never wipes an earlier succeeded
--- transfer's live marker. An already-ended marker is history and is
--- left alone. A null attempt id (legacy bridge / leg) clears only a
--- marker with no attempt id.
+-- Clear one attempt's marker when its transfer command failed and
+-- the caller stayed with the AI (media still attached, so no live
+-- protection is needed). Attempt-scoped: a failed retry never wipes
+-- an earlier succeeded transfer's live marker. The clear is a
+-- tombstone, not an erase: the attempt id stays and ended is
+-- stamped, so a late post-success confirm for the same attempt
+-- cannot revive it (voice_record_single_leg_transfer refuses an
+-- ended attempt). A genuinely new attempt stamps over the
+-- tombstone. An already-ended marker is history and is left alone.
+-- A null attempt id (legacy bridge / leg) clears only a marker
+-- with no attempt id.
 drop function if exists voice_clear_single_leg_transfer(text);
 create or replace function voice_clear_single_leg_transfer(
   p_call_control_id text,
@@ -163,8 +176,7 @@ as $$
 begin
   update voice_reservations
   set single_leg_transfer_at = null,
-      single_leg_transfer_ended_at = null,
-      single_leg_transfer_attempt_id = null,
+      single_leg_transfer_ended_at = now(),
       updated_at = now()
   where call_control_id = p_call_control_id
     and state in ('pending_answer', 'active')
@@ -176,9 +188,10 @@ end;
 $$;
 
 comment on function voice_clear_single_leg_transfer(text, text) is
-  'Clears one attempt''s live single-leg transfer marker after its '
-  'transfer failed, so the call settles through the normal AI hangup '
-  'path. Never clears another attempt''s marker.';
+  'Tombstones one attempt''s live single-leg transfer marker after '
+  'its transfer command failed, so the call settles through the '
+  'normal AI hangup path and a late confirm cannot revive the '
+  'attempt. Never clears another attempt''s marker.';
 
 grant execute on function voice_clear_single_leg_transfer(text, text) to service_role;
 

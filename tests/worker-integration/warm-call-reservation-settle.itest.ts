@@ -663,7 +663,8 @@ describe("finished warm-call reservations settle", () => {
     );
     if (clearErr) throw new Error(`clear marker: ${clearErr.message}`);
     expect(cleared).toBe(true);
-    expect(await markerOf(db, callControlId)).toEqual({ at: null, endedAt: null });
+    expect((await markerOf(db, callControlId)).at).toBeNull();
+    expect((await markerOf(db, callControlId)).endedAt).not.toBeNull();
     await seedEndedMedia(
       db,
       businessId,
@@ -789,7 +790,25 @@ describe("finished warm-call reservations settle", () => {
       p_attempt_id: attemptB
     });
     expect(clearB).toBe(true);
-    expect(await markerOf(db, callControlId)).toEqual({ at: null, endedAt: null });
+    expect((await markerOf(db, callControlId)).at).toBeNull();
+    expect((await markerOf(db, callControlId)).endedAt).not.toBeNull();
+    // The clear is a tombstone: a late confirm for the cleared
+    // attempt cannot revive it, but a genuinely new attempt stamps
+    // fresh over it.
+    const { data: lateB } = await db.rpc("voice_record_single_leg_transfer", {
+      p_call_control_id: callControlId,
+      p_attempt_id: attemptB
+    });
+    expect(lateB).toBe(false);
+    expect((await markerOf(db, callControlId)).at).toBeNull();
+    const attemptD = randomUUID();
+    const { data: recD } = await db.rpc("voice_record_single_leg_transfer", {
+      p_call_control_id: callControlId,
+      p_attempt_id: attemptD
+    });
+    expect(recD).toBe(true);
+    expect((await markerOf(db, callControlId)).at).not.toBeNull();
+    expect((await markerOf(db, callControlId)).endedAt).toBeNull();
     expect(await stateOf(db, callControlId)).toBe("active");
   });
 

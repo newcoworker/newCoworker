@@ -269,7 +269,10 @@ describe("single-leg transfer hangup settles the A leg (call-end source pin)", (
     // returns true only for the first terminal event on a live marker.
     expect(blk).toContain('wt.kind !== "bridge" || !wt.aLegCallControlId');
     expect(blk).toContain('"voice_end_single_leg_transfer"');
-    expect(blk).toContain('"voice_clear_single_leg_transfer"');
+    // A failed B leg holds the marker, never clears it: the AI
+    // already detached and the A leg is still live.
+    expect(blk).toContain('action === "hold"');
+    expect(blk).not.toContain('"voice_clear_single_leg_transfer"');
     expect(blk).toContain("p_attempt_id: wt.transferAttemptId ?? null");
     expect(blk).toContain("if (ended !== true) return;");
     // Normal-hangup settlement write plus finalize, with the

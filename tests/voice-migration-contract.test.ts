@@ -872,6 +872,15 @@ describe("voice single-leg transfer marker migration", () => {
     expect(voiceSingleLegTransferMigration).toMatch(
       /status = 'done'[\s\S]*?and not \(\s*r\.single_leg_transfer_at is not null/
     );
+    // Clear is a tombstone: ended is stamped and the attempt id is
+    // kept, and record refuses a fresh stamp over an ended attempt,
+    // so a late confirm cannot revive a cleared attempt.
+    expect(voiceSingleLegTransferMigration).toMatch(
+      /voice_clear_single_leg_transfer[\s\S]*?set single_leg_transfer_at = null,\s+single_leg_transfer_ended_at = now\(\),/
+    );
+    expect(voiceSingleLegTransferMigration).toMatch(
+      /single_leg_transfer_at is null\s+and single_leg_transfer_ended_at is null/
+    );
   });
 
   it("gives the ended-media case a 2-minute grace and skips a live marker", () => {

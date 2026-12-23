@@ -349,16 +349,20 @@ export function decideWtHangup(args: {
  * though the notification outcome is "missed"). A rejected, busy, or
  * unanswered B leg does NOT end the caller's A leg in Telnyx, so
  * settling there would finalize the reservation and free its slot
- * while the caller is still on the line; instead the attempt's marker
- * is cleared and the call falls back to normal AI hangup settlement.
+ * while the caller is still on the line. The AI media fork was
+ * already detached when Telnyx accepted the transfer and nothing
+ * reattaches it, so the marker is the only live-call protection the
+ * sweeps have: hold it (do not clear) until the caller's own hangup
+ * webhook settles the A leg through the normal path, or the 4-hour
+ * abandoned-transfer backstop passes.
  */
 export function singleLegTransferHangupAction(args: {
   recordOutcome: "answered" | "missed";
   machineMarked: boolean;
-}): "settle" | "clear" {
+}): "settle" | "hold" {
   return args.recordOutcome === "answered" || args.machineMarked
     ? "settle"
-    : "clear";
+    : "hold";
 }
 
 /** Short callback spoken to the caller when no ladder target answers. */

@@ -3157,26 +3157,19 @@ function scheduleDelayedHlSuccess(
 async function settleSingleLegTransferALeg(
   deps: HandoffDeps,
   wt: WtClientState,
-  action: "settle" | "clear"
+  action: "settle" | "hold"
 ): Promise<void> {
   if (wt.kind !== "bridge" || !wt.aLegCallControlId) return;
   const aLegCallControlId = wt.aLegCallControlId;
   try {
-    if (action === "clear") {
-      // Rejected / busy / unanswered B leg: the caller's A leg is still
-      // alive, so never settle it here. Clear only this attempt's
-      // marker (an earlier live transfer's marker is untouched) and let
-      // the normal AI hangup settle the call.
-      const { error: clearErr } = await deps.supabase.rpc(
-        "voice_clear_single_leg_transfer",
-        {
-          p_call_control_id: aLegCallControlId,
-          p_attempt_id: wt.transferAttemptId ?? null
-        }
-      );
-      if (clearErr) {
-        console.error("wt: single-leg transfer clear failed", aLegCallControlId, clearErr);
-      }
+    if (action === "hold") {
+      // Rejected / busy / unanswered B leg: the caller's A leg is
+      // still connected, but the AI media fork was detached when
+      // Telnyx accepted the transfer and nothing reattaches it, so
+      // the live marker is the only thing keeping the maintenance
+      // sweeps from settling the reservation mid-call. Keep it: the
+      // caller's own hangup webhook settles the A leg through the
+      // normal path, and the 4-hour backstop covers a lost webhook.
       return;
     }
     const { data: ended, error: endErr } = await deps.supabase.rpc(
@@ -3393,8 +3386,8 @@ async function handleWarmTransferLifecycle(
   // log, metering, and cue handling above, which are unchanged. Only a
   // terminal bridged call (human answered, or machine answered and the
   // caller left a voicemail) ends the marker and settles the A leg; a
-  // failed B leg clears this attempt's marker and leaves the live
-  // A leg to normal settlement.
+  // failed B leg holds the marker (the AI already detached) and
+  // leaves the live A leg to its own hangup settlement.
   await settleSingleLegTransferALeg(
     deps,
     wt,

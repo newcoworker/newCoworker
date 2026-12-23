@@ -279,7 +279,7 @@ describe("warm_transfer_notify client_state", () => {
     ).toBe("settle");
     expect(
       singleLegTransferHangupAction({ recordOutcome: "missed", machineMarked: false })
-    ).toBe("clear");
+    ).toBe("hold");
   });
 
   it("returns null for a six-segment state with an unknown kind", () => {
