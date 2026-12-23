@@ -506,7 +506,33 @@ export function matchLateClaimReply(args: {
     // ambiguity onto one lead.
     if (matchedIds && digit === "1") {
       if (eligible.length === 0) {
-        return { outcome: "unmatched", query: typed, labels: [] };
+        // The matched run vanished (or was taken) between the webhook's two
+        // candidate reads. Stay unmatched, never rematch or claim another
+        // lead, but still tell the teammate which other leads are waiting
+        // and whether someone else took the named one, exactly like the
+        // digit-first named-no-match path below. Both scans run over the
+        // unfiltered candidates: the remaining leads are by definition not
+        // in matchedIds, and a taken run is what classifyCandidate drops.
+        const claimable = collapseByLead(
+          args.candidates
+            .map((row) => classifyCandidate({ row, from, digit, nowMs, windowMs }))
+            .filter((m): m is LateClaimMatch => m !== null)
+        ).filter((m) => m.kind !== "mine" && m.kind !== "owner_ack");
+        const claimedElsewhere = findClaimedElsewhere({
+          candidates: args.candidates,
+          from,
+          query: typed,
+          nowMs,
+          windowMs
+        });
+        return {
+          outcome: "unmatched",
+          query: typed,
+          labels: claimable.map(
+            (m, i) => offerCandidateOf(m).leadLabel || `lead ${i + 1} (no name on file)`
+          ),
+          ...(claimedElsewhere ? { claimedElsewhere } : {})
+        };
       }
       if (eligible.length > 1) {
         return {

@@ -1756,6 +1756,57 @@ describe("matchLateClaimReply, reversed matchedRunIds constraint", () => {
     expect(free.outcome).toBe("match");
   });
 
+  it("vanished match still names the other claimable leads, claiming none", () => {
+    const r = resolve([maryJane()], {
+      timeframe: "Mary-Jane",
+      matchedRunIds: ["run-mary-jane-smith"]
+    });
+    expect(r.outcome).toBe("unmatched");
+    if (r.outcome !== "unmatched") return;
+    expect(r.query).toBe("Mary-Jane");
+    expect(r.labels).toEqual(["Mary Jane"]);
+    expect(r.claimedElsewhere).toBeUndefined();
+    const unlabeled = row({
+      id: "run-unlabeled-other",
+      status: "done",
+      routing: { tried: [JASON], offered_log: [JASON], step_index: 5 },
+      vars: {}
+    });
+    const r2 = resolve([unlabeled], {
+      timeframe: "Mary-Jane",
+      matchedRunIds: ["run-mary-jane-smith"]
+    });
+    expect(r2.outcome).toBe("unmatched");
+    if (r2.outcome !== "unmatched") return;
+    expect(r2.labels).toEqual(["lead 1 (no name on file)"]);
+  });
+
+  it("matched run taken by someone else reports claimedElsewhere", () => {
+    const taken = row({
+      id: "run-mary-jane-smith",
+      status: "done",
+      routing: {
+        tried: [JASON],
+        offered_log: [JASON],
+        claimed_by: DAVE,
+        claimed_name: "Dave Lane",
+        step_index: 5
+      },
+      vars: { lead_name: "Mary-Jane Smith", lead_phone: "+15551230020" }
+    });
+    const r = resolve([taken], {
+      timeframe: "Mary-Jane",
+      matchedRunIds: ["run-mary-jane-smith"]
+    });
+    expect(r.outcome).toBe("unmatched");
+    if (r.outcome !== "unmatched") return;
+    expect(r.labels).toEqual([]);
+    expect(r.claimedElsewhere).toEqual({
+      label: "Mary-Jane Smith",
+      claimedName: "Dave Lane"
+    });
+  });
+
   it("still late-claims the matched run itself when it is in the scan", () => {
     const smith = maryJaneSmith();
     const r = resolve([maryJane(), smith], {
