@@ -14,6 +14,7 @@ import { afterEach, describe, expect, it } from "vitest";
 const GATE = join(__dirname, "..", ".github", "scripts", "lupe-fallback-gate.sh");
 const WAKE = join(__dirname, "..", ".github", "scripts", "lupe-bugbot-wake.sh");
 const DISPATCH_CHECK = join(__dirname, "..", ".github", "scripts", "lupe-dispatch-check.sh");
+const LOCKFILE_REVIEWED = join(__dirname, "..", ".github", "scripts", "lupe-lockfile-reviewed.sh");
 const LUPE_WORKFLOW = join(__dirname, "..", ".github", "workflows", "lupe.yml");
 const WAKE_WORKFLOW = join(__dirname, "..", ".github", "workflows", "lupe-bugbot-wake.yml");
 const LUPE_CONFIG = join(__dirname, "..", ".lupe.yaml");
@@ -71,6 +72,35 @@ if [ "\${1:-}" = "pr" ] && [ "\${2:-}" = "view" ]; then
   else
     apply_jq '{"headRefName":"","headRefOid":"","isDraft":false,"isCrossRepository":false}'
   fi
+  exit 0
+fi
+
+if [[ "\$endpoint" == *"/pulls/"*"/files" ]]; then
+  apply_jq "\$(cat "$STUB_DIR/pr-files.json")"
+  exit 0
+fi
+
+if [[ "\$endpoint" == *"/issues/"*"/comments" ]]; then
+  if [ -f "$STUB_DIR/issue-comments.json" ]; then
+    apply_jq "\$(cat "$STUB_DIR/issue-comments.json")"
+  else
+    apply_jq '[]'
+  fi
+  exit 0
+fi
+
+if [[ "\$endpoint" == *"/issues/comments/"* ]]; then
+  apply_jq '{"id": 99}'
+  exit 0
+fi
+
+if [[ "\$endpoint" == *"/statuses/"* ]]; then
+  apply_jq '{"state": "success"}'
+  exit 0
+fi
+
+if [[ "\$endpoint" == *"/pulls/"* ]]; then
+  apply_jq "\$(cat "$STUB_DIR/pr-api.json")"
   exit 0
 fi
 
@@ -641,6 +671,139 @@ describe("lupe-dispatch-check.sh", () => {
     expect(res.status).toBe(1);
     expect(res.stderr).toMatch(/Unknown job status/);
     expect(res.log).not.toMatch(/conclusion=bogus/);
+  });
+});
+
+
+describe("lupe-lockfile-reviewed.sh", () => {
+  function lockfileSandbox(prOverrides: Record<string, unknown> = {}, files: unknown = [{ filename: "package-lock.json" }]) {
+    const sb = makeSandbox();
+    writeJson(sb.dir, "pr-api.json", {
+      changed_files: Array.isArray(files) ? files.length : 0,
+      draft: false,
+      user: { login: "someone" },
+      head: { sha: SHA, ref: "muse/deps", repo: { full_name: REPO } },
+      ...prOverrides
+    });
+    writeJson(sb.dir, "pr-files.json", files);
+    writeFileSync(join(sb.dir, "lupe-review.log"), "lupe: no reviewable changes.\n");
+    return sb;
+  }
+  function runLockfile(sb: { dir: string; bin: string }, env: Record<string, string> = {}) {
+    return runScript(LOCKFILE_REVIEWED, sb.dir, sb.bin, {
+      PR: "2563",
+      SHA,
+      GATE_DECISION: "review",
+      FORK_SKIP: "",
+      DEPENDABOT_SKIP: "",
+      REVIEW_CONCLUSION: "success",
+      LUPE_LOG: join(sb.dir, "lupe-review.log"),
+      COST_PRESENT: "false",
+      ANTHROPIC_API_KEY: "test-key",
+      ...env
+    });
+  }
+
+  it("records the sticky and loupe-reviewed for a lockfile-only diff", () => {
+    const sb = lockfileSandbox();
+    const res = runLockfile(sb);
+    expect(res.status).toBe(0);
+    expect(res.stdout).toMatch(/Recorded loupe-reviewed for lockfile-only head/);
+    expect(res.log).toMatch(/--method\tPOST\trepos\/owner\/repo\/issues\/2563\/comments/);
+    expect(res.log).toContain("<!-- lupe-summary -->");
+    expect(res.log).toContain(`"lastReviewedSha":"${SHA}"`);
+    expect(res.log).toMatch(/--method\tPOST\trepos\/owner\/repo\/statuses\//);
+    expect(res.log).toContain("context=loupe-reviewed");
+  });
+
+  it("updates the existing bot sticky instead of creating a second one", () => {
+    const sb = lockfileSandbox();
+    writeJson(sb.dir, "issue-comments.json", [
+      { id: 42, user: { login: "github-actions[bot]", type: "Bot" }, body: "<!-- lupe-summary --> old" },
+      { id: 43, user: { login: "someone", type: "User" }, body: "<!-- lupe-summary --> forged" }
+    ]);
+    const res = runLockfile(sb);
+    expect(res.status).toBe(0);
+    expect(res.log).toMatch(/--method\tPATCH\trepos\/owner\/repo\/issues\/comments\/42/);
+    expect(res.log).not.toMatch(/issues\/2563\/comments\t-f/);
+  });
+
+  it("does not record a mixed lockfile plus source diff, an empty diff, or a rename from source", () => {
+    for (const files of [
+      [{ filename: "package-lock.json" }, { filename: "src/index.ts" }],
+      [],
+      [{ filename: "package-lock.json", previous_filename: "src/index.ts" }]
+    ]) {
+      const sb = lockfileSandbox({}, files);
+      const res = runLockfile(sb);
+      expect(res.status).toBe(0);
+      expect(res.stdout).toMatch(/Not recording loupe-reviewed/);
+      expect(res.log).not.toContain("context=loupe-reviewed");
+      expect(res.log).not.toContain("lupe-state:");
+    }
+  });
+
+  it("does not record when the file list is truncated below changed_files", () => {
+    // The pulls files API stops at 3000 files; a listed set of lockfiles
+    // with a larger changed_files could hide a reviewable file.
+    const sb = lockfileSandbox({ changed_files: 3001 }, [{ filename: "package-lock.json" }]);
+    const res = runLockfile(sb);
+    expect(res.status).toBe(0);
+    expect(res.stdout).toMatch(/Not recording loupe-reviewed/);
+    expect(res.stdout).toMatch(/truncated/);
+    expect(res.log).not.toContain("context=loupe-reviewed");
+    expect(res.log).not.toContain("lupe-state:");
+  });
+
+  it("does not record draft, fork, Dependabot, or stale-head pull requests", () => {
+    const cases: Array<Record<string, unknown>> = [
+      { draft: true },
+      { head: { sha: SHA, ref: "muse/deps", repo: { full_name: "elsewhere/repo" } } },
+      { user: { login: "dependabot[bot]" } },
+      { head: { sha: SHA, ref: "dependabot/npm/x", repo: { full_name: REPO } } },
+      { head: { sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", ref: "muse/deps", repo: { full_name: REPO } } }
+    ];
+    for (const overrides of cases) {
+      const sb = lockfileSandbox(overrides);
+      const res = runLockfile(sb);
+      expect(res.status).toBe(0);
+      expect(res.stdout).toMatch(/Not recording loupe-reviewed/);
+      expect(res.log).not.toContain("context=loupe-reviewed");
+    }
+  });
+
+  it("does not record without credentials, a review gate, a successful review, or the log line", () => {
+    const envCases: Array<Record<string, string>> = [
+      { ANTHROPIC_API_KEY: "" },
+      { GATE_DECISION: "skip" },
+      { REVIEW_CONCLUSION: "failure" },
+      { REVIEW_CONCLUSION: "cancelled" },
+      { COST_PRESENT: "true" },
+      { PR: "" },
+      { FORK_SKIP: "true" },
+      { DEPENDABOT_SKIP: "true" }
+    ];
+    for (const env of envCases) {
+      const sb = lockfileSandbox();
+      const res = runLockfile(sb, env);
+      expect(res.status, JSON.stringify(env)).toBe(0);
+      expect(res.stdout).toMatch(/Not recording loupe-reviewed/);
+      expect(res.log).not.toContain("context=loupe-reviewed");
+    }
+    const sb = lockfileSandbox();
+    writeFileSync(join(sb.dir, "lupe-review.log"), "Loupe skipped for another reason.\n");
+    const res = runLockfile(sb);
+    expect(res.stdout).toMatch(/Not recording loupe-reviewed/);
+    expect(res.log).not.toContain("context=loupe-reviewed");
+  });
+
+  it("is wired into the workflow only for a successful no-cost no-reviewable review", () => {
+    const workflow = readFileSync(LUPE_WORKFLOW, "utf8");
+    expect(workflow).toContain("bash .github/scripts/lupe-lockfile-reviewed.sh");
+    expect(workflow).toContain("steps.loupe.outputs.no_reviewable == 'true'");
+    expect(workflow).toContain("steps.loupe.outputs.reviewed != 'true'");
+    expect(workflow).toContain('tee "$RUNNER_TEMP/lupe-review.log"');
+    expect(workflow).toContain("GATE_DECISION: ${{ steps.gate.outputs.decision }}");
   });
 });
 
