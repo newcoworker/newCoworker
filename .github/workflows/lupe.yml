@@ -301,7 +301,8 @@ jobs:
             "INPUT_ALLOW-UNTRUSTED-CHECKOUT=true" \
             "INPUT_FAIL-ON-SEVERITY=none" \
             "INPUT_MODELS=${models}" \
-            node "$dest/apps/action/dist/index.js"
+            node "$dest/apps/action/dist/index.js" 2>&1 |
+              tee "$RUNNER_TEMP/lupe-review.log"
 
           reviewed=false
           if grep -Eq '^cost-usd=.+' "$GITHUB_OUTPUT"; then
@@ -313,10 +314,16 @@ jobs:
             fi
           fi
           echo "reviewed=$reviewed" >> "$GITHUB_OUTPUT"
+          echo "cost_present=$reviewed" >> "$GITHUB_OUTPUT"
+          no_reviewable=false
+          if grep -Fq "lupe: no reviewable changes." "$RUNNER_TEMP/lupe-review.log"; then
+            no_reviewable=true
+          fi
+          echo "no_reviewable=$no_reviewable" >> "$GITHUB_OUTPUT"
           if [ "$reviewed" = "true" ]; then
             echo "Loupe reviewed this head."
           else
-            echo "Loupe skipped without a review; not recording loupe-reviewed."
+            echo "Loupe skipped without a review; not recording loupe-reviewed here."
           fi
 
       # Explicit coverage signal. The lupe check also succeeds when the gate
@@ -324,7 +331,9 @@ jobs:
       # "a review happened". Bugbot SUCCESS is not one of those skips. This
       # status is the review. Loupe's own
       # early return (missing pull_request, draft, no changes) is exit 0 with
-      # no cost, and that must not count.
+      # no cost, and that must not count on its own: the lockfile-only step
+      # below re-verifies the one no-cost case that is a real coverage
+      # answer, a diff Loupe drops whole because every file is a lockfile.
       - name: Record that Loupe reviewed this head
         if: >-
           success() &&
@@ -342,6 +351,36 @@ jobs:
             -f state=success \
             -f context=loupe-reviewed \
             -f description="Loupe reviewed this head"
+
+      # Lockfile-only diffs deadlock without this: Loupe drops lockfiles,
+      # so the Action exits 0 with no reviewable changes, no sticky, and
+      # no cost, and cursor-automerge refuses a lupe SUCCESS whose sticky
+      # does not name the head. The helper records the sticky and the
+      # loupe-reviewed status only after strictly re-verifying that case
+      # (lockfile-only file list, no cost, head unmoved, not a draft,
+      # fork, or Dependabot PR). Every other no-cost skip records
+      # nothing, exactly as before.
+      - name: Record a lockfile-only head as Loupe-reviewed
+        if: >-
+          success() &&
+          steps.fork.outputs.skip != 'true' &&
+          steps.dependabot.outputs.skip != 'true' &&
+          steps.gate.outputs.decision == 'review' &&
+          steps.loupe.outputs.reviewed != 'true' &&
+          steps.loupe.outputs.no_reviewable == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number || inputs.pr_number }}
+          SHA: ${{ steps.target.outputs.sha }}
+          GATE_DECISION: ${{ steps.gate.outputs.decision }}
+          FORK_SKIP: ${{ steps.fork.outputs.skip }}
+          DEPENDABOT_SKIP: ${{ steps.dependabot.outputs.skip }}
+          REVIEW_CONCLUSION: success
+          LUPE_LOG: ${{ runner.temp }}/lupe-review.log
+          COST_PRESENT: ${{ steps.loupe.outputs.cost_present }}
+        run: bash .github/scripts/lupe-lockfile-reviewed.sh
 
       # Complete the check created above with the job's real conclusion. A
       # failed or cancelled review is failure, never success, so the merge
