@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
 import {
   decideSuppressedSmsBackstop,
@@ -39,7 +40,12 @@ function candidate(over: Partial<SuppressedSmsCandidate> = {}): SuppressedSmsCan
 }
 
 function evidence(over: Partial<SuppressedSmsEvidence> = {}): SuppressedSmsEvidence {
-  return { leadReplied: false, teamAlerted: false, runStatuses: ["done"], ...over };
+  return {
+    leadReplied: false,
+    teamAlerted: false,
+    runs: [{ status: "done", earliestClaimAt: null }],
+    ...over
+  };
 }
 
 describe("isSuppressedBackstopCandidate", () => {
@@ -132,7 +138,7 @@ describe("decideSuppressedSmsBackstop", () => {
       replyDecisionFinalAt: null,
       createdAt: new Date(NOW - 5 * 60_000).toISOString()
     });
-    expect(decideSuppressedSmsBackstop(fallback, evidence({ runStatuses: [] }), NOW)).toEqual({
+    expect(decideSuppressedSmsBackstop(fallback, evidence({ runs: [] }), NOW)).toEqual({
       action: "wait",
       reason: "grace"
     });
@@ -148,7 +154,7 @@ describe("decideSuppressedSmsBackstop", () => {
       "awaiting_call"
     ]) {
       expect(
-        decideSuppressedSmsBackstop(candidate(), evidence({ runStatuses: [status] }), NOW),
+        decideSuppressedSmsBackstop(candidate(), evidence({ runs: [{ status, earliestClaimAt: null }] }), NOW),
         status
       ).toEqual({ action: "wait", reason: "run_active" });
     }
@@ -159,15 +165,333 @@ describe("decideSuppressedSmsBackstop", () => {
       replyDecisionFinalAt: new Date(NOW - SMS_SUPPRESSED_BACKSTOP_MAX_WAIT_MS).toISOString()
     });
     expect(
-      decideSuppressedSmsBackstop(old, evidence({ runStatuses: ["awaiting_reply"] }), NOW)
+      decideSuppressedSmsBackstop(old, evidence({ runs: [{ status: "awaiting_reply", earliestClaimAt: null }] }), NOW)
     ).toEqual({ action: "alert", reason: "run_active_timeout" });
+  });
+
+  it("waits past the max wait while a queued run is parked for a future resume", () => {
+    // Sleep or quiet-hours park: decision 60 minutes ago, resume 2 hours
+    // from now. The run is handling the text, so no owner page.
+    const old = candidate({
+      replyDecisionFinalAt: new Date(NOW - SMS_SUPPRESSED_BACKSTOP_MAX_WAIT_MS).toISOString()
+    });
+    const parked = evidence({
+      runs: [
+        {
+          status: "queued",
+          earliestClaimAt: new Date(NOW + 2 * 60 * 60_000).toISOString()
+        }
+      ]
+    });
+    expect(decideSuppressedSmsBackstop(old, parked, NOW)).toEqual({
+      action: "wait",
+      reason: "run_active"
+    });
+    // Overnight park: decision in the evening, resume next morning,
+    // judged in the small hours.
+    const evening = candidate({
+      createdAt: "2026-12-18T02:00:00.000Z",
+      replyDecisionFinalAt: "2026-12-18T02:00:00.000Z"
+    });
+    const overnight = evidence({
+      runs: [{ status: "queued", earliestClaimAt: "2026-12-18T14:00:00.000Z" }]
+    });
+    expect(
+      decideSuppressedSmsBackstop(evening, overnight, Date.parse("2026-12-18T08:00:00.000Z"))
+    ).toEqual({ action: "wait", reason: "run_active" });
+    // A terminal sibling run does not cancel the parked run's wait, and
+    // the latest scheduled resume wins.
+    const twoRuns = evidence({
+      runs: [
+        { status: "failed", earliestClaimAt: null },
+        {
+          status: "queued",
+          earliestClaimAt: new Date(NOW + 30 * 60_000).toISOString()
+        },
+        {
+          status: "queued",
+          earliestClaimAt: new Date(NOW + 2 * 60 * 60_000).toISOString()
+        }
+      ]
+    });
+    expect(decideSuppressedSmsBackstop(old, twoRuns, NOW)).toEqual({
+      action: "wait",
+      reason: "run_active"
+    });
+  });
+
+  it("gives a resumed run a full handling window after its scheduled resume", () => {
+    // Decision 3 hours ago, resume 1 minute ago, run still queued for
+    // claim: no immediate timeout alert. The window ends one max wait
+    // after the resume, then a still-active run times out.
+    const old = candidate({
+      replyDecisionFinalAt: new Date(NOW - 3 * 60 * 60_000).toISOString()
+    });
+    const justResumed = evidence({
+      runs: [
+        {
+          status: "queued",
+          earliestClaimAt: new Date(NOW - 60_000).toISOString()
+        }
+      ]
+    });
+    expect(decideSuppressedSmsBackstop(old, justResumed, NOW)).toEqual({
+      action: "wait",
+      reason: "run_active"
+    });
+    const staleResume = evidence({
+      runs: [
+        {
+          status: "queued",
+          earliestClaimAt: new Date(NOW - SMS_SUPPRESSED_BACKSTOP_MAX_WAIT_MS).toISOString()
+        }
+      ]
+    });
+    expect(decideSuppressedSmsBackstop(old, staleResume, NOW)).toEqual({
+      action: "alert",
+      reason: "run_active_timeout"
+    });
+  });
+
+  it("gives a just-woken run a full handling window after a long park", () => {
+    // Decision 3 hours ago; the park's scheduled resume was a minute
+    // ago. The claim cleared earliest_claim_at, but park_resume_at
+    // kept the boundary, so no false page right after the wake.
+    const old = candidate({
+      replyDecisionFinalAt: new Date(NOW - 3 * 60 * 60_000).toISOString()
+    });
+    const justWoken = evidence({
+      runs: [
+        {
+          status: "running",
+          earliestClaimAt: null,
+          parkResumeAt: new Date(NOW - 60_000).toISOString()
+        }
+      ]
+    });
+    expect(decideSuppressedSmsBackstop(old, justWoken, NOW)).toEqual({
+      action: "wait",
+      reason: "run_active"
+    });
+    // The recheck stays a bounded poll under the new deadline, and caps
+    // at resume plus max wait when that lands inside the poll interval.
+    expect(
+      suppressedSmsBackstopRecheckAtMs(
+        old,
+        { action: "wait", reason: "run_active" },
+        justWoken,
+        NOW
+      )
+    ).toBe(NOW + SMS_SUPPRESSED_BACKSTOP_RECHECK_MS);
+    const nearDeadline = evidence({
+      runs: [
+        {
+          status: "running",
+          earliestClaimAt: null,
+          parkResumeAt: new Date(
+            NOW - SMS_SUPPRESSED_BACKSTOP_MAX_WAIT_MS + 60_000
+          ).toISOString()
+        }
+      ]
+    });
+    expect(decideSuppressedSmsBackstop(old, nearDeadline, NOW)).toEqual({
+      action: "wait",
+      reason: "run_active"
+    });
+    expect(
+      suppressedSmsBackstopRecheckAtMs(
+        old,
+        { action: "wait", reason: "run_active" },
+        nearDeadline,
+        NOW
+      )
+    ).toBe(NOW + 60_000);
+  });
+
+  it("times out a woken run that makes no progress past the max wait", () => {
+    // Scheduled resume was over a max wait ago and the run is still
+    // nonterminal with no reply or alert: the timeout fires one max
+    // wait after the resume, not never.
+    const old = candidate({
+      replyDecisionFinalAt: new Date(NOW - 3 * 60 * 60_000).toISOString()
+    });
+    const stuck = evidence({
+      runs: [
+        {
+          status: "running",
+          earliestClaimAt: null,
+          parkResumeAt: new Date(
+            NOW - SMS_SUPPRESSED_BACKSTOP_MAX_WAIT_MS - 60_000
+          ).toISOString()
+        }
+      ]
+    });
+    expect(decideSuppressedSmsBackstop(old, stuck, NOW)).toEqual({
+      action: "alert",
+      reason: "run_active_timeout"
+    });
+  });
+
+  it("repeated writes and re-claims cannot postpone the timeout", () => {
+    // Regression: the deadline used to anchor on claimed_at/updated_at,
+    // which ordinary row writes and stale-reclaim re-claims refresh, so
+    // a stuck nonterminal run could push run_active_timeout forward
+    // forever. The only anchors now are the decision and the scheduled
+    // park resume, neither of which a write or re-claim moves: sweep
+    // after sweep, the same stuck run waits until resume plus max wait
+    // and then alerts, however often it was touched in between.
+    const resumeMs = NOW - 3 * 60 * 60_000;
+    const old = candidate({
+      replyDecisionFinalAt: new Date(resumeMs - 2 * 60 * 60_000).toISOString()
+    });
+    const stuck = evidence({
+      runs: [
+        {
+          status: "running",
+          earliestClaimAt: null,
+          parkResumeAt: new Date(resumeMs).toISOString()
+        }
+      ]
+    });
+    // Inside the post-wake window it waits; at and after resume plus
+    // max wait it alerts, and later sweeps keep alerting.
+    expect(
+      decideSuppressedSmsBackstop(old, stuck, resumeMs + SMS_SUPPRESSED_BACKSTOP_MAX_WAIT_MS - 1)
+    ).toEqual({ action: "wait", reason: "run_active" });
+    for (const sweepMs of [
+      resumeMs + SMS_SUPPRESSED_BACKSTOP_MAX_WAIT_MS,
+      resumeMs + 2 * SMS_SUPPRESSED_BACKSTOP_MAX_WAIT_MS,
+      NOW,
+      NOW + 24 * 60 * 60_000
+    ]) {
+      expect(decideSuppressedSmsBackstop(old, stuck, sweepMs)).toEqual({
+        action: "alert",
+        reason: "run_active_timeout"
+      });
+    }
+    // A run that was never parked gets no extension at all, however
+    // recently it was claimed or written: no park boundary, plain cap.
+    const neverParked = evidence({
+      runs: [{ status: "running", earliestClaimAt: null, parkResumeAt: null }]
+    });
+    expect(decideSuppressedSmsBackstop(old, neverParked, NOW)).toEqual({
+      action: "alert",
+      reason: "run_active_timeout"
+    });
+  });
+
+  it("keeps the post-wake window across an awaiting park", () => {
+    // awaiting_call clears claimed_at and carries no schedule, but
+    // park_resume_at still holds the wake boundary.
+    const old = candidate({
+      replyDecisionFinalAt: new Date(NOW - 3 * 60 * 60_000).toISOString()
+    });
+    const justParked = evidence({
+      runs: [
+        {
+          status: "awaiting_call",
+          earliestClaimAt: null,
+          parkResumeAt: new Date(NOW - 60_000).toISOString()
+        }
+      ]
+    });
+    expect(decideSuppressedSmsBackstop(old, justParked, NOW)).toEqual({
+      action: "wait",
+      reason: "run_active"
+    });
+    const longParked = evidence({
+      runs: [
+        {
+          status: "awaiting_call",
+          earliestClaimAt: null,
+          parkResumeAt: new Date(
+            NOW - SMS_SUPPRESSED_BACKSTOP_MAX_WAIT_MS - 60_000
+          ).toISOString()
+        }
+      ]
+    });
+    expect(decideSuppressedSmsBackstop(old, longParked, NOW)).toEqual({
+      action: "alert",
+      reason: "run_active_timeout"
+    });
+  });
+
+  it("ignores unparseable or stale park anchors like a bad schedule", () => {
+    const old = candidate({
+      replyDecisionFinalAt: new Date(NOW - SMS_SUPPRESSED_BACKSTOP_MAX_WAIT_MS).toISOString()
+    });
+    for (const run of [
+      {
+        status: "running",
+        earliestClaimAt: null,
+        parkResumeAt: "not-a-date"
+      },
+      {
+        status: "running",
+        earliestClaimAt: null,
+        parkResumeAt: new Date(NOW - 2 * SMS_SUPPRESSED_BACKSTOP_MAX_WAIT_MS).toISOString()
+      }
+    ]) {
+      expect(decideSuppressedSmsBackstop(old, evidence({ runs: [run] }), NOW)).toEqual({
+        action: "alert",
+        reason: "run_active_timeout"
+      });
+    }
+  });
+
+  it("alerts run_terminal when a parked run later finishes without handling", () => {
+    const old = candidate({
+      replyDecisionFinalAt: new Date(NOW - 3 * 60 * 60_000).toISOString()
+    });
+    // Terminal after the pause, even with a stale future schedule and a
+    // fresh park boundary left on the row: no anchor extends a
+    // terminal run.
+    const done = evidence({
+      runs: [
+        {
+          status: "done",
+          earliestClaimAt: new Date(NOW + 2 * 60 * 60_000).toISOString(),
+          parkResumeAt: new Date(NOW - 60_000).toISOString()
+        }
+      ]
+    });
+    expect(decideSuppressedSmsBackstop(old, done, NOW)).toEqual({
+      action: "alert",
+      reason: "run_terminal"
+    });
+  });
+
+  it("times out nonterminal runs with no future park past the max wait", () => {
+    const old = candidate({
+      replyDecisionFinalAt: new Date(NOW - SMS_SUPPRESSED_BACKSTOP_MAX_WAIT_MS).toISOString()
+    });
+    // Error retries re-queue with no future earliest_claim_at, and a
+    // schedule only counts while queued: all of these stay under the cap.
+    for (const run of [
+      { status: "awaiting_reply", earliestClaimAt: null },
+      { status: "running", earliestClaimAt: null },
+      {
+        status: "running",
+        earliestClaimAt: new Date(NOW + 2 * 60 * 60_000).toISOString()
+      },
+      { status: "queued", earliestClaimAt: null },
+      {
+        status: "queued",
+        earliestClaimAt: new Date(NOW - 2 * SMS_SUPPRESSED_BACKSTOP_MAX_WAIT_MS).toISOString()
+      },
+      { status: "queued", earliestClaimAt: "not-a-date" }
+    ]) {
+      expect(decideSuppressedSmsBackstop(old, evidence({ runs: [run] }), NOW), run.status).toEqual(
+        { action: "alert", reason: "run_active_timeout" }
+      );
+    }
   });
 
   it("alerts when every owning run is terminal or gone with no reply or alert", () => {
     expect(
-      decideSuppressedSmsBackstop(candidate(), evidence({ runStatuses: ["failed"] }), NOW)
+      decideSuppressedSmsBackstop(candidate(), evidence({ runs: [{ status: "failed", earliestClaimAt: null }] }), NOW)
     ).toEqual({ action: "alert", reason: "run_terminal" });
-    expect(decideSuppressedSmsBackstop(candidate(), evidence({ runStatuses: [] }), NOW)).toEqual({
+    expect(decideSuppressedSmsBackstop(candidate(), evidence({ runs: [] }), NOW)).toEqual({
       action: "alert",
       reason: "run_terminal"
     });
@@ -177,17 +501,55 @@ describe("decideSuppressedSmsBackstop", () => {
     expect(
       decideSuppressedSmsBackstop(
         candidate({ suppressingRunIds: [] }),
-        evidence({ runStatuses: [] }),
+        evidence({ runs: [] }),
         NOW
       )
     ).toEqual({ action: "alert", reason: "no_owner_recorded" });
     expect(
       decideSuppressedSmsBackstop(
         candidate({ suppressingRunIds: null, replyDecisionFinalAt: null }),
-        evidence({ runStatuses: [] }),
+        evidence({ runs: [] }),
         NOW
       )
     ).toEqual({ action: "alert", reason: "no_owner_recorded" });
+  });
+
+  it("anchors the parked wait on insert when the decision never went final", () => {
+    const fallback = candidate({
+      replyDecisionFinalAt: null,
+      createdAt: new Date(NOW - SMS_SUPPRESSED_BACKSTOP_MAX_WAIT_MS).toISOString()
+    });
+    expect(
+      decideSuppressedSmsBackstop(
+        fallback,
+        evidence({
+          runs: [
+            {
+              status: "queued",
+              earliestClaimAt: new Date(NOW + 2 * 60 * 60_000).toISOString()
+            }
+          ]
+        }),
+        NOW
+      )
+    ).toEqual({ action: "wait", reason: "run_active" });
+  });
+
+  it("alerts on an unparseable decision stamp even with a parked run", () => {
+    expect(
+      decideSuppressedSmsBackstop(
+        candidate({ replyDecisionFinalAt: "not-a-date" }),
+        evidence({
+          runs: [
+            {
+              status: "queued",
+              earliestClaimAt: new Date(NOW + 2 * 60 * 60_000).toISOString()
+            }
+          ]
+        }),
+        NOW
+      )
+    ).toEqual({ action: "alert", reason: "run_active_timeout" });
   });
 
   it("alerts on an unparseable decision stamp rather than swallowing", () => {
@@ -284,7 +646,7 @@ describe("sweepSuppressedSmsBackstop", () => {
         candidate({ id: "active" })
       ],
       loadEvidence: async (c) =>
-        c.id === "active" ? evidence({ runStatuses: ["queued"] }) : evidence()
+        c.id === "active" ? evidence({ runs: [{ status: "queued", earliestClaimAt: null }] }) : evidence()
     });
     const summary = await sweepSuppressedSmsBackstop(deps);
     expect(summary.waiting).toBe(2);
@@ -312,7 +674,12 @@ describe("sweepSuppressedSmsBackstop", () => {
       ).toISOString()
     });
     expect(
-      suppressedSmsBackstopRecheckAtMs(old, { action: "wait", reason: "run_active" }, NOW)
+      suppressedSmsBackstopRecheckAtMs(
+        old,
+        { action: "wait", reason: "run_active" },
+        evidence({ runs: [{ status: "queued", earliestClaimAt: null }] }),
+        NOW
+      )
     ).toBe(NOW + 60_000);
     // No decision stamp: grace anchors on insert.
     const fallback = candidate({
@@ -321,7 +688,12 @@ describe("sweepSuppressedSmsBackstop", () => {
       createdAt: new Date(NOW - 60_000).toISOString()
     });
     expect(
-      suppressedSmsBackstopRecheckAtMs(fallback, { action: "wait", reason: "grace" }, NOW)
+      suppressedSmsBackstopRecheckAtMs(
+        fallback,
+        { action: "wait", reason: "grace" },
+        evidence({ runs: [] }),
+        NOW
+      )
     ).toBe(NOW - 60_000 + SMS_SUPPRESSED_BACKSTOP_GRACE_MS);
     const { deps } = makeDeps({
       listCandidates: async () => [
@@ -340,12 +712,62 @@ describe("sweepSuppressedSmsBackstop", () => {
     log.mockRestore();
   });
 
+  it("waits on a parked run past the max wait with a bounded periodic recheck", async () => {
+    const resumeMs = NOW + 2 * 60 * 60_000;
+    const parked = evidence({
+      runs: [{ status: "queued", earliestClaimAt: new Date(resumeMs).toISOString() }]
+    });
+    const { deps, calls } = makeDeps({
+      listCandidates: async () => [
+        candidate({
+          replyDecisionFinalAt: new Date(
+            NOW - SMS_SUPPRESSED_BACKSTOP_MAX_WAIT_MS
+          ).toISOString()
+        })
+      ],
+      loadEvidence: async () => parked
+    });
+    const summary = await sweepSuppressedSmsBackstop(deps);
+    expect(summary.waiting).toBe(1);
+    expect(calls.claimed).toHaveLength(0);
+    expect(calls.alerts).toHaveLength(0);
+    // The recheck passes decision plus max wait (already reached) but
+    // stays a bounded poll, so the parked row cannot starve newer rows.
+    expect(calls.waiting).toEqual([
+      {
+        id: candidate().id,
+        recheckAtIso: new Date(NOW + SMS_SUPPRESSED_BACKSTOP_RECHECK_MS).toISOString()
+      }
+    ]);
+    // Near the post-resume deadline the poll caps at resume plus max
+    // wait, so the timeout alert is never delayed past it.
+    const nearDeadline = candidate({
+      replyDecisionFinalAt: new Date(NOW - 3 * 60 * 60_000).toISOString()
+    });
+    const soonResume = evidence({
+      runs: [
+        {
+          status: "queued",
+          earliestClaimAt: new Date(NOW - SMS_SUPPRESSED_BACKSTOP_MAX_WAIT_MS + 60_000).toISOString()
+        }
+      ]
+    });
+    expect(
+      suppressedSmsBackstopRecheckAtMs(
+        nearDeadline,
+        { action: "wait", reason: "run_active" },
+        soonResume,
+        NOW
+      )
+    ).toBe(NOW + 60_000);
+  });
+
   it("alerts unsuppress-race residue with no owner recorded", async () => {
     const { deps, calls } = makeDeps({
       listCandidates: async () => [
         candidate({ suppressingRunIds: null, suppressReply: false })
       ],
-      loadEvidence: async () => evidence({ runStatuses: [] })
+      loadEvidence: async () => evidence({ runs: [] })
     });
     const summary = await sweepSuppressedSmsBackstop(deps);
     expect(summary.alerted).toBe(1);
@@ -450,7 +872,7 @@ describe("sweepSuppressedSmsBackstop", () => {
       listCandidates: async () => [
         candidate({ suppressingRunIds: null, replyDecisionFinalAt: null })
       ],
-      loadEvidence: async () => evidence({ runStatuses: [] })
+      loadEvidence: async () => evidence({ runs: [] })
     });
     const summary = await sweepSuppressedSmsBackstop(deps);
     expect(summary.alerted).toBe(1);
@@ -470,5 +892,56 @@ describe("sweepSuppressedSmsBackstop", () => {
     });
     const summary = await sweepSuppressedSmsBackstop(deps);
     expect(summary.alerted).toBe(1);
+  });
+});
+
+describe("park_resume_at migration contract", () => {
+  const sql = readFileSync(
+    new URL(
+      "../supabase/migrations/20261222200011_ai_flow_runs_park_resume_at.sql",
+      import.meta.url
+    ),
+    "utf8"
+  );
+
+  it("clamps a future boundary to the wake time on early wake", () => {
+    // Goal jump / teammate reopen clears earliest_claim_at while the
+    // scheduled resume is still future; the trigger must move the
+    // boundary to now on that one park-to-clear transition.
+    expect(sql).toContain("old.earliest_claim_at is not null");
+    expect(sql).toContain("new.earliest_claim_at is null");
+    expect(sql).toContain("old.park_resume_at > now()");
+    expect(sql).toContain("new.park_resume_at := now()");
+  });
+
+  it("backfills parked runs and stamps active runs once", () => {
+    expect(sql).toContain("set park_resume_at = earliest_claim_at");
+    expect(sql).toContain("set park_resume_at = now()");
+    expect(sql).toContain("'awaiting_call'");
+  });
+
+  it("an early-woken run times out from the clamped wake boundary", () => {
+    // Decision 3 hours ago; scheduled resume was 2 hours in the
+    // future, but the run woke early 61 minutes ago and the trigger
+    // clamped park_resume_at to the wake. The timeout must fire now,
+    // not wait for the skipped future resume plus the max wait.
+    const old = candidate({
+      replyDecisionFinalAt: new Date(NOW - 3 * 60 * 60_000).toISOString()
+    });
+    const earlyWoken = evidence({
+      runs: [
+        {
+          status: "running",
+          earliestClaimAt: null,
+          parkResumeAt: new Date(
+            NOW - SMS_SUPPRESSED_BACKSTOP_MAX_WAIT_MS - 60_000
+          ).toISOString()
+        }
+      ]
+    });
+    expect(decideSuppressedSmsBackstop(old, earlyWoken, NOW)).toEqual({
+      action: "alert",
+      reason: "run_active_timeout"
+    });
   });
 });

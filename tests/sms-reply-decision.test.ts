@@ -123,6 +123,13 @@ describe("worker backstop wiring", () => {
     // An alert stamped only with a runId must not count as handling a
     // different inbound job, so notifications match on jobId alone.
     expect(worker).not.toContain('.in("payload->>runId", runIds)');
+    // Owning-run evidence carries the scheduled resume so a queued run
+    // parked by sleep or quiet hours waits instead of paging the owner,
+    // plus claimed_at/updated_at so the window survives the claim that
+    // clears the schedule and the awaiting park that clears the claim.
+    expect(worker).toContain(
+      '.select("status, earliest_claim_at, park_resume_at")'
+    );
     expect(worker).toContain('table: "sms_outbound_log"');
     expect(worker).toContain('table: "notifications"');
   });

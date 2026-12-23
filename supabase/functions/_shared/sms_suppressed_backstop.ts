@@ -22,7 +22,21 @@
  * Evidence means handled: stamp suppressed_backstop_at and move on, an
  * intentional suppression that already replied or alerted is unaffected.
  * No evidence while an owning run is still nonterminal means wait, up to
- * the max wait: a queued or parked run may still act. A waiting row is
+ * the max wait: a queued or parked run may still act. A run parked for a
+ * scheduled retry or sleep (status queued, earliest_claim_at in the
+ * future, often hours out for quiet hours) is handling the text, so the
+ * max wait runs from the later of the suppress decision and the latest
+ * scheduled resume of an owning run: the run gets a full handling
+ * window after it wakes, and a long park never pages the owner early.
+ * The claim that wakes it clears earliest_claim_at, so the window runs
+ * from park_resume_at, the durable copy of the scheduled resume a
+ * trigger stamps when the park is set and nothing clears afterwards.
+ * claimed_at and updated_at deliberately do not anchor anything:
+ * ordinary row writes and repeated re-claims refresh both, so a stuck
+ * run could postpone its timeout alert indefinitely. Only a new
+ * scheduled park moves the boundary, and a stuck run still times out
+ * one max wait after its last scheduled resume.
+ * A waiting row is
  * stamped with a recheck time and leaves the candidate window until then,
  * so the oldest waiting rows cannot starve newer suppressed texts out of
  * the bounded sweep. No evidence after that (terminal, missing, or
@@ -44,7 +58,8 @@
 /** Grace after the suppress decision before the sweep judges a row. */
 export const SMS_SUPPRESSED_BACKSTOP_GRACE_MS = 15 * 60_000;
 
-/** Longest a nonterminal owning run can hold off the team alert. */
+/** Longest a nonterminal owning run can hold off the team alert, measured
+ * from the latest of the suppress decision and its scheduled resume. */
 export const SMS_SUPPRESSED_BACKSTOP_MAX_WAIT_MS = 60 * 60_000;
 
 /** How often a row waiting on an active owning run is re-examined. */
@@ -90,13 +105,32 @@ export type SuppressedSmsCandidate = {
   suppressReply: boolean;
 };
 
+export type SuppressedSmsRunEvidence = {
+  status: string;
+  /**
+   * Scheduled resume (ai_flow_runs.earliest_claim_at) for a queued run
+   * parked by sleep, quiet hours, or a scheduled retry. Null when the
+   * run is claimable now or the schedule is unknown.
+   */
+  earliestClaimAt: string | null;
+  /**
+   * Durable scheduled-resume boundary (ai_flow_runs.park_resume_at): a
+   * trigger copies earliest_claim_at here when a park sets it, and the
+   * claim that wakes the run does not clear it. This, not claimed_at
+   * or updated_at, anchors the post-wake handling window, so repeated
+   * writes or re-claims on a stuck run cannot move the deadline. Null
+   * when the run was never parked for a scheduled resume.
+   */
+  parkResumeAt?: string | null;
+};
+
 export type SuppressedSmsEvidence = {
   /** An owning run sent an SMS to the lead after this text arrived. */
   leadReplied: boolean;
   /** The team was notified or routed for this text or an owning run. */
   teamAlerted: boolean;
-  /** Current statuses of the owning runs that still exist. */
-  runStatuses: readonly string[];
+  /** Owning runs that still exist, with their scheduled resumes. */
+  runs: readonly SuppressedSmsRunEvidence[];
 };
 
 export type SuppressedSmsBackstopDecision = {
@@ -130,22 +164,65 @@ export function isSuppressedBackstopCandidate(candidate: SuppressedSmsCandidate)
 }
 
 /**
+ * When a nonterminal owning run stops holding off the team alert: the max
+ * wait after the latest of the suppress decision and each nonterminal
+ * owning run's scheduled resumes. A future scheduled resume (sleep or
+ * quiet-hours park) therefore waits without alerting, and the run
+ * still gets a full handling window once it wakes: park_resume_at
+ * survives the claim clearing earliest_claim_at and any later
+ * awaiting_* park, so neither transition drops the deadline back to
+ * decision plus max wait and pages the owner right after a long park.
+ * Only queued runs carry a live schedule that counts, and only a park
+ * stamps park_resume_at: error retries re-queue with no future
+ * earliest_claim_at and stay under the plain max wait. claimed_at and
+ * updated_at never count, so repeated writes or re-claims on a stuck
+ * run cannot push the deadline forward; the timeout fires one max
+ * wait after its last scheduled resume. A terminal run never extends
+ * anything. Unparseable run anchors are
+ * ignored; an unparseable decision anchor yields NaN, which never waits:
+ * silence is the failure this sweep exists to prevent.
+ */
+function suppressedSmsBackstopActiveDeadlineMs(
+  candidate: SuppressedSmsCandidate,
+  evidence: SuppressedSmsEvidence
+): number {
+  let baseMs = Date.parse(candidate.replyDecisionFinalAt ?? candidate.createdAt);
+  for (const run of evidence.runs) {
+    if (!SMS_SUPPRESSED_BACKSTOP_ACTIVE_RUN_STATUSES.has(run.status)) continue;
+    const anchors = [
+      run.status === "queued" ? run.earliestClaimAt : null,
+      run.parkResumeAt
+    ];
+    for (const anchor of anchors) {
+      if (!anchor) continue;
+      const anchorMs = Date.parse(anchor);
+      if (Number.isFinite(anchorMs) && anchorMs > baseMs) baseMs = anchorMs;
+    }
+  }
+  return baseMs + SMS_SUPPRESSED_BACKSTOP_MAX_WAIT_MS;
+}
+
+/**
  * When a waiting row should re-enter the candidate window. Grace waits
  * recheck the moment grace ends; active-run waits poll on the recheck
- * interval, capped at the max wait so the timeout alert is never delayed
- * past it. Only called for wait decisions, whose anchor always parses
- * (an unparseable anchor ages as infinity and alerts instead).
+ * interval, capped at the active deadline so the timeout alert is never
+ * delayed past it. The deadline may sit past decision plus max wait when
+ * a run is parked for a scheduled resume; the periodic poll still bounds
+ * each wait, so parked rows cannot starve newer suppressed texts. Only
+ * called for wait decisions, whose anchor always parses (an unparseable
+ * anchor ages as infinity and alerts instead).
  */
 export function suppressedSmsBackstopRecheckAtMs(
   candidate: SuppressedSmsCandidate,
   decision: SuppressedSmsBackstopDecision,
+  evidence: SuppressedSmsEvidence,
   nowMs: number
 ): number {
   const anchorMs = Date.parse(candidate.replyDecisionFinalAt ?? candidate.createdAt);
   if (decision.reason === "grace") return anchorMs + SMS_SUPPRESSED_BACKSTOP_GRACE_MS;
   return Math.min(
     nowMs + SMS_SUPPRESSED_BACKSTOP_RECHECK_MS,
-    anchorMs + SMS_SUPPRESSED_BACKSTOP_MAX_WAIT_MS
+    suppressedSmsBackstopActiveDeadlineMs(candidate, evidence)
   );
 }
 
@@ -167,10 +244,10 @@ export function decideSuppressedSmsBackstop(
   const ageMs = nowMs - anchorMs;
   if (ageMs < SMS_SUPPRESSED_BACKSTOP_GRACE_MS) return { action: "wait", reason: "grace" };
 
-  const runActive = evidence.runStatuses.some((status) =>
-    SMS_SUPPRESSED_BACKSTOP_ACTIVE_RUN_STATUSES.has(status)
+  const runActive = evidence.runs.some((run) =>
+    SMS_SUPPRESSED_BACKSTOP_ACTIVE_RUN_STATUSES.has(run.status)
   );
-  if (runActive && ageMs < SMS_SUPPRESSED_BACKSTOP_MAX_WAIT_MS) {
+  if (runActive && nowMs < suppressedSmsBackstopActiveDeadlineMs(candidate, evidence)) {
     return { action: "wait", reason: "run_active" };
   }
   if (runActive) return { action: "alert", reason: "run_active_timeout" };
@@ -255,7 +332,7 @@ export async function sweepSuppressedSmsBackstop(
       // honors the grace window, so a transient read failure right after
       // suppression does not page anyone.
       console.error("sms suppressed backstop evidence", candidate.id, e);
-      evidence = { leadReplied: false, teamAlerted: false, runStatuses: [] };
+      evidence = { leadReplied: false, teamAlerted: false, runs: [] };
     }
 
     const decision = decideSuppressedSmsBackstop(candidate, evidence, nowMs);
@@ -264,7 +341,7 @@ export async function sweepSuppressedSmsBackstop(
       try {
         await deps.markWaiting(
           candidate,
-          new Date(suppressedSmsBackstopRecheckAtMs(candidate, decision, nowMs)).toISOString()
+          new Date(suppressedSmsBackstopRecheckAtMs(candidate, decision, evidence, nowMs)).toISOString()
         );
       } catch (e) {
         // The row stays in the window and is re-examined next sweep, the
