@@ -259,3 +259,45 @@ describe("telnyx-voice-call-end resumes wait_for_call on inbound AI hangup", () 
     expect(callEndSrc).not.toContain("deliberately NOT resumed");
   });
 });
+
+describe("single-leg transfer hangup settles the A leg (call-end source pin)", () => {
+  it("ends the marker and settles like a normal hangup, guards kept", () => {
+    const start = callEndSrc.indexOf("async function settleSingleLegTransferALeg");
+    expect(start).toBeGreaterThan(-1);
+    const blk = callEndSrc.slice(start, start + 6000);
+    // Only a bridge leg carrying the A-leg id can settle; the marker RPC
+    // returns true only for the first terminal event on a live marker.
+    expect(blk).toContain('wt.kind !== "bridge" || !wt.aLegCallControlId');
+    expect(blk).toContain('"voice_end_single_leg_transfer"');
+    // A failed B leg holds the marker, never clears it: the AI
+    // already detached and the A leg is still live.
+    expect(blk).toContain('action === "hold"');
+    expect(blk).not.toContain('"voice_clear_single_leg_transfer"');
+    expect(blk).toContain("p_attempt_id: wt.transferAttemptId ?? null");
+    expect(blk).toContain("if (ended !== true) return;");
+    // Normal-hangup settlement write plus finalize, with the
+    // never-answered skip and the no-media one-sided finalize.
+    expect(blk).toContain("telnyx_ended_at: nowIso");
+    expect(blk).toContain('"voice_try_finalize_settlement"');
+    expect(blk).toContain("isNeverAnsweredReservation(");
+    expect(blk).toContain("answeredWithoutMediaStream(");
+    // The B-leg payload duration is not written onto the A-leg
+    // settlement, so billing stays at AI media end.
+    expect(blk).not.toContain("telnyx_reported_duration_seconds");
+  });
+
+  it("runs after the wt notifications, log, metering, and cue handling", () => {
+    const handler = callEndSrc.indexOf("async function handleWarmTransferLifecycle");
+    expect(handler).toBeGreaterThan(-1);
+    const blk = callEndSrc.slice(handler, handler + 9000);
+    const settle = blk.indexOf("await settleSingleLegTransferALeg(");
+    expect(blk).toContain("singleLegTransferHangupAction({");
+    expect(settle).toBeGreaterThan(blk.indexOf("sendWarmTransferNotifications"));
+    expect(settle).toBeGreaterThan(blk.indexOf("logForwardedCallOutcome"));
+    expect(settle).toBeGreaterThan(blk.indexOf("meterForwardedCallSeconds"));
+    expect(settle).toBeGreaterThan(blk.indexOf("cueALegHangupTarget"));
+    // Still handled here: the wt response shape is unchanged.
+    expect(blk).toContain('"wt_answered_hangup"');
+    expect(blk).toContain("handled: true");
+  });
+});

@@ -21,6 +21,13 @@ import { seedBusiness, serviceDb } from "./harness";
  * a false warning. An ended media row must not settle a call whose handoff
  * session is not done, until the hangup webhook marks it done or a
  * 4-hour abandoned-transfer backstop passes.
+ *
+ * Dec 22 2026: two more false warnings. A normal hangup raced the sweep
+ * (media ended a fraction of a second before the Telnyx webhook), and a
+ * single-leg transfer_to_owner / place_ai_call live transfer has no
+ * handoff row at all, so the guard could not see it. The ended-media
+ * case now has a 2-minute grace, and the bridge records a single-leg
+ * transfer marker on the reservation that the sweeps skip while live.
  */
 
 process.env.NEXT_PUBLIC_SUPABASE_URL =
@@ -95,6 +102,47 @@ async function stateOf(db: SupabaseClient, callControlId: string): Promise<strin
   return (data as { state: string }).state;
 }
 
+
+async function seedMarker(
+  db: SupabaseClient,
+  callControlId: string,
+  at: Date,
+  endedAt?: Date
+) {
+  const { error } = await db
+    .from("voice_reservations")
+    .update({
+      single_leg_transfer_at: at.toISOString(),
+      single_leg_transfer_ended_at: endedAt ? endedAt.toISOString() : null
+    })
+    .eq("call_control_id", callControlId);
+  if (error) throw new Error(`seed marker: ${error.message}`);
+}
+
+async function markerOf(
+  db: SupabaseClient,
+  callControlId: string
+): Promise<{ at: string | null; endedAt: string | null }> {
+  const { data, error } = await db
+    .from("voice_reservations")
+    .select("single_leg_transfer_at, single_leg_transfer_ended_at")
+    .eq("call_control_id", callControlId)
+    .single();
+  if (error) throw new Error(`marker read: ${error.message}`);
+  const row = data as {
+    single_leg_transfer_at: string | null;
+    single_leg_transfer_ended_at: string | null;
+  };
+  return { at: row.single_leg_transfer_at, endedAt: row.single_leg_transfer_ended_at };
+}
+
+async function markAnswered(db: SupabaseClient, callControlId: string) {
+  const { error } = await db.rpc("voice_mark_answer_issued", {
+    p_call_control_id: callControlId
+  });
+  if (error) throw new Error(`mark answer: ${error.message}`);
+}
+
 describe("finished warm-call reservations settle", () => {
   const db = serviceDb();
   let businessId = "";
@@ -133,7 +181,9 @@ describe("finished warm-call reservations settle", () => {
       p_call_control_id: endedMediaId
     });
     if (endedAnswerErr) throw new Error(`mark ended answer: ${endedAnswerErr.message}`);
-    const endedAt = new Date(Date.now() - 60 * 1000).toISOString();
+    // Ended media settles only once the end signal is at least
+    // 2 minutes old (hangup-webhook grace), so seed it 3 minutes back.
+    const endedAt = new Date(Date.now() - 3 * 60 * 1000).toISOString();
     const { error: endedSessErr } = await db.from("voice_active_sessions").insert({
       call_control_id: endedMediaId,
       business_id: businessId,
@@ -527,4 +577,470 @@ describe("finished warm-call reservations settle", () => {
     if (reapedErr) throw new Error(`media read: ${reapedErr.message}`);
     expect(reaped).toHaveLength(0);
   });
+
+  it("does not settle a normal call whose media ended 1 second ago", async () => {
+    // Hangup race: bridge media closed, Telnyx hangup webhook in flight.
+    // The 2-minute grace keeps the sweep from settling and warning; the
+    // webhook then settles the call itself.
+    const callControlId = await reserve(db, businessId, periodStart, "hangup-race");
+    await markAnswered(db, callControlId);
+    const mediaEndedAt = new Date(Date.now() - 1000);
+    await seedEndedMedia(db, businessId, callControlId, mediaEndedAt);
+
+    const body = await sweep(db);
+    expect(body.ids).not.toContain(callControlId);
+    expect(body.unsettled_ids).not.toContain(callControlId);
+    expect(await stateOf(db, callControlId)).toBe("active");
+
+    // Hangup webhook path: telnyx_ended_at recorded next to the bridge
+    // media end, then finalize.
+    const { error: settleErr } = await db.from("voice_settlements").insert({
+      call_control_id: callControlId,
+      business_id: businessId,
+      bridge_media_ended_at: mediaEndedAt.toISOString(),
+      telnyx_ended_at: new Date().toISOString(),
+      first_signal_at: mediaEndedAt.toISOString()
+    });
+    if (settleErr) throw new Error(`seed settlement: ${settleErr.message}`);
+    const { error: finalizeErr } = await db.rpc("voice_try_finalize_settlement", {
+      p_call_control_id: callControlId
+    });
+    if (finalizeErr) throw new Error(`finalize: ${finalizeErr.message}`);
+    expect(await stateOf(db, callControlId)).toBe("settled");
+
+    const after = await sweep(db);
+    expect(after.ids).not.toContain(callControlId);
+  });
+
+  it("settles a stuck ended-media call once the end signal is over 2 minutes old", async () => {
+    const callControlId = await reserve(db, businessId, periodStart, "ended-media-stuck");
+    await markAnswered(db, callControlId);
+    await seedEndedMedia(
+      db,
+      businessId,
+      callControlId,
+      new Date(Date.now() - 3 * 60 * 1000)
+    );
+
+    const body = await sweep(db);
+    expect(body.ids).toContain(callControlId);
+    expect(body.unsettled_ids).not.toContain(callControlId);
+    expect(await stateOf(db, callControlId)).toBe("settled");
+  });
+
+  it("does not settle a live single-leg transfer whose AI media ended", async () => {
+    // transfer_to_owner shape: no handoff row, marker on the reservation,
+    // media ended 2.5 minutes ago (past the grace) while the caller and
+    // owner keep talking.
+    const callControlId = await reserve(db, businessId, periodStart, "single-leg-live");
+    await markAnswered(db, callControlId);
+    const mediaEndedAt = new Date(Date.now() - 150 * 1000);
+    await seedEndedMedia(db, businessId, callControlId, mediaEndedAt);
+    const { data: recorded, error: recordErr } = await db.rpc(
+      "voice_record_single_leg_transfer",
+      { p_call_control_id: callControlId }
+    );
+    if (recordErr) throw new Error(`record marker: ${recordErr.message}`);
+    expect(recorded).toBe(true);
+    await seedMarker(db, callControlId, mediaEndedAt);
+
+    const body = await sweep(db);
+    expect(body.ids).not.toContain(callControlId);
+    expect(body.unsettled_ids).not.toContain(callControlId);
+    expect(await stateOf(db, callControlId)).toBe("active");
+  });
+
+  it("settles normally after a failed transfer clears the marker", async () => {
+    // Transfer failed, caller stayed with the AI, bridge cleared the
+    // marker. The later normal hangup (ended media past the grace)
+    // settles through the sweep backstop as before.
+    const callControlId = await reserve(db, businessId, periodStart, "single-leg-cleared");
+    await markAnswered(db, callControlId);
+    await seedMarker(db, callControlId, new Date(Date.now() - 10 * 60 * 1000));
+    const { data: cleared, error: clearErr } = await db.rpc(
+      "voice_clear_single_leg_transfer",
+      { p_call_control_id: callControlId }
+    );
+    if (clearErr) throw new Error(`clear marker: ${clearErr.message}`);
+    expect(cleared).toBe(true);
+    expect((await markerOf(db, callControlId)).at).toBeNull();
+    expect((await markerOf(db, callControlId)).endedAt).not.toBeNull();
+    await seedEndedMedia(
+      db,
+      businessId,
+      callControlId,
+      new Date(Date.now() - 3 * 60 * 1000)
+    );
+
+    const body = await sweep(db);
+    expect(body.ids).toContain(callControlId);
+    expect(await stateOf(db, callControlId)).toBe("settled");
+  });
+
+  it("wt hangup ends the marker and settles, so the next sweep reports nothing", async () => {
+    const callControlId = await reserve(db, businessId, periodStart, "single-leg-hangup");
+    await markAnswered(db, callControlId);
+    const mediaEndedAt = new Date(Date.now() - 10 * 60 * 1000);
+    await seedEndedMedia(db, businessId, callControlId, mediaEndedAt);
+    await seedMarker(db, callControlId, mediaEndedAt);
+    const { error: settleSeedErr } = await db.from("voice_settlements").insert({
+      call_control_id: callControlId,
+      business_id: businessId,
+      bridge_media_ended_at: mediaEndedAt.toISOString(),
+      first_signal_at: mediaEndedAt.toISOString()
+    });
+    if (settleSeedErr) throw new Error(`seed settlement: ${settleSeedErr.message}`);
+
+    // Terminal wt: hangup webhook: end the marker, write telnyx_ended_at,
+    // finalize. A redelivered hangup ends nothing the second time.
+    const { data: ended, error: endErr } = await db.rpc(
+      "voice_end_single_leg_transfer",
+      { p_call_control_id: callControlId }
+    );
+    if (endErr) throw new Error(`end marker: ${endErr.message}`);
+    expect(ended).toBe(true);
+    expect((await markerOf(db, callControlId)).endedAt).not.toBeNull();
+    const { error: telnyxErr } = await db
+      .from("voice_settlements")
+      .update({ telnyx_ended_at: new Date().toISOString() })
+      .eq("call_control_id", callControlId);
+    if (telnyxErr) throw new Error(`record hangup: ${telnyxErr.message}`);
+    const { error: finalizeErr } = await db.rpc("voice_try_finalize_settlement", {
+      p_call_control_id: callControlId
+    });
+    if (finalizeErr) throw new Error(`finalize: ${finalizeErr.message}`);
+    expect(await stateOf(db, callControlId)).toBe("settled");
+
+    const { data: endedAgain, error: endAgainErr } = await db.rpc(
+      "voice_end_single_leg_transfer",
+      { p_call_control_id: callControlId }
+    );
+    if (endAgainErr) throw new Error(`end marker again: ${endAgainErr.message}`);
+    expect(endedAgain).toBe(false);
+
+    const body = await sweep(db);
+    expect(body.ids).not.toContain(callControlId);
+    expect(body.unsettled_ids).not.toContain(callControlId);
+  });
+
+  it("ending a marker that was never recorded is a no-op", async () => {
+    // Old bridge / caller-rule / cue leg: no marker, wt hangup settles
+    // nothing and the reservation is untouched.
+    const callControlId = await reserve(db, businessId, periodStart, "single-leg-none");
+    const { data: ended, error: endErr } = await db.rpc(
+      "voice_end_single_leg_transfer",
+      { p_call_control_id: callControlId }
+    );
+    if (endErr) throw new Error(`end marker: ${endErr.message}`);
+    expect(ended).toBe(false);
+    expect(await stateOf(db, callControlId)).toBe("pending_answer");
+  });
+
+  it("attempt-scoped marker: late stamp never revives, failed retry never clears live", async () => {
+    const callControlId = await reserve(db, businessId, periodStart, "single-leg-attempts");
+    await markAnswered(db, callControlId);
+    const attemptA = randomUUID();
+    const attemptB = randomUUID();
+    // Pre-stamp attempt A, its leg hangs up and ends the marker, then
+    // the late post-success confirm for A must not revive it.
+    const { data: recA } = await db.rpc("voice_record_single_leg_transfer", {
+      p_call_control_id: callControlId,
+      p_attempt_id: attemptA
+    });
+    expect(recA).toBe(true);
+    const { data: endA } = await db.rpc("voice_end_single_leg_transfer", {
+      p_call_control_id: callControlId,
+      p_attempt_id: attemptA
+    });
+    expect(endA).toBe(true);
+    const { data: lateA } = await db.rpc("voice_record_single_leg_transfer", {
+      p_call_control_id: callControlId,
+      p_attempt_id: attemptA
+    });
+    expect(lateA).toBe(false);
+    expect((await markerOf(db, callControlId)).endedAt).not.toBeNull();
+
+    // A new attempt B stamps fresh over the ended marker. A failed
+    // retry attempt C neither overwrites nor clears B's live marker,
+    // and B's failed-leg clear removes only B.
+    const { data: recB } = await db.rpc("voice_record_single_leg_transfer", {
+      p_call_control_id: callControlId,
+      p_attempt_id: attemptB
+    });
+    expect(recB).toBe(true);
+    const attemptC = randomUUID();
+    const { data: recC } = await db.rpc("voice_record_single_leg_transfer", {
+      p_call_control_id: callControlId,
+      p_attempt_id: attemptC
+    });
+    expect(recC).toBe(false);
+    const { data: clearC } = await db.rpc("voice_clear_single_leg_transfer", {
+      p_call_control_id: callControlId,
+      p_attempt_id: attemptC
+    });
+    expect(clearC).toBe(false);
+    expect((await markerOf(db, callControlId)).at).not.toBeNull();
+    const { data: endC } = await db.rpc("voice_end_single_leg_transfer", {
+      p_call_control_id: callControlId,
+      p_attempt_id: attemptC
+    });
+    expect(endC).toBe(false);
+    const { data: clearB } = await db.rpc("voice_clear_single_leg_transfer", {
+      p_call_control_id: callControlId,
+      p_attempt_id: attemptB
+    });
+    expect(clearB).toBe(true);
+    expect((await markerOf(db, callControlId)).at).toBeNull();
+    expect((await markerOf(db, callControlId)).endedAt).not.toBeNull();
+    // The clear is a tombstone: a late confirm for the cleared
+    // attempt cannot revive it, but a genuinely new attempt stamps
+    // fresh over it.
+    const { data: lateB } = await db.rpc("voice_record_single_leg_transfer", {
+      p_call_control_id: callControlId,
+      p_attempt_id: attemptB
+    });
+    expect(lateB).toBe(false);
+    expect((await markerOf(db, callControlId)).at).toBeNull();
+    const attemptD = randomUUID();
+    const { data: recD } = await db.rpc("voice_record_single_leg_transfer", {
+      p_call_control_id: callControlId,
+      p_attempt_id: attemptD
+    });
+    expect(recD).toBe(true);
+    expect((await markerOf(db, callControlId)).at).not.toBeNull();
+    expect((await markerOf(db, callControlId)).endedAt).toBeNull();
+    expect(await stateOf(db, callControlId)).toBe("active");
+  });
+
+  it("done handoff does not settle a later live single-leg transfer", async () => {
+    const callControlId = await reserve(db, businessId, periodStart, "done-plus-marker");
+    await markAnswered(db, callControlId);
+    await seedHandoff(db, businessId, callControlId, "done", "+15555550111");
+    const mediaEndedAt = new Date(Date.now() - 10 * 60 * 1000);
+    await seedEndedMedia(db, businessId, callControlId, mediaEndedAt);
+    await seedMarker(db, callControlId, mediaEndedAt);
+
+    const body = await sweep(db);
+    expect(body.ids).not.toContain(callControlId);
+    expect(await stateOf(db, callControlId)).toBe("active");
+
+    // Past the 4-hour backstop the done arm settles again.
+    const abandonedAt = new Date(Date.now() - 5 * 60 * 60 * 1000);
+    await seedMarker(db, callControlId, abandonedAt);
+    const { error: ageMediaErr } = await db
+      .from("voice_active_sessions")
+      .update({ ended_at: abandonedAt.toISOString() })
+      .eq("call_control_id", callControlId);
+    if (ageMediaErr) throw new Error(`age media: ${ageMediaErr.message}`);
+    const aged = await sweep(db);
+    expect(aged.ids).toContain(callControlId);
+    expect(await stateOf(db, callControlId)).toBe("settled");
+  });
+
+  it("settles an abandoned single-leg transfer past the 4-hour backstop", async () => {
+    // Lost wt hangup webhook: marker never ended, media ended 5 hours ago.
+    const callControlId = await reserve(db, businessId, periodStart, "single-leg-abandoned");
+    await markAnswered(db, callControlId);
+    const mediaEndedAt = new Date(Date.now() - 5 * 60 * 60 * 1000);
+    await seedEndedMedia(db, businessId, callControlId, mediaEndedAt);
+    await seedMarker(db, callControlId, mediaEndedAt);
+
+    // Same with no media row at all (bridge died before stamping).
+    const noMediaId = await reserve(db, businessId, periodStart, "single-leg-abandoned-nomedia");
+    await markAnswered(db, noMediaId);
+    await seedMarker(db, noMediaId, mediaEndedAt);
+
+    const body = await sweep(db);
+    expect(body.ids).toContain(callControlId);
+    expect(body.ids).toContain(noMediaId);
+    expect(await stateOf(db, callControlId)).toBe("settled");
+    expect(await stateOf(db, noMediaId)).toBe("settled");
+  });
+
+  it("bills a single-leg transfer from AI media end when the wt hangup lands", async () => {
+    // AI leg runs 90 seconds, transfers to the owner, media ends. The
+    // sweep skips the live marker. The wt hangup arrives 49 minutes
+    // later. Finalize must bill least(telnyx_ended_at,
+    // bridge_media_ended_at): the 90 second AI leg rounded per minute
+    // to 120, not the full human conversation.
+    const callControlId = await reserve(db, businessId, periodStart, "single-leg-billing");
+    const startedAt = new Date(Date.now() - 60 * 60 * 1000);
+    const mediaEndedAt = new Date(startedAt.getTime() + 90 * 1000);
+    const hangupAt = new Date(mediaEndedAt.getTime() + 49 * 60 * 1000);
+
+    const { error: activateErr } = await db
+      .from("voice_reservations")
+      .update({
+        state: "active",
+        answer_issued_at: startedAt.toISOString(),
+        ws_connected_at: startedAt.toISOString()
+      })
+      .eq("call_control_id", callControlId);
+    if (activateErr) throw new Error(`activate reservation: ${activateErr.message}`);
+    await seedEndedMedia(db, businessId, callControlId, mediaEndedAt);
+    await seedMarker(db, callControlId, mediaEndedAt);
+    const { error: settleSeedErr } = await db.from("voice_settlements").insert({
+      call_control_id: callControlId,
+      business_id: businessId,
+      bridge_media_ended_at: mediaEndedAt.toISOString(),
+      first_signal_at: mediaEndedAt.toISOString()
+    });
+    if (settleSeedErr) throw new Error(`seed settlement: ${settleSeedErr.message}`);
+
+    const { data: transcript, error: transcriptErr } = await db
+      .from("voice_call_transcripts")
+      .insert({
+        business_id: businessId,
+        call_control_id: callControlId,
+        caller_e164: "+15555550109",
+        model: "itest",
+        status: "completed",
+        direction: "inbound",
+        started_at: startedAt.toISOString(),
+        ended_at: mediaEndedAt.toISOString()
+      })
+      .select("id")
+      .single();
+    if (transcriptErr) throw new Error(`seed transcript: ${transcriptErr.message}`);
+    const { error: turnsErr } = await db.from("voice_call_transcript_turns").insert([
+      {
+        transcript_id: (transcript as { id: string }).id,
+        role: "caller",
+        content: "Hello",
+        turn_index: 0
+      },
+      {
+        transcript_id: (transcript as { id: string }).id,
+        role: "assistant",
+        content: "Let me connect you.",
+        turn_index: 1
+      }
+    ]);
+    if (turnsErr) throw new Error(`seed turns: ${turnsErr.message}`);
+
+    const body = await sweep(db);
+    expect(body.ids).not.toContain(callControlId);
+    expect(body.unsettled_ids).not.toContain(callControlId);
+    expect(await stateOf(db, callControlId)).toBe("active");
+
+    // Terminal wt: hangup webhook path.
+    const { data: ended, error: endErr } = await db.rpc(
+      "voice_end_single_leg_transfer",
+      { p_call_control_id: callControlId }
+    );
+    if (endErr) throw new Error(`end marker: ${endErr.message}`);
+    expect(ended).toBe(true);
+    const { error: telnyxErr } = await db
+      .from("voice_settlements")
+      .update({ telnyx_ended_at: hangupAt.toISOString() })
+      .eq("call_control_id", callControlId);
+    if (telnyxErr) throw new Error(`record hangup: ${telnyxErr.message}`);
+    const { data: finalized, error: finalizeErr } = await db.rpc(
+      "voice_try_finalize_settlement",
+      { p_call_control_id: callControlId }
+    );
+    if (finalizeErr) throw new Error(`finalize: ${finalizeErr.message}`);
+    expect(finalized).toMatchObject({ ok: true, billable_seconds: 120 });
+    expect(await stateOf(db, callControlId)).toBe("settled");
+  });
+
+  it("stale-settlement sweep does not finalize a live single-leg transfer", async () => {
+    const callControlId = await reserve(db, businessId, periodStart, "single-leg-stale");
+    await markAnswered(db, callControlId);
+    const mediaEndedAt = new Date(Date.now() - 20 * 60 * 1000);
+    await seedEndedMedia(db, businessId, callControlId, mediaEndedAt);
+    await seedMarker(db, callControlId, mediaEndedAt);
+    const { error: settleSeedErr } = await db.from("voice_settlements").insert({
+      call_control_id: callControlId,
+      business_id: businessId,
+      bridge_media_ended_at: mediaEndedAt.toISOString(),
+      first_signal_at: mediaEndedAt.toISOString()
+    });
+    if (settleSeedErr) throw new Error(`seed settlement: ${settleSeedErr.message}`);
+
+    const { error: staleErr } = await db.rpc("voice_sweep_stale_settlements", {
+      p_min_age: "15 minutes"
+    });
+    if (staleErr) throw new Error(`stale sweep: ${staleErr.message}`);
+    const { data: pending, error: pendingErr } = await db
+      .from("voice_settlements")
+      .select("finalized_at")
+      .eq("call_control_id", callControlId)
+      .single();
+    if (pendingErr) throw new Error(`settlement read: ${pendingErr.message}`);
+    expect((pending as { finalized_at: string | null }).finalized_at).toBeNull();
+    expect(await stateOf(db, callControlId)).toBe("active");
+
+    // Abandoned transfer: marker and first signal over 4 hours old.
+    const abandonedAt = new Date(Date.now() - 5 * 60 * 60 * 1000);
+    await seedMarker(db, callControlId, abandonedAt);
+    const { error: ageErr } = await db
+      .from("voice_settlements")
+      .update({ first_signal_at: abandonedAt.toISOString() })
+      .eq("call_control_id", callControlId);
+    if (ageErr) throw new Error(`age settlement: ${ageErr.message}`);
+    const { error: staleErr2 } = await db.rpc("voice_sweep_stale_settlements", {
+      p_min_age: "15 minutes"
+    });
+    if (staleErr2) throw new Error(`stale sweep backstop: ${staleErr2.message}`);
+    const { data: finalized, error: finalizedErr } = await db
+      .from("voice_settlements")
+      .select("finalized_at")
+      .eq("call_control_id", callControlId)
+      .single();
+    if (finalizedErr) throw new Error(`settlement read: ${finalizedErr.message}`);
+    expect(
+      (finalized as { finalized_at: string | null }).finalized_at
+    ).not.toBeNull();
+    expect(await stateOf(db, callControlId)).toBe("settled");
+  });
+
+  it("zombie sweep does not settle a live single-leg transfer", async () => {
+    // Bridge died at transfer without stamping ended_at: unended media
+    // row silent for 20 minutes, marker live. Past 4 hours it settles.
+    const callControlId = await reserve(db, businessId, periodStart, "single-leg-zombie");
+    await markAnswered(db, callControlId);
+    const silentSince = new Date(Date.now() - 20 * 60 * 1000);
+    const { error: sessErr } = await db.from("voice_active_sessions").insert({
+      call_control_id: callControlId,
+      business_id: businessId,
+      last_seen_at: silentSince.toISOString()
+    });
+    if (sessErr) throw new Error(`seed zombie media: ${sessErr.message}`);
+    await seedMarker(db, callControlId, silentSince);
+
+    const { error: zombieErr } = await db.rpc("voice_sweep_zombie_active_sessions", {
+      p_stale: "15 minutes",
+      p_hard: "24 hours"
+    });
+    if (zombieErr) throw new Error(`zombie sweep: ${zombieErr.message}`);
+    expect(await stateOf(db, callControlId)).toBe("active");
+    const { data: kept, error: keptErr } = await db
+      .from("voice_active_sessions")
+      .select("call_control_id")
+      .eq("call_control_id", callControlId);
+    if (keptErr) throw new Error(`media read: ${keptErr.message}`);
+    expect(kept).toHaveLength(1);
+
+    const abandonedAt = new Date(Date.now() - 5 * 60 * 60 * 1000);
+    await seedMarker(db, callControlId, abandonedAt);
+    const { error: ageErr } = await db
+      .from("voice_active_sessions")
+      .update({ last_seen_at: abandonedAt.toISOString() })
+      .eq("call_control_id", callControlId);
+    if (ageErr) throw new Error(`age media: ${ageErr.message}`);
+    const { error: zombieErr2 } = await db.rpc("voice_sweep_zombie_active_sessions", {
+      p_stale: "15 minutes",
+      p_hard: "24 hours"
+    });
+    if (zombieErr2) throw new Error(`zombie sweep backstop: ${zombieErr2.message}`);
+    expect(await stateOf(db, callControlId)).toBe("settled");
+    const { data: reaped, error: reapedErr } = await db
+      .from("voice_active_sessions")
+      .select("call_control_id")
+      .eq("call_control_id", callControlId);
+    if (reapedErr) throw new Error(`media read: ${reapedErr.message}`);
+    expect(reaped).toHaveLength(0);
+  });
+
 });
