@@ -679,6 +679,7 @@ describe("lupe-lockfile-reviewed.sh", () => {
   function lockfileSandbox(prOverrides: Record<string, unknown> = {}, files: unknown = [{ filename: "package-lock.json" }]) {
     const sb = makeSandbox();
     writeJson(sb.dir, "pr-api.json", {
+      changed_files: Array.isArray(files) ? files.length : 0,
       draft: false,
       user: { login: "someone" },
       head: { sha: SHA, ref: "muse/deps", repo: { full_name: REPO } },
@@ -740,6 +741,18 @@ describe("lupe-lockfile-reviewed.sh", () => {
       expect(res.log).not.toContain("context=loupe-reviewed");
       expect(res.log).not.toContain("lupe-state:");
     }
+  });
+
+  it("does not record when the file list is truncated below changed_files", () => {
+    // The pulls files API stops at 3000 files; a listed set of lockfiles
+    // with a larger changed_files could hide a reviewable file.
+    const sb = lockfileSandbox({ changed_files: 3001 }, [{ filename: "package-lock.json" }]);
+    const res = runLockfile(sb);
+    expect(res.status).toBe(0);
+    expect(res.stdout).toMatch(/Not recording loupe-reviewed/);
+    expect(res.stdout).toMatch(/truncated/);
+    expect(res.log).not.toContain("context=loupe-reviewed");
+    expect(res.log).not.toContain("lupe-state:");
   });
 
   it("does not record draft, fork, Dependabot, or stale-head pull requests", () => {

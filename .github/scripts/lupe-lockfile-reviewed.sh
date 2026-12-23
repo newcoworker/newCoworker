@@ -15,8 +15,10 @@
 #   - credentials were present (GH_TOKEN and ANTHROPIC_API_KEY)
 #   - the review log carries the no-reviewable-changes line and the
 #     Action recorded no cost (a real review records cost instead)
-#   - the PR file list is non-empty and every changed file (including
-#     a rename's previous path) is a lockfile Loupe drops
+#   - the PR file list is non-empty, complete (its count equals the
+#     PR's changed_files and is under the API's 3000-file truncation
+#     cap), and every changed file (including a rename's previous
+#     path) is a lockfile Loupe drops
 #   - the PR head is still the SHA the workflow resolved, re-checked
 #     immediately before writing, so a moved head is never recorded
 # An API failure while verifying exits 1: unverified never counts as
@@ -58,6 +60,7 @@ head_sha=$(echo "$pr_json" | jq -r '.head.sha // ""')
 head_repo=$(echo "$pr_json" | jq -r '.head.repo.full_name // ""')
 author=$(echo "$pr_json" | jq -r '.user.login // ""')
 head_ref=$(echo "$pr_json" | jq -r '.head.ref // ""')
+changed_files=$(echo "$pr_json" | jq -r '.changed_files // ""')
 [ "$is_draft" != "true" ] || skip "pull request is a draft."
 [ "$head_repo" = "$REPO" ] || skip "pull request head is not in this repository."
 case "$author" in
@@ -74,6 +77,20 @@ esac
 files_tsv=$(gh api --paginate "repos/$REPO/pulls/$PR/files" |
   jq -s -r 'add // [] | .[] | [.filename, (.previous_filename // "")] | @tsv')
 [ -n "$files_tsv" ] || skip "pull request changes no files."
+# The pulls files API stops at 3000 files, so a truncated list could
+# hide a reviewable file behind lockfiles. Record only a complete
+# list: the listed count must equal the PR's changed_files, and a
+# count at the cap is never trusted. Fail closed (skip, exit 0).
+case "$changed_files" in
+  '' | *[!0-9]*) skip "pull request changed_files is missing; cannot verify the file list is complete." ;;
+esac
+listed_files=$(printf '%s\n' "$files_tsv" | grep -c '')
+if [ "$listed_files" -ge 3000 ]; then
+  skip "pull request lists $listed_files files, at the API truncation cap; cannot verify the file list is complete."
+fi
+if [ "$listed_files" -ne "$changed_files" ]; then
+  skip "pull request file list is truncated ($listed_files listed, $changed_files changed); cannot verify it is lockfile-only."
+fi
 while IFS="$(printf '\t')" read -r filename previous; do
   for path in "$filename" "$previous"; do
     [ -n "$path" ] || continue
