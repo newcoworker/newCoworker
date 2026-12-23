@@ -35,6 +35,7 @@
 
 import { runInlineChatTurn } from "@/lib/dashboard-chat/inline-turn";
 import {
+  mcpBridgeDeclaresMarketingManageTools,
   mcpBridgeDeclaresMarketingTools,
   mcpBridgeDeclaresMeetingTools
 } from "@/lib/dashboard-chat/mcp-bridge";
@@ -270,6 +271,9 @@ export async function runOwnerSurfaceTurn(
       bridgeToolsDeclared: Boolean(context.bridgeExtraTools),
       meetingToolsDeclared: mcpBridgeDeclaresMeetingTools(context.bridgeExtraTools),
       marketingToolsDeclared: mcpBridgeDeclaresMarketingTools(context.bridgeExtraTools),
+      marketingManageToolsDeclared: mcpBridgeDeclaresMarketingManageTools(
+        context.bridgeExtraTools
+      ),
       transcript
     }),
     userMessage: `[${args.userLabel}] ${text}`,

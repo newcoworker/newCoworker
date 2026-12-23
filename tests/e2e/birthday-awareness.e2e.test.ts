@@ -148,7 +148,8 @@ describe("owner email-group campaign draft ask", () => {
         OWNER_PREAMBLE,
         mcpBridgeToolsPreamble({
           creationToolsDeclared: true,
-          marketingToolsDeclared: true
+          marketingToolsDeclared: true,
+          marketingManageToolsDeclared: true
         }),
         "[Dashboard] chat with the verified business OWNER.",
         "Business Name: Sunny Salon. Timezone: America/Phoenix.",

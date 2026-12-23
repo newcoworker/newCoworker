@@ -9,6 +9,7 @@ import { describe, expect, it } from "vitest";
 import { AGENT_TOOL_REGISTRY } from "@/lib/agent-tools/registry";
 import {
   mcpBridgeDeclarations,
+  mcpBridgeDeclaresMarketingManageTools,
   mcpBridgeDeclaresMarketingTools,
   mcpBridgeEffectCommitted,
   mcpBridgeSideEffectNote,
@@ -94,14 +95,64 @@ describe("Smart Lists and campaign drafts stay on owner surfaces", () => {
   it("tells the model drafts never send only when the tools are declared", () => {
     const declared = mcpBridgeToolsPreamble({
       creationToolsDeclared: false,
-      marketingToolsDeclared: on
+      marketingToolsDeclared: on,
+      marketingManageToolsDeclared: on
     });
-    expect(declared).toContain("list_segments");
+    for (const name of MARKETING_TOOLS) {
+      expect(declared).toContain(name);
+    }
     expect(declared).toContain("create_email_campaign_draft saves an UNSENT draft");
     expect(declared).toContain("never say a campaign was sent or scheduled");
     const hidden = mcpBridgeToolsPreamble({ creationToolsDeclared: false });
     expect(hidden).not.toContain("list_segments");
     expect(hidden).not.toContain("create_email_campaign_draft");
+  });
+
+  it("names only list_segments on a staff turn that declared no manage tools", () => {
+    const staffDeclarations = mcpBridgeDeclarations(gates(on), "staff");
+    const staff = mcpBridgeToolsPreamble({
+      creationToolsDeclared: false,
+      marketingToolsDeclared: mcpBridgeDeclaresMarketingTools({
+        declarations: staffDeclarations
+      }),
+      marketingManageToolsDeclared: mcpBridgeDeclaresMarketingManageTools({
+        declarations: staffDeclarations
+      })
+    });
+    expect(staff).toContain("list_segments reads the saved contact segments");
+    for (const name of MARKETING_TOOLS.slice(1)) {
+      expect(staff).not.toContain(name);
+    }
+    const ownerDeclarations = mcpBridgeDeclarations(gates(on), "owner");
+    const owner = mcpBridgeToolsPreamble({
+      creationToolsDeclared: false,
+      marketingToolsDeclared: mcpBridgeDeclaresMarketingTools({
+        declarations: ownerDeclarations
+      }),
+      marketingManageToolsDeclared: mcpBridgeDeclaresMarketingManageTools({
+        declarations: ownerDeclarations
+      })
+    });
+    for (const name of MARKETING_TOOLS) {
+      expect(owner).toContain(name);
+    }
+    expect(owner).toContain("UNSENT draft");
+  });
+
+  it("requires every manage_settings marketing tool before naming them", () => {
+    expect(mcpBridgeDeclaresMarketingManageTools(null)).toBe(false);
+    expect(mcpBridgeDeclaresMarketingManageTools(undefined)).toBe(false);
+    expect(mcpBridgeDeclaresMarketingManageTools({ declarations: [] })).toBe(false);
+    expect(
+      mcpBridgeDeclaresMarketingManageTools({
+        declarations: MARKETING_TOOLS.slice(1, 4).map((name) => ({ name }))
+      })
+    ).toBe(false);
+    expect(
+      mcpBridgeDeclaresMarketingManageTools({
+        declarations: MARKETING_TOOLS.map((name) => ({ name }))
+      })
+    ).toBe(on);
   });
 
   it("detects list_segments in the turn's declarations", () => {

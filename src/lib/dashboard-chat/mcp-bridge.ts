@@ -350,7 +350,12 @@ export function mcpBridgeDeclaresMeetingTools(
   return names.some((decl) => decl.name === "list_meetings");
 }
 
-/** Same declared-this-turn check for the Smart List / campaign tools. */
+/**
+ * Same declared-this-turn check for the Smart List read. list_segments is
+ * view_dashboard, so a staff turn declares it without the four
+ * manage_settings marketing tools below; the preamble must not name those
+ * four on such a turn (review thread on PR #2573).
+ */
 export function mcpBridgeDeclaresMarketingTools(
   extra: { declarations: ReadonlyArray<{ name: string }> } | null | undefined
 ): boolean {
@@ -359,18 +364,47 @@ export function mcpBridgeDeclaresMarketingTools(
   return names.some((decl) => decl.name === "list_segments");
 }
 
+const MARKETING_MANAGE_TOOL_NAMES: readonly string[] = [
+  "create_segment",
+  "update_segment",
+  "list_email_campaigns",
+  "create_email_campaign_draft"
+];
+
+/**
+ * True only when every manage_settings marketing tool was declared this
+ * turn (owner/manager with the toggle on). A partial set stays false so
+ * the preamble never names a tool the turn cannot call.
+ */
+export function mcpBridgeDeclaresMarketingManageTools(
+  extra: { declarations: ReadonlyArray<{ name: string }> } | null | undefined
+): boolean {
+  const names = extra?.declarations;
+  if (!names) return false;
+  const declared = new Set(names.map((decl) => decl.name));
+  return MARKETING_MANAGE_TOOL_NAMES.every((name) => declared.has(name));
+}
+
 export function mcpBridgeToolsPreamble(opts: {
   creationToolsDeclared: boolean;
   /** Omit or false when list_meetings was not declared this turn. */
   meetingToolsDeclared?: boolean;
   /** Omit or false when list_segments was not declared this turn. */
   marketingToolsDeclared?: boolean;
+  /**
+   * Omit or false unless every manage_settings marketing tool was
+   * declared this turn; a staff turn declares list_segments alone and
+   * the preamble then names only that read.
+   */
+  marketingManageToolsDeclared?: boolean;
 }): string {
   const creationArm = opts.creationToolsDeclared
     ? " create_aiflow drafts a new one for the owner to activate in the builder;"
     : " there is NO creation tool on this surface, to build a new automation point the owner at dashboard chat or the AiFlows builder;";
   const marketingArm = opts.marketingToolsDeclared
-    ? "- Smart Lists and email campaigns: list_segments, create_segment, and update_segment manage the saved contact segments on the Contacts page; list_email_campaigns reads the campaigns under Marketing, and create_email_campaign_draft saves an UNSENT draft there. A draft never sends or schedules itself: the owner reviews and sends it from Marketing, so never say a campaign was sent or scheduled after creating a draft.\n"
+    ? opts.marketingManageToolsDeclared
+      ? "- Smart Lists and email campaigns: list_segments, create_segment, and update_segment manage the saved contact segments on the Contacts page; list_email_campaigns reads the campaigns under Marketing, and create_email_campaign_draft saves an UNSENT draft there. A draft never sends or schedules itself: the owner reviews and sends it from Marketing, so never say a campaign was sent or scheduled after creating a draft.\n"
+      : "- Smart Lists: list_segments reads the saved contact segments on the Contacts page.\n"
     : "";
   const meetingsArm = opts.meetingToolsDeclared
     ? "- Meetings (list_meetings, get_meeting, create_meeting, update_meeting, delete_meeting) are the bookable types on the Bookings page, like a 30 minute Discovery call. They are not appointments already on the calendar. Use the calendar tools to book, move, or cancel an appointment. Confirm before delete_meeting. Payment and Square settings stay on the Bookings page.\n"

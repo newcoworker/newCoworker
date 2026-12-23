@@ -160,6 +160,7 @@ import { captureOwnerRuleInline } from "@/lib/dashboard-chat/memory-capture";
 import { scheduleCaptureOwnerRuleInline } from "@/lib/dashboard-chat/schedule-memory-capture";
 import {
   buildMcpBridgeExtraTools,
+  mcpBridgeDeclaresMarketingManageTools,
   mcpBridgeDeclaresMarketingTools,
   mcpBridgeDeclaresMeetingTools,
   mcpBridgeToolsPreamble
@@ -1246,7 +1247,7 @@ export async function handleDashboardChatPost(
         // are actually declared this turn. Dashboard chat declares the
         // creation tools, so the ladder may advertise create_aiflow.
         bridgePreamble: bridgeExtraTools
-          ? mcpBridgeToolsPreamble({ creationToolsDeclared: true, meetingToolsDeclared: mcpBridgeDeclaresMeetingTools(bridgeExtraTools), marketingToolsDeclared: mcpBridgeDeclaresMarketingTools(bridgeExtraTools) }) // pragma: allowlist secret
+          ? mcpBridgeToolsPreamble({ creationToolsDeclared: true, meetingToolsDeclared: mcpBridgeDeclaresMeetingTools(bridgeExtraTools), marketingToolsDeclared: mcpBridgeDeclaresMarketingTools(bridgeExtraTools), marketingManageToolsDeclared: mcpBridgeDeclaresMarketingManageTools(bridgeExtraTools) }) // pragma: allowlist secret
           : null
       });
       let coworkerDid: string | null = null;
