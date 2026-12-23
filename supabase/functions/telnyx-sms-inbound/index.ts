@@ -69,7 +69,10 @@ import { resolveFromMatchesRefValues } from "../_shared/ai_flows/contact_ref.ts"
 import {
   looksLikeTimeframe,
   normalizeOfferReply,
-  parseClaimWithTimeframe
+  parseClaimWithTimeframe,
+  parseNameThenDigitOfferReply,
+  resolveNameFirstOfferReply,
+  resolvedNameFirstMatch
 } from "../_shared/ai_flows/claim_timeframe.ts";
 import {
   ambiguousClaimText,
@@ -1212,6 +1215,12 @@ type LiveClaimArgs = {
    * single-offer claim, which needs no recap.
    */
   ackLeadLabel?: string;
+  /**
+   * Reversed "<name>, <digit>" replies: candidate ids the whole-word live
+   * match identified. The pass path may only pass one of these runs, never
+   * the sender's newest live offer when that is a different lead.
+   */
+  matchedRunIds?: string[] | null;
 };
 
 /**
@@ -1387,7 +1396,13 @@ async function tryAgentPassWithReason(args: LiveClaimArgs): Promise<Response | n
   const { supabase, businessId, from, eventId, envelope, digit, timeframe } = args;
   if (digit !== "2") return null;
 
-  const found = await findLiveOfferRunFor(supabase, businessId, from);
+  // A reversed reply named its lead: pass only a run the whole-word match
+  // identified (newest among those), never a different newest live offer.
+  const found = args.matchedRunIds
+    ? (await findLiveOfferRunsFor(supabase, businessId, from)).find((o) =>
+        args.matchedRunIds?.includes(o.run.id)
+      ) ?? null
+    : await findLiveOfferRunFor(supabase, businessId, from);
   if (!found) return null;
   const offer = found.run;
 
@@ -1769,6 +1784,13 @@ type LateClaimArgs = {
    * claims omit it: the sender named the lead.
    */
   yieldToPromptAtMs?: number | null;
+  /**
+   * Reversed "<name>, <digit>" replies: candidate ids the whole-word live
+   * match identified. Late/expired matching is constrained to these ids
+   * and must never rematch the typed name (punctuation flattening could
+   * claim a different lead if the matched run vanished between reads).
+   */
+  matchedRunIds?: string[] | null;
 };
 
 /**
@@ -1901,7 +1923,8 @@ async function tryLateClaim(args: LateClaimArgs): Promise<Response | null> {
     digit,
     timeframe: claimTimeframe,
     nowMs: Date.now(),
-    windowMs: LATE_CLAIM_WINDOW_MS
+    windowMs: LATE_CLAIM_WINDOW_MS,
+    matchedRunIds: args.matchedRunIds
   });
   // The typed name fits two of the sender's lapsed leads. Ask rather than
   // guess, exactly as the live path does: handing the wrong lead to the wrong
@@ -1952,7 +1975,8 @@ async function tryLateClaim(args: LateClaimArgs): Promise<Response | null> {
       messagingProfileId,
       smsFromE164,
       digit,
-      timeframe: claimTimeframe
+      timeframe: claimTimeframe,
+      matchedRunIds: args.matchedRunIds
     });
     if (expiredHandled) return expiredHandled;
     return await consumeAmbiguousOfferReply({
@@ -2245,6 +2269,8 @@ type ExpiredClaimHandlerArgs = {
   smsFromE164: string;
   digit: string;
   timeframe: string;
+  /** Reversed-reply constraint, see LateClaimArgs.matchedRunIds. */
+  matchedRunIds?: string[] | null;
 };
 
 /**
@@ -2264,7 +2290,8 @@ async function tryExpiredClaim(args: ExpiredClaimHandlerArgs): Promise<Response 
     from: args.from,
     digit: args.digit,
     timeframe: typed,
-    nowMs
+    nowMs,
+    matchedRunIds: args.matchedRunIds
   });
   if (resolved.outcome === "none") return null;
   if (resolved.outcome === "ambiguous") {
@@ -4804,8 +4831,16 @@ serve(async (req: Request) => {
       const offerReplyBody = normalizeOfferReply(replyBody);
       // Comma'd offer reply: "<n>, <text>", "1, <eta>" (claim + when they'll
       // reach out), "2, <reason>" (pass + why), "86, <note>". The comma is the
-      // signal that free text annotates the digit.
-      const claimTf = parseClaimWithTimeframe(replyBody);
+      // signal that free text annotates the digit. `let`, not `const`: the
+      // reversed "<name>, <digit>" form below may fill this in once the name
+      // is matched against the sender's own live candidates.
+      let claimTf = parseClaimWithTimeframe(replyBody);
+      // Candidate ids a reversed "<name>, <digit>" reply whole-word matched,
+      // when claimTf came from that form. The comma branch acts on exactly
+      // these ids and never rematches the typed name: matchOfferByLeadName
+      // flattens punctuation, so its rematch can claim a different lead than
+      // the whole-word match identified ("Mary-Jane, 1" vs a live "Mary Jane").
+      let nameFirstMatchedRunIds: string[] | null = null;
 
       // "F" / "Needs Follow Up" / "<name>, F" from a teammate: mark a lead for
       // the AI follow-up cadence. Checked BEFORE the offer digits because it is
@@ -4877,6 +4912,60 @@ serve(async (req: Request) => {
         // so a stray "86" is still handled like any other inbound text.
       }
 
+      // Reversed named reply: "<name>, <digit>" ("Carlos, 1" claims Carlos,
+      // "Carlos, 2" passes on him). Teammates text this order even though the
+      // offer copy teaches "1, <name>"; digit-first parsing missed it and the
+      // reply fell through to the team-member gate, stored silent, while the
+      // lead was re-offered. The shape alone proves nothing ("Table 2"), so
+      // it only becomes a comma'd reply when the name matches one of THIS
+      // sender's live candidates, resolved exactly as the digit-first named
+      // path below resolves them (offers + unowned alerts + booking claims,
+      // collapsed). A match or a genuine ambiguity feeds { digit, timeframe:
+      // name } into that same branch, so behavior is identical to
+      // "1, Carlos" / "2, Carlos", including the "Which one?" ask-back. No
+      // match, or no live candidates, leaves claimTf null and the reply on
+      // today's path, with no new ask-back. Checked here, after the
+      // follow-up, warm-call, and 86 handlers, so the candidate lookups only
+      // run for a reply nothing earlier consumed; the comma branch then
+      // re-fetches candidates as it always has, but resolves a reversed
+      // reply from the matched ids, never by rematching the typed name.
+      if (!claimTf) {
+        const nameFirst = parseNameThenDigitOfferReply(replyBody);
+        if (nameFirst) {
+          const liveOffers = await findLiveOfferRunsFor(supabase, businessId, from);
+          const alertCands = await findLiveUnownedAlertsFor(
+            supabase,
+            businessId,
+            from,
+            new Date().toISOString()
+          );
+          const bookingCands = await findLiveBookingClaimsFor(
+            supabase,
+            businessId,
+            from,
+            new Date().toISOString()
+          );
+          const combined: OfferCandidate[] = collapseOfferCandidates([
+            ...liveOffers.map((o) => o.candidate),
+            ...alertCands.map((a) => ({
+              runId: `${ALERT_CANDIDATE_PREFIX}${a.alertId}`,
+              leadLabel: a.leadLabel ?? "",
+              leadPhone: a.leadE164
+            })),
+            ...bookingCands.map((b) => ({
+              runId: `${BOOKING_CANDIDATE_PREFIX}${b.offerId}`,
+              leadLabel: b.attendeeName || b.summary || "",
+              leadPhone: ""
+            }))
+          ]);
+          const resolved = resolveNameFirstOfferReply(nameFirst, combined);
+          if (resolved) {
+            claimTf = { digit: resolved.digit, timeframe: resolved.timeframe };
+            nameFirstMatchedRunIds = resolved.matchedRunIds;
+          }
+        }
+      }
+
       // Comma'd reply ("<n>, <text>", n != 86): try a LIVE claim first ("1" is
       // the only claim digit), then a LIVE pass-with-reason ("2, out of town",
       // the reason is surfaced to the owner). If neither resolves it, try a
@@ -4934,7 +5023,13 @@ serve(async (req: Request) => {
             }))
           ]);
           if (combined.length > 0) {
-            const match = matchOfferByLeadName(combined, claimTf.timeframe);
+            // A reversed reply already identified its candidate(s) by
+            // whole-word match; act on those ids only. Rematching the typed
+            // name here would flatten punctuation and could claim a
+            // different lead ("Mary-Jane, 1" rematching onto "Mary Jane").
+            const match = nameFirstMatchedRunIds
+              ? resolvedNameFirstMatch(combined, nameFirstMatchedRunIds)
+              : matchOfferByLeadName(combined, claimTf.timeframe);
             if (match.kind === "ambiguous") {
               return await consumeAmbiguousOfferReply({
                 supabase,
@@ -4992,7 +5087,13 @@ serve(async (req: Request) => {
             // as an ETA. The late-claim path below gets first refusal (the
             // lead may be claimable there); if it declines, we ask rather
             // than claim whichever run was touched most recently.
-            if (match.kind === "none" && !looksLikeTimeframe(claimTf.timeframe)) {
+            // A reversed reply whose matched candidate vanished between the
+            // two fetches is a named no-match too, even when the name reads
+            // as a timeframe word: never fall back to the newest offer.
+            if (
+              match.kind === "none" &&
+              (nameFirstMatchedRunIds !== null || !looksLikeTimeframe(claimTf.timeframe))
+            ) {
               namedNoMatch = true;
               namedNoMatchLabels = askBackLabels(combined);
             }
@@ -5010,6 +5111,10 @@ serve(async (req: Request) => {
                 if (combined.length > 1) ackLeadLabel = match.label;
               }
             }
+          } else if (nameFirstMatchedRunIds !== null) {
+            // The reversed reply matched a candidate that is already gone;
+            // same named no-match as above, with nothing left to list.
+            namedNoMatch = true;
           }
         }
         // Skipped entirely on an unmatched name: tryAgentClaimWithTimeframe
@@ -5045,7 +5150,8 @@ serve(async (req: Request) => {
           messagingProfileId,
           smsFromE164,
           digit: claimTf.digit,
-          timeframe: claimTf.timeframe
+          timeframe: claimTf.timeframe,
+          matchedRunIds: nameFirstMatchedRunIds
         });
         if (passHandled) return passHandled;
 
@@ -5060,7 +5166,8 @@ serve(async (req: Request) => {
           messagingProfileId,
           smsFromE164,
           digit: claimTf.digit,
-          timeframe: claimTf.timeframe
+          timeframe: claimTf.timeframe,
+          matchedRunIds: nameFirstMatchedRunIds
         });
         if (lateHandled) return lateHandled;
 
@@ -5079,7 +5186,8 @@ serve(async (req: Request) => {
           messagingProfileId,
           smsFromE164,
           digit: claimTf.digit,
-          timeframe: claimTf.timeframe
+          timeframe: claimTf.timeframe,
+          matchedRunIds: nameFirstMatchedRunIds
         });
         if (expiredHandled) return expiredHandled;
 

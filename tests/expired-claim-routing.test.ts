@@ -575,3 +575,77 @@ describe("parseRouting keeps the CALL arm", () => {
     expect(bad.expired_call_owner_e164).toBeUndefined();
   });
 });
+
+describe("matchExpiredClaimReply, reversed matchedRunIds constraint", () => {
+  function expiredLead(id: string, name: string, phone: string) {
+    return run({
+      id,
+      routing: warm(),
+      vars: { lead_name: name, lead_phone: phone }
+    });
+  }
+
+  it("never rematches the flattened name when the matched run vanished", () => {
+    const maryJane = expiredLead("run-mary-jane", "Mary Jane", "+15551230021");
+    const r = matchExpiredClaimReply({
+      runs: [maryJane],
+      from: OWNER,
+      digit: "1",
+      timeframe: "Mary-Jane",
+      nowMs: NOW,
+      matchedRunIds: ["run-mary-jane-smith"]
+    });
+    expect(r.outcome).toBe("none");
+    // Sanity: unconstrained, the flattened name does hit Mary Jane.
+    expect(match([maryJane], "Mary-Jane").outcome).toBe("warm");
+  });
+
+  it("still matches the matched run itself when it is in the scan", () => {
+    const maryJane = expiredLead("run-mary-jane", "Mary Jane", "+15551230021");
+    const smith = expiredLead("run-mary-jane-smith", "Mary-Jane Smith", "+15551230020");
+    const r = matchExpiredClaimReply({
+      runs: [maryJane, smith],
+      from: OWNER,
+      digit: "1",
+      timeframe: "Mary-Jane",
+      nowMs: NOW,
+      matchedRunIds: ["run-mary-jane-smith"]
+    });
+    expect(r.outcome).toBe("warm");
+    if (r.outcome !== "warm") return;
+    expect(r.hit.run.id).toBe("run-mary-jane-smith");
+  });
+
+  it("resolves directly when matched ids span two leads, never flattened-exact", () => {
+    const maryJane = expiredLead("run-mary-jane", "Mary Jane", "+15551230021");
+    const smith = expiredLead("run-mary-jane-smith", "Mary-Jane Smith", "+15551230020");
+    const r = matchExpiredClaimReply({
+      runs: [maryJane, smith],
+      from: OWNER,
+      digit: "1",
+      timeframe: "Mary-Jane",
+      nowMs: NOW,
+      matchedRunIds: ["run-mary-jane-smith", "run-mary-jane"]
+    });
+    expect(r.outcome).toBe("ambiguous");
+    if (r.outcome !== "ambiguous") return;
+    expect(r.labels).toEqual(expect.arrayContaining(["Mary Jane", "Mary-Jane Smith"]));
+  });
+
+  it("direct matched hit that is not warm-restartable closes", () => {
+    const smith = run({
+      id: "run-mary-jane-smith",
+      routing: warm({ warm_call: false }),
+      vars: { lead_name: "Mary-Jane Smith", lead_phone: "+15551230020" }
+    });
+    const r = matchExpiredClaimReply({
+      runs: [smith],
+      from: OWNER,
+      digit: "1",
+      timeframe: "Mary-Jane",
+      nowMs: NOW,
+      matchedRunIds: ["run-mary-jane-smith"]
+    });
+    expect(r.outcome).toBe("closed");
+  });
+});

@@ -83,6 +83,7 @@ function resolve(
     /** Alerts, bookings, or a live claim path for a different lead are still open. */
     otherPendingSurfaces?: boolean;
     otherSurfacePromptAtMs?: readonly (number | null)[];
+    matchedRunIds?: readonly string[] | null;
   } = {}
 ) {
   return matchLateClaimReply({
@@ -93,7 +94,8 @@ function resolve(
     nowMs: NOW,
     windowMs: DAY_MS,
     ...(opts.otherPendingSurfaces ? { otherPendingSurfaces: true } : {}),
-    ...(opts.otherSurfacePromptAtMs ? { otherSurfacePromptAtMs: opts.otherSurfacePromptAtMs } : {})
+    ...(opts.otherSurfacePromptAtMs ? { otherSurfacePromptAtMs: opts.otherSurfacePromptAtMs } : {}),
+    ...(opts.matchedRunIds !== undefined ? { matchedRunIds: opts.matchedRunIds } : {})
   });
 }
 
@@ -1718,5 +1720,202 @@ describe("matchInboundLateClaim, other pending surfaces", () => {
     expect(r.outcome).toBe("ambiguous");
     if (r.outcome !== "ambiguous") return;
     expect(r.labels).toEqual(expect.arrayContaining(["Abbey Villamil", "Summer Lolling"]));
+  });
+});
+
+describe("matchLateClaimReply, reversed matchedRunIds constraint", () => {
+  // "Mary-Jane, 1" whole-word matched the live "Mary-Jane Smith" run, which
+  // then vanished between the webhook's two candidate reads. The flattened
+  // rematch would exact-hit this different lapsed lead, "Mary Jane".
+  function maryJane() {
+    return row({
+      id: "run-mary-jane",
+      status: "done",
+      routing: { tried: [JASON], offered_log: [JASON], step_index: 5 },
+      vars: { lead_name: "Mary Jane", lead_phone: "+15551230021" }
+    });
+  }
+  function maryJaneSmith() {
+    return row({
+      id: "run-mary-jane-smith",
+      status: "done",
+      routing: { tried: [JASON], offered_log: [JASON], step_index: 5 },
+      vars: { lead_name: "Mary-Jane Smith", lead_phone: "+15551230020" }
+    });
+  }
+
+  it("never rematches the flattened name when the matched run vanished", () => {
+    const r = resolve([maryJane()], {
+      timeframe: "Mary-Jane",
+      matchedRunIds: ["run-mary-jane-smith"]
+    });
+    expect(r.outcome).not.toBe("match");
+    // Sanity: unconstrained, the same reply does claim Mary Jane, which is
+    // exactly the different-lead claim the constraint exists to prevent.
+    const free = resolve([maryJane()], { timeframe: "Mary-Jane" });
+    expect(free.outcome).toBe("match");
+  });
+
+  it("vanished match still names the other claimable leads, claiming none", () => {
+    const r = resolve([maryJane()], {
+      timeframe: "Mary-Jane",
+      matchedRunIds: ["run-mary-jane-smith"]
+    });
+    expect(r.outcome).toBe("unmatched");
+    if (r.outcome !== "unmatched") return;
+    expect(r.query).toBe("Mary-Jane");
+    expect(r.labels).toEqual(["Mary Jane"]);
+    expect(r.claimedElsewhere).toBeUndefined();
+    const unlabeled = row({
+      id: "run-unlabeled-other",
+      status: "done",
+      routing: { tried: [JASON], offered_log: [JASON], step_index: 5 },
+      vars: {}
+    });
+    const r2 = resolve([unlabeled], {
+      timeframe: "Mary-Jane",
+      matchedRunIds: ["run-mary-jane-smith"]
+    });
+    expect(r2.outcome).toBe("unmatched");
+    if (r2.outcome !== "unmatched") return;
+    expect(r2.labels).toEqual(["lead 1 (no name on file)"]);
+  });
+
+  it("matched run taken by someone else reports claimedElsewhere", () => {
+    const taken = row({
+      id: "run-mary-jane-smith",
+      status: "done",
+      routing: {
+        tried: [JASON],
+        offered_log: [JASON],
+        claimed_by: DAVE,
+        step_index: 5
+      },
+      vars: { lead_name: "Mary-Jane Smith", lead_phone: "+15551230020" }
+    });
+    const r = resolve([taken], {
+      timeframe: "Mary-Jane",
+      matchedRunIds: ["run-mary-jane-smith"]
+    });
+    expect(r.outcome).toBe("unmatched");
+    if (r.outcome !== "unmatched") return;
+    expect(r.labels).toEqual([]);
+    expect(r.claimedElsewhere).toEqual({
+      label: "Mary-Jane Smith",
+      claimedName: ""
+    });
+  });
+
+  it("never reports a flattened different lead as claimed elsewhere", () => {
+    // The matched "Mary-Jane Smith" run vanished; a different lead whose
+    // name the typed text flattens onto ("Mary Jane") was recently claimed
+    // by Dave. Identity comes from matchedRunIds alone, so she must not be
+    // reported as the taken lead.
+    const flattenedTaken = row({
+      id: "run-mary-jane",
+      status: "done",
+      routing: {
+        tried: [JASON],
+        offered_log: [JASON],
+        claimed_by: DAVE,
+        claimed_name: "Dave Lane",
+        step_index: 5
+      },
+      vars: { lead_name: "Mary Jane", lead_phone: "+15551230021" }
+    });
+    const r = resolve([flattenedTaken], {
+      timeframe: "Mary-Jane",
+      matchedRunIds: ["run-mary-jane-smith"]
+    });
+    expect(r.outcome).toBe("unmatched");
+    if (r.outcome !== "unmatched") return;
+    expect(r.claimedElsewhere).toBeUndefined();
+    // Sanity: unconstrained digit-first matching does report her, which is
+    // exactly the different-lead report the constraint exists to prevent.
+    const free = resolve([flattenedTaken], { timeframe: "Mary-Jane" });
+    expect(free.outcome).toBe("unmatched");
+    if (free.outcome !== "unmatched") return;
+    expect(free.claimedElsewhere).toEqual({
+      label: "Mary Jane",
+      claimedName: "Dave Lane"
+    });
+  });
+
+  it("omits claimedElsewhere when two matched leads were taken", () => {
+    const taken = (id: string, name: string, phone: string) =>
+      row({
+        id,
+        status: "done",
+        routing: {
+          tried: [JASON],
+          offered_log: [JASON],
+          claimed_by: DAVE,
+          claimed_name: "Dave Lane",
+          step_index: 5
+        },
+        vars: { lead_name: name, lead_phone: phone }
+      });
+    const r = resolve(
+      [
+        taken("run-mary-jane-smith", "Mary-Jane Smith", "+15551230020"),
+        taken("run-mary-jane-jones", "Mary-Jane Jones", "+15551230022")
+      ],
+      {
+        timeframe: "Mary-Jane",
+        matchedRunIds: ["run-mary-jane-smith", "run-mary-jane-jones"]
+      }
+    );
+    expect(r.outcome).toBe("unmatched");
+    if (r.outcome !== "unmatched") return;
+    expect(r.claimedElsewhere).toBeUndefined();
+  });
+
+  it("still late-claims the matched run itself when it is in the scan", () => {
+    const smith = maryJaneSmith();
+    const r = resolve([maryJane(), smith], {
+      timeframe: "Mary-Jane",
+      matchedRunIds: ["run-mary-jane-smith"]
+    });
+    expect(r.outcome).toBe("match");
+    if (r.outcome !== "match") return;
+    expect(r.match.row.id).toBe("run-mary-jane-smith");
+    expect(r.match.namedLabel).toBe("Mary-Jane Smith");
+  });
+
+  it("resolves directly when matched ids span two leads, never flattened-exact", () => {
+    // Both leads were whole-word matched live; rematching "Mary-Jane"
+    // through the flattening matcher would exact-hit "Mary Jane" and claim
+    // her outright instead of asking which lead was meant.
+    const r = resolve([maryJane(), maryJaneSmith()], {
+      timeframe: "Mary-Jane",
+      matchedRunIds: ["run-mary-jane-smith", "run-mary-jane"]
+    });
+    expect(r.outcome).toBe("ambiguous");
+    if (r.outcome !== "ambiguous") return;
+    expect(r.labels).toEqual(expect.arrayContaining(["Mary Jane", "Mary-Jane Smith"]));
+  });
+
+  it("direct match with no label on file names the typed text", () => {
+    const unlabeled = row({
+      id: "run-unlabeled",
+      status: "done",
+      routing: { tried: [JASON], offered_log: [JASON], step_index: 5 },
+      vars: {}
+    });
+    const r = resolve([unlabeled], {
+      timeframe: "Mary-Jane",
+      matchedRunIds: ["run-unlabeled"]
+    });
+    expect(r.outcome).toBe("match");
+    if (r.outcome !== "match") return;
+    expect(r.match.namedLabel).toBe("Mary-Jane");
+  });
+
+  it("alert/booking prefixed ids match no run row", () => {
+    const r = resolve([maryJane()], {
+      timeframe: "Mary-Jane",
+      matchedRunIds: ["alert:abc", "booking:def"]
+    });
+    expect(r.outcome).not.toBe("match");
   });
 });

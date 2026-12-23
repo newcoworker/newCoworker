@@ -22,6 +22,7 @@
  * the sender told us which lead they meant.
  */
 import {
+  askBackLabels,
   leadLabelFromVars,
   leadPhoneFromVars,
   matchOfferByLeadName,
@@ -472,8 +473,23 @@ export function matchLateClaimReply(args: {
    * otherPendingSurfaces when the other surface is pending but untimed.
    */
   otherSurfacePromptAtMs?: readonly (number | null)[];
+  /**
+   * Reversed "<name>, <digit>" replies only: the candidate ids the
+   * whole-word live match identified. When set, ONLY those runs may match
+   * here. The typed name must never rematch through matchOfferByLeadName,
+   * whose punctuation flattening can claim a different lead than the
+   * whole-word match picked ("Mary-Jane, 1" flattening onto a lapsed
+   * "Mary Jane" after the matched "Mary-Jane Smith" vanished between the
+   * webhook's two candidate reads). Alert/booking prefixed ids simply
+   * match no run row.
+   */
+  matchedRunIds?: readonly string[] | null;
 }): LateClaimResolution {
-  const { candidates, from, digit, timeframe, nowMs, windowMs, otherPendingSurfaces } = args;
+  const { from, digit, timeframe, nowMs, windowMs, otherPendingSurfaces } = args;
+  const matchedIds = args.matchedRunIds;
+  const candidates = matchedIds
+    ? args.candidates.filter((row) => matchedIds.includes(row.id))
+    : args.candidates;
   const surfaceClocks = args.otherSurfacePromptAtMs;
   const typed = timeframe.trim();
 
@@ -483,6 +499,55 @@ export function matchLateClaimReply(args: {
         .map((row) => classifyCandidate({ row, from, digit, nowMs, windowMs }))
         .filter((m): m is LateClaimMatch => m !== null)
     );
+    // Reversed reply: the whole-word live match already identified the
+    // candidate(s). Resolve directly from the filtered eligible set and
+    // never rematch the typed name, whose punctuation flattening could
+    // pick a different lead (an exact flattened hit) or collapse a real
+    // ambiguity onto one lead.
+    if (matchedIds && digit === "1") {
+      if (eligible.length === 0) {
+        // The matched run vanished (or was taken) between the webhook's two
+        // candidate reads. Stay unmatched, never rematch or claim another
+        // lead, but still tell the teammate which other leads are waiting
+        // and whether someone else took the named one, exactly like the
+        // digit-first named-no-match path below. The labels scan runs over
+        // the unfiltered candidates: the remaining leads are by definition
+        // not in matchedIds. claimedElsewhere must NOT: rematching the typed
+        // name over every candidate lets punctuation flattening, a prefix,
+        // or a shared first name report a different lead as taken, so it is
+        // decided only from the matched rows themselves.
+        const claimable = collapseByLead(
+          args.candidates
+            .map((row) => classifyCandidate({ row, from, digit, nowMs, windowMs }))
+            .filter((m): m is LateClaimMatch => m !== null)
+        ).filter((m) => m.kind !== "mine" && m.kind !== "owner_ack");
+        const claimedElsewhere = findMatchedClaimedElsewhere({
+          candidates,
+          from,
+          nowMs,
+          windowMs
+        });
+        return {
+          outcome: "unmatched",
+          query: typed,
+          labels: claimable.map(
+            (m, i) => offerCandidateOf(m).leadLabel || `lead ${i + 1} (no name on file)`
+          ),
+          ...(claimedElsewhere ? { claimedElsewhere } : {})
+        };
+      }
+      if (eligible.length > 1) {
+        return {
+          outcome: "ambiguous",
+          labels: askBackLabels(eligible.map((m) => offerCandidateOf(m)))
+        };
+      }
+      const hit = eligible[0];
+      return {
+        outcome: "match",
+        match: { ...hit, namedLabel: offerCandidateOf(hit).leadLabel || typed }
+      };
+    }
     const named = matchOfferByLeadName(
       // The matcher treats the id as opaque, so the position in `eligible` is
       // the most useful thing to put there: it makes the lookup back a total
@@ -642,6 +707,8 @@ export async function matchInboundLateClaim(args: {
   timeframe: string;
   nowMs: number;
   windowMs: number;
+  /** Reversed-reply constraint, see matchLateClaimReply. */
+  matchedRunIds?: readonly string[] | null;
 }): Promise<LateClaimResolution> {
   const nowIso = new Date(args.nowMs).toISOString();
   const decide = (otherPendingSurfaces: boolean): LateClaimResolution =>
@@ -652,6 +719,7 @@ export async function matchInboundLateClaim(args: {
       timeframe: args.timeframe,
       nowMs: args.nowMs,
       windowMs: args.windowMs,
+      matchedRunIds: args.matchedRunIds,
       otherPendingSurfaces
     });
 
@@ -685,6 +753,7 @@ export async function matchInboundLateClaim(args: {
     timeframe: args.timeframe,
     nowMs: args.nowMs,
     windowMs: args.windowMs,
+    matchedRunIds: args.matchedRunIds,
     otherSurfacePromptAtMs: surfacePrompts
   });
 }
@@ -825,14 +894,13 @@ export function lateClaimOwnerNotice(claimerLabel: string, leadLabel: string): s
  * Returns null when the name fits two claimed leads: the ask-back's generic
  * wording is better than naming the wrong one.
  */
-function findClaimedElsewhere(args: {
+function claimedTaken(args: {
   candidates: readonly LateClaimCandidate[];
   from: string;
-  query: string;
   nowMs: number;
   windowMs: number;
-}): { label: string; claimedName: string } | null {
-  const { candidates, from, query, nowMs, windowMs } = args;
+}): LateClaimMatch[] {
+  const { candidates, from, nowMs, windowMs } = args;
   const claimedRows: LateClaimCandidate[] = [];
   for (const row of candidates) {
     if (nowMs - Date.parse(row.updated_at) > windowMs) continue;
@@ -846,9 +914,42 @@ function findClaimedElsewhere(args: {
   // several routed runs per lead, and without this one lead showing up twice
   // reads as two leads answering to the name, which silences the explanation.
   // The synthetic "late" kind is inert here, every row shares it.
-  const taken = collapseByLead(
+  return collapseByLead(
     claimedRows.map((row) => ({ kind: "late" as const, row, stepIndex: -1 }))
   );
+}
+
+/**
+ * Reversed replies only: was the lead the whole-word match identified
+ * claimed by someone else? Decided from the matched rows alone, never by
+ * rematching the typed name, whose flattening could report a different
+ * lead as taken. Exactly one distinct matched lead taken reports it;
+ * zero or several omit it rather than guess.
+ */
+function findMatchedClaimedElsewhere(args: {
+  candidates: readonly LateClaimCandidate[];
+  from: string;
+  nowMs: number;
+  windowMs: number;
+}): { label: string; claimedName: string } | null {
+  const taken = claimedTaken(args);
+  if (taken.length !== 1) return null;
+  const routing = routingOfContext(taken[0].row.context);
+  return {
+    label: offerCandidateOf(taken[0]).leadLabel,
+    claimedName: routing?.claimed_name ?? ""
+  };
+}
+
+function findClaimedElsewhere(args: {
+  candidates: readonly LateClaimCandidate[];
+  from: string;
+  query: string;
+  nowMs: number;
+  windowMs: number;
+}): { label: string; claimedName: string } | null {
+  const { candidates, from, query, nowMs, windowMs } = args;
+  const taken = claimedTaken({ candidates, from, nowMs, windowMs });
   const hit = matchOfferByLeadName(
     // The matcher treats the id as opaque, so the position is the most useful
     // thing to put there, exactly as the eligible-set lookup does.

@@ -8,7 +8,13 @@
  * and webhook share one definition of the cap.
  */
 import { bareApprovalDigit } from "./owner_approval_reply.ts";
-import { normalizeLeadName } from "./offer_identity.ts";
+import {
+  askBackLabels,
+  collapseOfferCandidates,
+  normalizeLeadName,
+  type OfferCandidate,
+  type OfferNameMatch
+} from "./offer_identity.ts";
 
 /** Cap the comma'd free text so a reply can't bloat the owner's notice. */
 export const MAX_CLAIM_TIMEFRAME_LEN = 120;
@@ -68,6 +74,140 @@ export function parseClaimWithTimeframe(
   const m = /^(\d{1,2})\s*,\s*(\S.*)$/.exec(normalizeOfferReply(body));
   if (!m) return null;
   return { digit: m[1], timeframe: m[2].trim().slice(0, MAX_CLAIM_TIMEFRAME_LEN) };
+}
+
+/**
+ * Parse the REVERSED named reply shape, "<name>, <digit>" (also "<name>,<digit>"
+ * and "<name> <digit>"), e.g. "Carlos, 1" to claim Carlos and "Carlos, 2" to
+ * pass on him. Teammates on Amy Laidlaw's account texted exactly this ("Carlos,
+ * 1", "Orbie, 1", "Glenn, 1"); digit-first parsing missed it, the reply fell
+ * through to the team-member gate, was stored silent, and the lead was
+ * re-offered. The digit-first form ("1, Carlos") keeps working unchanged.
+ *
+ * Deliberately narrow, because this shape collides with ordinary text
+ * ("Table 2"): only the claim digit "1" and the pass digit "2" parse, never
+ * "86" or any other digit; the name must start with a letter and carry no
+ * digits; a digit-first body returns null so the two parsers never both claim
+ * one reply. Copy wrapping is stripped first, so "*Carlos, 1*" parses, and a
+ * trailing "." or "!" is tolerated. Parsing alone never acts on anything: the
+ * caller must still match the name against the sender's own live candidates
+ * (see resolveNameFirstOfferReply) before treating it as an offer reply.
+ */
+export function parseNameThenDigitOfferReply(
+  body: string
+): { digit: string; name: string } | null {
+  const text = normalizeOfferReply(body).replace(/[.!]+$/, "").trim();
+  // Name words start with a letter and may carry combining marks (NFD text,
+  // e.g. "Mun\u0303oz" typed as n + combining tilde), apostrophes, hyphens,
+  // and periods ("Mary-Jane", "O'Brien", "J. Smith"); the separator is a
+  // comma with optional surrounding space, or plain whitespace.
+  const m =
+    /^(\p{L}[\p{L}\p{M}'\u2019.-]*(?:\s+\p{L}[\p{L}\p{M}'\u2019.-]*)*)(?:\s*,\s*|\s+)([12])$/u.exec(
+      text
+    );
+  if (!m) return null;
+  const name = m[1].trim();
+  if (name.length > MAX_CLAIM_TIMEFRAME_LEN) return null;
+  return { digit: m[2], name };
+}
+
+/**
+ * Decide whether a reversed "<name>, <digit>" reply may enter the digit-first
+ * comma branch, by matching the name against THIS sender's live candidates
+ * (offers, unowned alerts, booking claims, already collapsed by the caller or
+ * collapsed here). Only a match ("one") or a genuine ambiguity ("ambiguous",
+ * which the comma branch answers with the same "Which one?" ask-back as
+ * "1, <name>") is fed through as { digit, timeframe: name }, so "Carlos, 1"
+ * behaves exactly like "1, Carlos" and "Carlos, 2" exactly like "2, Carlos".
+ * The matched candidate ids travel with it (matchedRunIds): the comma branch
+ * must act on THESE candidates via resolvedNameFirstMatch and never rematch
+ * the typed name with matchOfferByLeadName, whose punctuation flattening can
+ * pick a different lead than the whole-word match identified ("Mary-Jane, 1"
+ * whole-word matches "Mary-Jane Smith", but the flattened rematch exact-hits
+ * a different live lead labeled "Mary Jane").
+ *
+ * No match, or no live candidates at all, returns null and changes nothing:
+ * the reply keeps today's path with no new ask-back. That live-candidate
+ * match is the false-positive guard; a customer texting "Table 2" or a
+ * teammate naming a lead they do not hold ("Zelda, 1") claims nothing.
+ *
+ * The reversed form matches WHOLE WORDS only, deliberately stricter than the
+ * digit-first matcher (matchOfferByLeadName, unchanged): the typed name
+ * must equal the candidate's full label or one whole whitespace word of it
+ * (first, middle, or surname), with accent and case folding. Words are
+ * split on whitespace BEFORE any punctuation handling, so internal
+ * punctuation stays part of its word: "Mary-Jane, 1" matches "Mary-Jane
+ * Smith" and "O'Brien, 1" matches "Liam O'Brien". Flattening punctuation to
+ * spaces first (normalizeLeadName) both broke those and invented
+ * single-letter fragments ("o" from O'Brien, "j" from J. Smith, "s" from
+ * Bob's) that passed as whole tokens. A lone single letter never matches,
+ * even a label word that really is one ("J, 1" is not J. Smith). The
+ * bare-space separator makes this shape collide with ordinary text, so a
+ * substring or prefix fragment must never claim or pass either: "am 1" is
+ * not Jamie, "on 1" / "so 1" / "And 2" are not Anderson, "or 1" is not
+ * Ortiz, "Park 2" is not Parker. Two or more whole-word candidates still
+ * feed the comma branch, which answers "Which one?" for exactly those ids.
+ */
+function wholeNameWords(value: string): string[] {
+  return value
+    .trim()
+    .split(/\s+/)
+    .map((piece) =>
+      piece
+        // Trim punctuation stuck to the edges ("Smith," / "(Carlos)" /
+        // "J.") but keep internal hyphens, apostrophes, and dots, which
+        // are part of the name word itself.
+        .replace(/^[^\p{L}\p{M}\p{N}]+|[^\p{L}\p{M}\p{N}]+$/gu, "")
+        .normalize("NFD")
+        .replace(/[\u0300-\u036f]/g, "")
+        .toLowerCase()
+        .replace(/\u2019/g, "'")
+    )
+    .filter((word) => word.length > 0);
+}
+
+export function resolveNameFirstOfferReply(
+  parsed: { digit: string; name: string },
+  candidates: readonly OfferCandidate[]
+): { digit: string; timeframe: string; matchedRunIds: string[] } | null {
+  const query = wholeNameWords(parsed.name);
+  if (query.length === 0) return null;
+  if (query.length === 1 && query[0].length === 1) return null;
+  const hits = collapseOfferCandidates(candidates).filter((c) => {
+    const label = wholeNameWords(c.leadLabel);
+    if (label.length === 0) return false;
+    if (query.length === 1) return label.includes(query[0]);
+    return label.length === query.length && label.every((word, i) => word === query[i]);
+  });
+  if (hits.length === 0) return null;
+  return {
+    digit: parsed.digit,
+    timeframe: parsed.name,
+    matchedRunIds: hits.map((c) => c.runId)
+  };
+}
+
+/**
+ * Turn a reversed reply's matched candidate ids back into the comma branch's
+ * match shape, against the branch's freshly fetched candidates. This is the
+ * only name resolution a reversed reply gets there: re-running
+ * matchOfferByLeadName on the typed name would flatten punctuation and could
+ * claim a different lead than resolveNameFirstOfferReply identified (see
+ * above), or collapse a genuine whole-word ambiguity into that other lead.
+ * Ids that vanished between the two fetches simply drop out; none left is
+ * "none", never a guess at whoever else is live.
+ */
+export function resolvedNameFirstMatch(
+  candidates: readonly OfferCandidate[],
+  matchedRunIds: readonly string[]
+): OfferNameMatch {
+  const ids = new Set(matchedRunIds);
+  const hits = candidates.filter((c) => ids.has(c.runId));
+  if (hits.length === 0) return { kind: "none" };
+  if (hits.length === 1) {
+    return { kind: "one", runId: hits[0].runId, label: hits[0].leadLabel };
+  }
+  return { kind: "ambiguous", labels: askBackLabels(hits) };
 }
 
 /** parseEtaMinutes never returns more than 30 days (mirrors MAX_WAIT_MINUTES). */

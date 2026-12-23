@@ -263,17 +263,39 @@ export function matchExpiredClaimReply(args: {
   digit: string;
   timeframe: string;
   nowMs: number;
+  /**
+   * Reversed "<name>, <digit>" replies only: the candidate ids the
+   * whole-word live match identified. When set, ONLY those runs may match;
+   * the typed name must never rematch through matchOfferByLeadName, whose
+   * punctuation flattening can close or arm a different lead than the
+   * whole-word match picked after the matched run vanished between reads.
+   */
+  matchedRunIds?: readonly string[] | null;
 }): ExpiredClaimResolution {
   if (args.digit !== "1") return { outcome: "none" };
   const typed = args.timeframe.trim();
   if (!typed || looksLikeTimeframe(typed)) return { outcome: "none" };
+  const matchedIds = args.matchedRunIds;
+  const runs = matchedIds ? args.runs.filter((row) => matchedIds.includes(row.id)) : args.runs;
   const hits: ExpiredClaimHit[] = [];
-  for (const row of args.runs) {
+  for (const row of runs) {
     const hit = candidateOf(row, args.from, args.nowMs);
     if (hit) hits.push(hit);
   }
   if (hits.length === 0) return { outcome: "none" };
-  const picked = pickNamed(collapseHits(hits), typed);
+  const collapsed = collapseHits(hits);
+  // Reversed reply: resolve directly from the filtered eligible hits and
+  // never rematch the typed name through pickNamed, whose punctuation
+  // flattening could close or arm a different lead, or collapse a real
+  // ambiguity onto an exact flattened hit.
+  if (matchedIds) {
+    if (collapsed.length > 1) {
+      return { outcome: "ambiguous", labels: askBackLabels(collapsed.map(toOffer)) };
+    }
+    const hit = collapsed[0];
+    return hit.warmRestart ? { outcome: "warm", hit } : { outcome: "closed", hit };
+  }
+  const picked = pickNamed(collapsed, typed);
   if (picked.kind === "ambiguous") return { outcome: "ambiguous", labels: picked.labels };
   if (picked.kind === "none") return { outcome: "none" };
   return picked.hit.warmRestart
