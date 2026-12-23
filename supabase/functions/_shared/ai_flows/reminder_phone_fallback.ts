@@ -29,7 +29,18 @@ import { isDialableE164 } from "../do_not_contact.ts";
 export type ReminderPhoneSource = "matched_contact" | "same_email_contact" | "lead_record";
 
 export type ReminderPhoneResolution =
-  | { kind: "resolved"; phone: string; source: ReminderPhoneSource }
+  | {
+      kind: "resolved";
+      phone: string;
+      source: ReminderPhoneSource;
+      /**
+       * Lead-record tier only: the distinct lowercased emails on the
+       * matching lead rows. A website-tied lead can belong to a
+       * different email than the invitee, and that email's
+       * do-not-contact flag must gate the send too.
+       */
+      leadEmails?: string[];
+    }
   | { kind: "not_found" }
   | { kind: "ambiguous" };
 
@@ -58,7 +69,40 @@ const GENERIC_WEBSITE_HOSTS = [
   "linkedin.com",
   "none.com",
   "na.com",
-  "google.com"
+  "google.com",
+  // Shared mailbox providers: an email typed as a website must never
+  // tie a booking to every lead who listed the same provider.
+  "gmail.com",
+  "googlemail.com",
+  "yahoo.com",
+  "outlook.com",
+  "hotmail.com",
+  "icloud.com",
+  "aol.com",
+  "proton.me",
+  "protonmail.com",
+  "live.com",
+  "msn.com",
+  "me.com",
+  "comcast.net",
+  "att.net",
+  "verizon.net",
+  "sbcglobal.net",
+  "bellsouth.net",
+  "cox.net",
+  "charter.net",
+  "earthlink.net",
+  "mail.com",
+  "gmx.com",
+  "yandex.com",
+  "zoho.com",
+  "fastmail.com",
+  "tutanota.com",
+  "hey.com",
+  "qq.com",
+  "163.com",
+  "naver.com",
+  "web.de"
 ];
 
 /**
@@ -70,9 +114,13 @@ const GENERIC_WEBSITE_HOSTS = [
 export function normalizeWebsiteHost(raw: string): string | null {
   let value = raw.trim().toLowerCase();
   if (!value) return null;
+  // An email typed as a website is not a website: keeping the part
+  // after @ would tie the booking to that mailbox provider's domain,
+  // which unrelated leads share. Reject any @ outright (userinfo
+  // URLs included; a bare host answer never needs one).
+  if (value.includes("@")) return null;
   value = value.replace(/^[a-z][a-z0-9+.-]*:\/\//, "");
   value = value.split(/[/?#]/)[0];
-  value = value.split("@").pop() as string;
   value = value.split(":")[0];
   value = value.replace(/\.$/, "").replace(/^www\./, "");
   if (!value.includes(".") || /\s/.test(value)) return null;
@@ -92,43 +140,69 @@ export function normalizeWebsiteHost(raw: string): string | null {
  * Plain "website: X" / "Your Business Website: X" lines count too.
  * Returns the distinct normalized hosts (generic/placeholder answers
  * dropped by normalizeWebsiteHost).
+ *
+ * The label may sit anywhere, not only at a line start: the calendar
+ * trigger flattens the whole description through htmlToText onto one
+ * `description:` line, so several Q&A answers share that line. The
+ * answer value is the first whitespace-delimited token after the
+ * label, which stops exactly at the next flattened label, and the
+ * host must still normalize exactly (no substring host matching).
  */
 export function websiteHostsFromWindowText(windowText: string): string[] {
   const hosts: string[] = [];
-  for (const line of windowText.split("\n")) {
-    const trimmed = line.trim();
-    const match =
-      /^answer\s+"[^"]*website[^"]*"\s*:\s*(.+)$/i.exec(trimmed) ??
-      /^(?:your\s+)?(?:business\s+)?website\s*:\s*(.+)$/i.exec(trimmed);
-    if (!match) continue;
-    const host = normalizeWebsiteHost(match[1]);
+  const label =
+    /(?:^|\s)(?:answer\s+"[^"]*website[^"]*"\s*:\s*|(?:your\s+)?(?:business\s+)?website\s*:\s*)(\S+)/gi;
+  for (const match of windowText.matchAll(label)) {
+    const host = normalizeWebsiteHost(
+      match[1].replace(/^["'(\[]+/, "").replace(/[,;)\]}"']+$/, "")
+    );
     if (host !== null && !hosts.includes(host)) hosts.push(host);
   }
   return hosts;
 }
 
-/** The invitee name a windowText "invitee name:" line carries, if any. */
-export function inviteeNameFromWindowText(windowText: string): string | null {
+/**
+ * Labels that can follow a value inside the flattened description
+ * line, so a flattened value stops before the next label instead of
+ * swallowing the rest of the description.
+ */
+const FLATTENED_NEXT_LABEL =
+  "(?:invitee (?:name|email|phone|timezone(?: label)?|no-show)|reschedule link|cancel link|starts \\(invitee local time\\)|answer\\s+\"[^\"]*\"|title|starts|ends|location|organizer|attendee|description)";
+
+/**
+ * One `label: value` field from windowText: the line-anchored form
+ * first (the unflattened shape), then the flattened form inside the
+ * single `description:` line, stopping at the next known label.
+ */
+function labeledValueFromWindowText(windowText: string, label: string): string | null {
+  const prefix = `${label}:`;
   for (const line of windowText.split("\n")) {
     const trimmed = line.trim();
-    if (trimmed.toLowerCase().startsWith("invitee name:")) {
-      const name = trimmed.slice("invitee name:".length).trim();
-      if (name) return name;
+    if (trimmed.toLowerCase().startsWith(prefix)) {
+      // A flattened line can carry the next label after the value
+      // ("title: X starts: ..."): stop there, like the fallback.
+      const rest = trimmed.slice(prefix.length);
+      const nextLabel = new RegExp(`\\s+${FLATTENED_NEXT_LABEL}\\s*:`, "i").exec(rest);
+      const value = (nextLabel ? rest.slice(0, nextLabel.index) : rest).trim();
+      if (value) return value;
     }
   }
-  return null;
+  const flattened = new RegExp(
+    `(?:^|\\s)${label}:[ \\t]*(?!${FLATTENED_NEXT_LABEL}\\s*:)([^\\s\\n][^\\n]*?)(?=\\s+${FLATTENED_NEXT_LABEL}\\s*:|\\n|$)`,
+    "i"
+  ).exec(windowText);
+  const value = flattened?.[1]?.trim() ?? "";
+  return value ? value : null;
 }
 
-/** The event title a windowText "title:" line carries, if any. */
+/** The invitee name a windowText "invitee name:" label carries, if any. */
+export function inviteeNameFromWindowText(windowText: string): string | null {
+  return labeledValueFromWindowText(windowText, "invitee name");
+}
+
+/** The event title a windowText "title:" label carries, if any. */
 export function eventTitleFromWindowText(windowText: string): string | null {
-  for (const line of windowText.split("\n")) {
-    const trimmed = line.trim();
-    if (trimmed.toLowerCase().startsWith("title:")) {
-      const title = trimmed.slice("title:".length).trim();
-      if (title) return title;
-    }
-  }
-  return null;
+  return labeledValueFromWindowText(windowText, "title");
 }
 
 /**
@@ -251,6 +325,7 @@ export function resolveReminderPhoneFallback(
   // ambiguous, never a coin flip.
   const hosts = new Set(input.websiteHosts);
   const leadPhones: string[] = [];
+  const leadEmails: string[] = [];
   for (const row of input.leadRows) {
     const byEmail =
       email.includes("@") &&
@@ -259,11 +334,23 @@ export function resolveReminderPhoneFallback(
     const host = leadWebsiteHost(row);
     const byWebsite = host !== null && hosts.has(host);
     if (!byEmail && !byWebsite) continue;
+    // Every matching row's email rides along for the do-not-contact
+    // gate: a website-tied lead may belong to a different person
+    // than the invitee, and their flag must still block the text.
+    if (typeof row.email === "string") {
+      const rowEmail = row.email.trim().toLowerCase();
+      if (rowEmail.includes("@") && !leadEmails.includes(rowEmail)) {
+        leadEmails.push(rowEmail);
+      }
+    }
     if (typeof row.phone_e164 === "string" && isDialableE164(row.phone_e164.trim())) {
       leadPhones.push(row.phone_e164.trim());
     }
   }
   const outcome = tierFromPhones(leadPhones);
+  if (outcome.kind === "hit" && !input.truncated) {
+    return { kind: "resolved", phone: outcome.phone, source: "lead_record", leadEmails };
+  }
   if (outcome.kind !== "miss") return finish(outcome, "lead_record");
 
   return { kind: "not_found" };

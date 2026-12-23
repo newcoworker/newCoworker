@@ -24,8 +24,12 @@
  * them to add a number.
  *
  * Per run+step dedupe against DELIVERED rows, so a run retried after a
- * later step's crash cannot email the same notify twice. Best-effort:
- * callers decide whether a failed post falls back to the old behavior.
+ * later step's crash cannot email the same notify twice. A caller may
+ * supply its own dedupeKey instead (the reminder no-phone alert keys
+ * on the run alone, whichever step fires it); the notifications
+ * function stamps it back as payload.dedupeKey for the lookup.
+ * Best-effort: callers decide whether a failed post falls back to
+ * the old behavior.
  * Dependency-injected (client + fetch) for unit tests.
  */
 
@@ -57,6 +61,12 @@ export type OwnerNotifyFallbackInput = {
   notifyUrl: string;
   /** Service-role key or NOTIFICATIONS_WEBHOOK_TOKEN. */
   bearer: string;
+  /**
+   * Caller idempotency key: dedupe on this instead of run+step, so
+   * the same alert fired from a different step (or a retry after a
+   * crash before the context persist) emails at most once.
+   */
+  dedupeKey?: string;
   fetchFn?: typeof fetch;
 };
 
@@ -71,18 +81,22 @@ export async function sendOwnerNotifyFallback(
   input: OwnerNotifyFallbackInput
 ): Promise<OwnerNotifyFallbackResult> {
   try {
-    // Per run+step dedupe: a DELIVERED row means the owner already has this
-    // exact notify (skipped/failed rows must not suppress a retry that
+    // Dedupe: a DELIVERED row means the owner already has this exact
+    // notify (skipped/failed rows must not suppress a retry that
     // could actually reach them, same rule as _shared/needs_human.ts).
-    const { data: prior, error: priorErr } = await supabase
+    // A caller dedupeKey replaces the default run+step identity.
+    let priorQuery = supabase
       .from("notifications")
       .select("id")
       .eq("business_id", input.businessId)
       .eq("status", "sent")
-      .eq("payload->>taskType", OWNER_NOTIFY_FALLBACK_TASK_TYPE)
-      .eq("payload->>runId", input.runId)
-      .eq("payload->>stepIndex", String(input.stepIndex))
-      .limit(1);
+      .eq("payload->>taskType", OWNER_NOTIFY_FALLBACK_TASK_TYPE);
+    priorQuery = input.dedupeKey
+      ? priorQuery.eq("payload->>dedupeKey", input.dedupeKey)
+      : priorQuery
+          .eq("payload->>runId", input.runId)
+          .eq("payload->>stepIndex", String(input.stepIndex));
+    const { data: prior, error: priorErr } = await priorQuery.limit(1);
     if (priorErr) {
       console.error("owner_notify_fallback: dedupe lookup", priorErr);
     } else if (((prior ?? []) as unknown[]).length > 0) {
@@ -110,7 +124,8 @@ export async function sendOwnerNotifyFallback(
             phone: input.phone ?? null,
             detail: (input.detail ?? "").slice(0, 200) || null,
             run_id: input.runId,
-            step_index: input.stepIndex
+            step_index: input.stepIndex,
+            ...(input.dedupeKey ? { dedupe_key: input.dedupeKey } : {})
           },
           created_at: new Date().toISOString()
         }
