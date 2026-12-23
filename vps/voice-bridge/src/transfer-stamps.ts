@@ -36,8 +36,12 @@ export async function stampTransferInitiated(
 }
 
 /**
- * Record the single-leg transfer marker on the A-leg reservation after a
- * successful transfer_to_owner / place_ai_call live transfer. These paths
+ * Record the single-leg transfer marker on the A-leg reservation for one
+ * transfer attempt. The bridge stamps it BEFORE issuing the Telnyx
+ * transfer command (and confirms after success), so a B leg that hangs
+ * up before the command returns ends this attempt's marker and the late
+ * confirm can never revive it; the RPC also refuses to overwrite an
+ * earlier live attempt's marker. These paths
  * create no voice_handoff_sessions row, so without the marker the
  * maintenance sweeps read the ended AI media row as a finished call and
  * settle (and warn) while the caller and owner are still talking. The
@@ -47,11 +51,13 @@ export async function stampTransferInitiated(
  */
 export async function recordSingleLegTransfer(
   supabase: SupabaseClient,
-  callControlId: string
+  callControlId: string,
+  attemptId: string
 ): Promise<void> {
   try {
     const { error } = await supabase.rpc("voice_record_single_leg_transfer", {
-      p_call_control_id: callControlId
+      p_call_control_id: callControlId,
+      p_attempt_id: attemptId
     });
     if (error) console.error("voice-bridge: single_leg_transfer stamp failed", error);
   } catch (err) {
@@ -60,17 +66,21 @@ export async function recordSingleLegTransfer(
 }
 
 /**
- * Clear the marker when the transfer failed and the caller stayed with
- * the AI, so the call settles through the normal AI hangup path instead
- * of being held as a live transfer. Best-effort, never throws.
+ * Clear one attempt's marker when its transfer failed and the caller
+ * stayed with the AI, so the call settles through the normal AI hangup
+ * path instead of being held as a live transfer. Attempt-scoped: a
+ * failed retry never wipes an earlier succeeded transfer's marker.
+ * Best-effort, never throws.
  */
 export async function clearSingleLegTransfer(
   supabase: SupabaseClient,
-  callControlId: string
+  callControlId: string,
+  attemptId: string
 ): Promise<void> {
   try {
     const { error } = await supabase.rpc("voice_clear_single_leg_transfer", {
-      p_call_control_id: callControlId
+      p_call_control_id: callControlId,
+      p_attempt_id: attemptId
     });
     if (error) console.error("voice-bridge: single_leg_transfer clear failed", error);
   } catch (err) {

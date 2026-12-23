@@ -2176,6 +2176,12 @@ async function bootGeminiCall(args: {
         // B leg, and the hangup path needs the A leg to end the single-leg
         // transfer marker and settle its reservation.
         const notifyCaller = trustedFromE164 || fromE164Info || "";
+        // Pre-stamp this attempt's marker BEFORE the transfer command:
+        // a B leg that hangs up before the command returns ends this
+        // attempt, and the post-success confirm below cannot revive it.
+        // Best-effort; never blocks the transfer.
+        const transferAttemptId = crypto.randomUUID();
+        await recordSingleLegTransfer(supabase, callControlId, transferAttemptId);
         const result = await telnyxTransferCall(telnyxApiKey, callControlId, {
           toE164: forwardE164,
           fromE164: fromDid,
@@ -2184,13 +2190,13 @@ async function bootGeminiCall(args: {
           // machine verdict; the :bridge marker tells it to leave the leg up
           // instead of hanging it up.
           answeringMachineDetection: "premium",
-          clientState: `wt:${businessId}:${notifyCaller}:${forwardE164}:bridge:${callControlId}:bn:${fromDid}`
+          clientState: `wt:${businessId}:${notifyCaller}:${forwardE164}:bridge:${callControlId}:ta:${transferAttemptId}:bn:${fromDid}`
         });
         if (!result.ok) {
           console.error("voice-bridge: telnyx transfer failed", result.status, result.body);
           // The caller stayed with the AI: no live transfer exists, so
           // no marker may hold the reservation. Best-effort.
-          await clearSingleLegTransfer(supabase, callControlId);
+          await clearSingleLegTransfer(supabase, callControlId, transferAttemptId);
           // The caller is still on the line: the bridge stamps the
           // failure via onTransferFailedLive when it arms the live-lead
           // flag, so call-end logs it. Tell the model never to read the
@@ -2206,7 +2212,7 @@ async function bootGeminiCall(args: {
         // Mark the reservation as a live single-leg transfer so the
         // maintenance sweeps skip it while the caller and owner talk.
         // Best-effort: never blocks or fails the transfer.
-        await recordSingleLegTransfer(supabase, callControlId);
+        await recordSingleLegTransfer(supabase, callControlId, transferAttemptId);
         return { ok: true, detail: "transfer initiated" };
       },
       // Translator mode: the tenant opted in AND telnyx-voice-inbound armed
@@ -2286,6 +2292,8 @@ async function bootGeminiCall(args: {
           });
         }
         const notifyCaller = trustedFromE164 || fromE164Info || "";
+        const transferAttemptId = crypto.randomUUID();
+        await recordSingleLegTransfer(supabase, callControlId, transferAttemptId);
         const result = await telnyxTransferCall(telnyxApiKey, callControlId, {
           toE164: flowTransfer.toE164,
           fromE164: fromDid,
@@ -2294,7 +2302,7 @@ async function bootGeminiCall(args: {
           // machine verdict; the :bridge marker tells it to leave the leg up
           // instead of hanging it up.
           answeringMachineDetection: "premium",
-          clientState: `wt:${businessId}:${notifyCaller}:${flowTransfer.toE164}:bridge:${callControlId}:bn:${fromDid}`
+          clientState: `wt:${businessId}:${notifyCaller}:${flowTransfer.toE164}:bridge:${callControlId}:ta:${transferAttemptId}:bn:${fromDid}`
         });
         if (!result.ok) {
           console.error(
@@ -2304,7 +2312,7 @@ async function bootGeminiCall(args: {
           );
           // The caller stayed with the AI: no live transfer exists, so
           // no marker may hold the reservation. Best-effort.
-          await clearSingleLegTransfer(supabase, callControlId);
+          await clearSingleLegTransfer(supabase, callControlId, transferAttemptId);
           // The caller is still on the line: the bridge stamps the
           // failure via onTransferFailedLive when it arms the live-lead
           // flag, so call-end logs it. Tell the model never to read the
@@ -2320,7 +2328,7 @@ async function bootGeminiCall(args: {
         // Mark the reservation as a live single-leg transfer so the
         // maintenance sweeps skip it while the caller and target talk.
         // Best-effort: never blocks or fails the transfer.
-        await recordSingleLegTransfer(supabase, callControlId);
+        await recordSingleLegTransfer(supabase, callControlId, transferAttemptId);
         // Outcome bookkeeping AFTER the transfer succeeded. Best-effort:
         // call-end's hangup handler re-derives "transferred" from the
         // session stamp, and the timeout sweep backstops both.

@@ -19,6 +19,7 @@ import {
   shouldNotifyOwner,
   shouldSendDelayedHlSuccess,
   shouldSendDelayedSuccess,
+  singleLegTransferHangupAction,
   WT_SUCCESS_DELAY_MS,
   wtMachineDedupeKey,
   wtMachineMarkerKey
@@ -245,6 +246,40 @@ describe("warm_transfer_notify client_state", () => {
     expect(
       parseWtClientState(`wt:${BIZ}:+1602:+1603:caller_rule:v3:AbC123xyz`)
     ).toBeNull();
+  });
+
+  it("round-trips a bridge leg carrying the transfer attempt id", () => {
+    const attempt = "22222222-3333-4444-5555-666666666666";
+    const cs = encodeWtClientState({
+      businessId: BIZ,
+      callerE164: "+16025550101",
+      recipientE164: "+16025550102",
+      kind: "bridge",
+      aLegCallControlId: "v3:AbC123xyz",
+      transferAttemptId: attempt,
+      businessNumberE164: "+15550001002"
+    });
+    expect(cs).toBe(
+      `wt:${BIZ}:+16025550101:+16025550102:bridge:v3:AbC123xyz:ta:${attempt}:bn:+15550001002`
+    );
+    expect(parseWtClientState(cs)).toMatchObject({
+      kind: "bridge",
+      aLegCallControlId: "v3:AbC123xyz",
+      transferAttemptId: attempt,
+      businessNumberE164: "+15550001002"
+    });
+  });
+
+  it("only settles the A leg on a terminal bridged hangup", () => {
+    expect(
+      singleLegTransferHangupAction({ recordOutcome: "answered", machineMarked: false })
+    ).toBe("settle");
+    expect(
+      singleLegTransferHangupAction({ recordOutcome: "missed", machineMarked: true })
+    ).toBe("settle");
+    expect(
+      singleLegTransferHangupAction({ recordOutcome: "missed", machineMarked: false })
+    ).toBe("clear");
   });
 
   it("returns null for a six-segment state with an unknown kind", () => {

@@ -109,19 +109,20 @@ describe("stampTransferInitiated uses only the atomic RPC", () => {
 });
 
 describe("single-leg transfer marker stamps", () => {
-  it("source pin: both single-leg paths record on success and clear on failure", () => {
-    // Receptionist transfer_to_owner and place_ai_call live transfer.
-    // The reach_teammate ladder is a handoff chain and never marks.
+  it("source pin: both paths pre-stamp an attempt, confirm, and clear only it", () => {
     expect(
-      index.split("await recordSingleLegTransfer(supabase, callControlId);").length - 1
+      index.split(
+        "await recordSingleLegTransfer(supabase, callControlId, transferAttemptId);"
+      ).length - 1
+    ).toBe(4);
+    expect(
+      index.split(
+        "await clearSingleLegTransfer(supabase, callControlId, transferAttemptId);"
+      ).length - 1
     ).toBe(2);
+    expect(index.split("const transferAttemptId = crypto.randomUUID();").length - 1).toBe(2);
     expect(
-      index.split("await clearSingleLegTransfer(supabase, callControlId);").length - 1
-    ).toBe(2);
-    // The wt: client_state carries the A-leg id after :bridge: on both
-    // paths, so the hangup webhook can settle the A-leg reservation.
-    expect(
-      index.split(":bridge:${callControlId}:bn:${fromDid}").length - 1
+      index.split(":bridge:${callControlId}:ta:${transferAttemptId}:bn:${fromDid}").length - 1
     ).toBe(2);
     expect(stamps).toContain('supabase.rpc("voice_record_single_leg_transfer"');
     expect(stamps).toContain('supabase.rpc("voice_clear_single_leg_transfer"');
@@ -129,20 +130,22 @@ describe("single-leg transfer marker stamps", () => {
 
   it("records the marker through the RPC and never touches from()", async () => {
     const { client, rpc, from } = fakeSupabase();
-    await recordSingleLegTransfer(client, "cc-1");
+    await recordSingleLegTransfer(client, "cc-1", "attempt-1");
     expect(rpc).toHaveBeenCalledTimes(1);
     expect(rpc).toHaveBeenCalledWith("voice_record_single_leg_transfer", {
-      p_call_control_id: "cc-1"
+      p_call_control_id: "cc-1",
+      p_attempt_id: "attempt-1"
     });
     expect(from).not.toHaveBeenCalled();
   });
 
   it("clears the marker through the RPC and never touches from()", async () => {
     const { client, rpc, from } = fakeSupabase();
-    await clearSingleLegTransfer(client, "cc-1");
+    await clearSingleLegTransfer(client, "cc-1", "attempt-1");
     expect(rpc).toHaveBeenCalledTimes(1);
     expect(rpc).toHaveBeenCalledWith("voice_clear_single_leg_transfer", {
-      p_call_control_id: "cc-1"
+      p_call_control_id: "cc-1",
+      p_attempt_id: "attempt-1"
     });
     expect(from).not.toHaveBeenCalled();
   });
@@ -152,8 +155,8 @@ describe("single-leg transfer marker stamps", () => {
     rpc.mockResolvedValue({ error: { message: "marker failed" } });
     const err = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
-      await expect(recordSingleLegTransfer(client, "cc-1")).resolves.toBeUndefined();
-      await expect(clearSingleLegTransfer(client, "cc-1")).resolves.toBeUndefined();
+      await expect(recordSingleLegTransfer(client, "cc-1", "attempt-1")).resolves.toBeUndefined();
+      await expect(clearSingleLegTransfer(client, "cc-1", "attempt-1")).resolves.toBeUndefined();
       expect(err).toHaveBeenCalledWith(
         "voice-bridge: single_leg_transfer stamp failed",
         { message: "marker failed" }
@@ -172,8 +175,8 @@ describe("single-leg transfer marker stamps", () => {
     rpc.mockRejectedValue(new Error("rpc down"));
     const err = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
-      await expect(recordSingleLegTransfer(client, "cc-1")).resolves.toBeUndefined();
-      await expect(clearSingleLegTransfer(client, "cc-1")).resolves.toBeUndefined();
+      await expect(recordSingleLegTransfer(client, "cc-1", "attempt-1")).resolves.toBeUndefined();
+      await expect(clearSingleLegTransfer(client, "cc-1", "attempt-1")).resolves.toBeUndefined();
       expect(err).toHaveBeenCalledWith(
         "voice-bridge: single_leg_transfer stamp failed",
         expect.any(Error)

@@ -513,7 +513,7 @@ describe("bridge contact memory brand scoping wiring", () => {
     expect(src).toContain("scopeBrandText(flowContextNote)");
     // The warm-transfer leg carries the dialed business number so
     // unstamped calls still resolve by called DID.
-    expect(src).toContain(":bridge:${callControlId}:bn:${fromDid}");
+    expect(src).toContain(":bridge:${callControlId}:ta:${transferAttemptId}:bn:${fromDid}");
     // Only the bridge-side resolution passes toE164 unconditionally,
     // and it carries the explicit direction with it. The tool
     // envelope and the sales-mode fetch pass the business number

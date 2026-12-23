@@ -835,7 +835,7 @@ const voiceSingleLegTransferMigration = readFileSync(
 describe("voice single-leg transfer marker migration", () => {
   it("adds the marker columns to voice_reservations, not a handoff row", () => {
     expect(voiceSingleLegTransferMigration).toMatch(
-      /alter table voice_reservations\s+add column if not exists single_leg_transfer_at timestamptz,\s+add column if not exists single_leg_transfer_ended_at timestamptz/
+      /alter table voice_reservations\s+add column if not exists single_leg_transfer_at timestamptz,\s+add column if not exists single_leg_transfer_ended_at timestamptz,\s+add column if not exists single_leg_transfer_attempt_id text/
     );
     expect(voiceSingleLegTransferMigration).not.toMatch(
       /insert into voice_handoff_sessions/
@@ -850,16 +850,27 @@ describe("voice single-leg transfer marker migration", () => {
       "voice_end_single_leg_transfer"
     ]) {
       expect(voiceSingleLegTransferMigration).toMatch(
-        new RegExp(`create or replace function ${fn}\\(p_call_control_id text\\)`)
+        new RegExp(`create or replace function ${fn}\\(\\s*p_call_control_id text,\\s*p_attempt_id text default null\\s*\\)`)
       );
       expect(voiceSingleLegTransferMigration).toMatch(
-        new RegExp(`grant execute on function ${fn}\\(text\\) to service_role`)
+        new RegExp(`grant execute on function ${fn}\\(text, text\\) to service_role`)
       );
     }
     // Ending returns true only for a live marker on a slot-holding
     // reservation, which is the webhook signal to settle the A leg.
     expect(voiceSingleLegTransferMigration).toMatch(
       /voice_end_single_leg_transfer[\s\S]*?single_leg_transfer_at is not null\s+and single_leg_transfer_ended_at is null/
+    );
+    expect(voiceSingleLegTransferMigration).toMatch(
+      /single_leg_transfer_attempt_id is distinct from p_attempt_id/
+    );
+    expect(
+      voiceSingleLegTransferMigration.split(
+        "single_leg_transfer_attempt_id is not distinct from p_attempt_id"
+      ).length - 1
+    ).toBe(2);
+    expect(voiceSingleLegTransferMigration).toMatch(
+      /status = 'done'[\s\S]*?and not \(\s*r\.single_leg_transfer_at is not null/
     );
   });
 

@@ -94,6 +94,7 @@ import {
   buildRecipientMessage,
   cueALegHangupTarget,
   decideWtHangup,
+  singleLegTransferHangupAction,
   formatBusinessTime,
   HANDOFF_AMD_YANK_WINDOW_MS,
   hlSuccessDedupeKey,
@@ -3155,14 +3156,35 @@ function scheduleDelayedHlSuccess(
  */
 async function settleSingleLegTransferALeg(
   deps: HandoffDeps,
-  wt: WtClientState
+  wt: WtClientState,
+  action: "settle" | "clear"
 ): Promise<void> {
   if (wt.kind !== "bridge" || !wt.aLegCallControlId) return;
   const aLegCallControlId = wt.aLegCallControlId;
   try {
+    if (action === "clear") {
+      // Rejected / busy / unanswered B leg: the caller's A leg is still
+      // alive, so never settle it here. Clear only this attempt's
+      // marker (an earlier live transfer's marker is untouched) and let
+      // the normal AI hangup settle the call.
+      const { error: clearErr } = await deps.supabase.rpc(
+        "voice_clear_single_leg_transfer",
+        {
+          p_call_control_id: aLegCallControlId,
+          p_attempt_id: wt.transferAttemptId ?? null
+        }
+      );
+      if (clearErr) {
+        console.error("wt: single-leg transfer clear failed", aLegCallControlId, clearErr);
+      }
+      return;
+    }
     const { data: ended, error: endErr } = await deps.supabase.rpc(
       "voice_end_single_leg_transfer",
-      { p_call_control_id: aLegCallControlId }
+      {
+        p_call_control_id: aLegCallControlId,
+        p_attempt_id: wt.transferAttemptId ?? null
+      }
     );
     if (endErr) {
       console.error("wt: single-leg transfer end failed", aLegCallControlId, endErr);
@@ -3367,10 +3389,20 @@ async function handleWarmTransferLifecycle(
       await telnyxHangupCall(deps.apiKey, aLegTarget);
     }
   }
-  // Terminal hangup on a bridge leg: end the single-leg transfer marker
-  // and settle the A leg now, after the notifications, forwarded-call
-  // log, metering, and cue handling above, which are unchanged.
-  await settleSingleLegTransferALeg(deps, wt);
+  // Hangup on a bridge leg, after the notifications, forwarded-call
+  // log, metering, and cue handling above, which are unchanged. Only a
+  // terminal bridged call (human answered, or machine answered and the
+  // caller left a voicemail) ends the marker and settles the A leg; a
+  // failed B leg clears this attempt's marker and leaves the live
+  // A leg to normal settlement.
+  await settleSingleLegTransferALeg(
+    deps,
+    wt,
+    singleLegTransferHangupAction({
+      recordOutcome: decision.recordOutcome,
+      machineMarked
+    })
+  );
   return {
     handled: true,
     response: jsonOk(decision.recordOutcome === "answered" ? "wt_answered_hangup" : "wt_failed")

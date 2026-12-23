@@ -269,6 +269,8 @@ describe("single-leg transfer hangup settles the A leg (call-end source pin)", (
     // returns true only for the first terminal event on a live marker.
     expect(blk).toContain('wt.kind !== "bridge" || !wt.aLegCallControlId');
     expect(blk).toContain('"voice_end_single_leg_transfer"');
+    expect(blk).toContain('"voice_clear_single_leg_transfer"');
+    expect(blk).toContain("p_attempt_id: wt.transferAttemptId ?? null");
     expect(blk).toContain("if (ended !== true) return;");
     // Normal-hangup settlement write plus finalize, with the
     // never-answered skip and the no-media one-sided finalize.
@@ -285,7 +287,8 @@ describe("single-leg transfer hangup settles the A leg (call-end source pin)", (
     const handler = callEndSrc.indexOf("async function handleWarmTransferLifecycle");
     expect(handler).toBeGreaterThan(-1);
     const blk = callEndSrc.slice(handler, handler + 9000);
-    const settle = blk.indexOf("await settleSingleLegTransferALeg(deps, wt);");
+    const settle = blk.indexOf("await settleSingleLegTransferALeg(");
+    expect(blk).toContain("singleLegTransferHangupAction({");
     expect(settle).toBeGreaterThan(blk.indexOf("sendWarmTransferNotifications"));
     expect(settle).toBeGreaterThan(blk.indexOf("logForwardedCallOutcome"));
     expect(settle).toBeGreaterThan(blk.indexOf("meterForwardedCallSeconds"));

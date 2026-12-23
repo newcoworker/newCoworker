@@ -735,6 +735,89 @@ describe("finished warm-call reservations settle", () => {
     expect(await stateOf(db, callControlId)).toBe("pending_answer");
   });
 
+  it("attempt-scoped marker: late stamp never revives, failed retry never clears live", async () => {
+    const callControlId = await reserve(db, businessId, periodStart, "single-leg-attempts");
+    await markAnswered(db, callControlId);
+    const attemptA = randomUUID();
+    const attemptB = randomUUID();
+    // Pre-stamp attempt A, its leg hangs up and ends the marker, then
+    // the late post-success confirm for A must not revive it.
+    const { data: recA } = await db.rpc("voice_record_single_leg_transfer", {
+      p_call_control_id: callControlId,
+      p_attempt_id: attemptA
+    });
+    expect(recA).toBe(true);
+    const { data: endA } = await db.rpc("voice_end_single_leg_transfer", {
+      p_call_control_id: callControlId,
+      p_attempt_id: attemptA
+    });
+    expect(endA).toBe(true);
+    const { data: lateA } = await db.rpc("voice_record_single_leg_transfer", {
+      p_call_control_id: callControlId,
+      p_attempt_id: attemptA
+    });
+    expect(lateA).toBe(false);
+    expect((await markerOf(db, callControlId)).endedAt).not.toBeNull();
+
+    // A new attempt B stamps fresh over the ended marker. A failed
+    // retry attempt C neither overwrites nor clears B's live marker,
+    // and B's failed-leg clear removes only B.
+    const { data: recB } = await db.rpc("voice_record_single_leg_transfer", {
+      p_call_control_id: callControlId,
+      p_attempt_id: attemptB
+    });
+    expect(recB).toBe(true);
+    const attemptC = randomUUID();
+    const { data: recC } = await db.rpc("voice_record_single_leg_transfer", {
+      p_call_control_id: callControlId,
+      p_attempt_id: attemptC
+    });
+    expect(recC).toBe(false);
+    const { data: clearC } = await db.rpc("voice_clear_single_leg_transfer", {
+      p_call_control_id: callControlId,
+      p_attempt_id: attemptC
+    });
+    expect(clearC).toBe(false);
+    expect((await markerOf(db, callControlId)).at).not.toBeNull();
+    const { data: endC } = await db.rpc("voice_end_single_leg_transfer", {
+      p_call_control_id: callControlId,
+      p_attempt_id: attemptC
+    });
+    expect(endC).toBe(false);
+    const { data: clearB } = await db.rpc("voice_clear_single_leg_transfer", {
+      p_call_control_id: callControlId,
+      p_attempt_id: attemptB
+    });
+    expect(clearB).toBe(true);
+    expect(await markerOf(db, callControlId)).toEqual({ at: null, endedAt: null });
+    expect(await stateOf(db, callControlId)).toBe("active");
+  });
+
+  it("done handoff does not settle a later live single-leg transfer", async () => {
+    const callControlId = await reserve(db, businessId, periodStart, "done-plus-marker");
+    await markAnswered(db, callControlId);
+    await seedHandoff(db, businessId, callControlId, "done", "+15555550111");
+    const mediaEndedAt = new Date(Date.now() - 10 * 60 * 1000);
+    await seedEndedMedia(db, businessId, callControlId, mediaEndedAt);
+    await seedMarker(db, callControlId, mediaEndedAt);
+
+    const body = await sweep(db);
+    expect(body.ids).not.toContain(callControlId);
+    expect(await stateOf(db, callControlId)).toBe("active");
+
+    // Past the 4-hour backstop the done arm settles again.
+    const abandonedAt = new Date(Date.now() - 5 * 60 * 60 * 1000);
+    await seedMarker(db, callControlId, abandonedAt);
+    const { error: ageMediaErr } = await db
+      .from("voice_active_sessions")
+      .update({ ended_at: abandonedAt.toISOString() })
+      .eq("call_control_id", callControlId);
+    if (ageMediaErr) throw new Error(`age media: ${ageMediaErr.message}`);
+    const aged = await sweep(db);
+    expect(aged.ids).toContain(callControlId);
+    expect(await stateOf(db, callControlId)).toBe("settled");
+  });
+
   it("settles an abandoned single-leg transfer past the 4-hour backstop", async () => {
     // Lost wt hangup webhook: marker never ended, media ended 5 hours ago.
     const callControlId = await reserve(db, businessId, periodStart, "single-leg-abandoned");
