@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
 import {
   OWNER_NOTIFY_FALLBACK_TASK_TYPE,
@@ -197,6 +198,54 @@ describe("sendOwnerNotifyFallback", () => {
   // The monthly-cap reason (Nov 6 2026 hard-stop): an AiFlow owner text the
   // cap refused goes out by email with this reason, so the notifications
   // leg can force-enable the email channel and stamp the cap explanation.
+  it("dedupes on a caller key instead of run+step, and stamps it for the lookup", async () => {
+    const { db, calls } = makeDb([NO_PRIOR]);
+    const fetchFn = okFetch();
+    const result = await sendOwnerNotifyFallback(
+      db,
+      baseInput(fetchFn, { dedupeKey: "aiflow-reminder-nophone:run-1" })
+    );
+    expect(result).toBe("sent");
+    const eqArgs = calls.filter((c) => c.name === "eq").map((c) => c.args);
+    expect(eqArgs).toContainEqual(["payload->>dedupeKey", "aiflow-reminder-nophone:run-1"]);
+    expect(eqArgs).not.toContainEqual(["payload->>runId", RUN]);
+    expect(eqArgs).not.toContainEqual(["payload->>stepIndex", "3"]);
+    const body = JSON.parse(
+      (fetchFn as unknown as ReturnType<typeof vi.fn>).mock.calls[0][1].body as string
+    );
+    expect(body.record.log_payload.dedupe_key).toBe("aiflow-reminder-nophone:run-1");
+    // A delivered row under the caller key suppresses the re-send,
+    // whichever step index the retry fires from.
+    const again = makeDb([{ data: [{ id: "n1" }], error: null }]);
+    const fetchAgain = okFetch();
+    expect(
+      await sendOwnerNotifyFallback(
+        again.db,
+        baseInput(fetchAgain, { dedupeKey: "aiflow-reminder-nophone:run-1", stepIndex: 7 })
+      )
+    ).toBe("already_sent");
+    expect(fetchAgain).not.toHaveBeenCalled();
+  });
+
+  it("without a caller key, dedupe stays run+step and no dedupe_key is stamped", async () => {
+    const { db, calls } = makeDb([NO_PRIOR]);
+    const fetchFn = okFetch();
+    await sendOwnerNotifyFallback(db, baseInput(fetchFn));
+    const eqArgs = calls.filter((c) => c.name === "eq").map((c) => c.args);
+    expect(eqArgs).toContainEqual(["payload->>runId", RUN]);
+    expect(eqArgs).toContainEqual(["payload->>stepIndex", "3"]);
+    const body = JSON.parse(
+      (fetchFn as unknown as ReturnType<typeof vi.fn>).mock.calls[0][1].body as string
+    );
+    expect("dedupe_key" in body.record.log_payload).toBe(false);
+  });
+
+  it("notifications stamps dedupeKey back onto the delivered row payload", () => {
+    const notifications = readFileSync("supabase/functions/notifications/index.ts", "utf8");
+    expect(notifications).toContain("record.log_payload?.dedupe_key");
+    expect(notifications).toContain("dedupeKey: String(record.log_payload.dedupe_key)");
+  });
+
   it("passes the monthly_sms_limit reason through in the payload", async () => {
     const { db } = makeDb([NO_PRIOR]);
     const fetchFn = okFetch();

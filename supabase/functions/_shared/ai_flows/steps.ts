@@ -20,6 +20,7 @@ import {
   type PhoneCountry
 } from "./engine.ts";
 import { normalizeMarkerValue } from "./page_markers.ts";
+import type { ReminderPhoneSource } from "./reminder_phone_fallback.ts";
 import { triggeringMessageText } from "./referral_identity.ts";
 import { branchChoiceVar, chooseBranchArm } from "./branching.ts";
 import { isHomeLightContactDetailRead } from "./homelight_contact_retry.ts";
@@ -563,8 +564,9 @@ export type StepAction =
       /**
        * When true, the worker signs `scope.vars.screenshot_path` and sends
        * that URL as MMS next to `mediaUrl` (if any). Omitted unless the step
-       * asked for it, so a plain text plan stays unchanged. Skip plans omit
-       * it too: there is no send to attach to.
+       * asked for it, so a plain text plan stays unchanged. The
+       * no-recipient skip carries it as well, for the reminder phone
+       * fallback rewrite into a send.
        */
       attachScreenshot?: boolean;
       /**
@@ -574,6 +576,24 @@ export type StepAction =
        * failing the run, a lead-data gap is not a flow-config bug.
        */
       skipReason?: string;
+      /**
+       * Set by the worker (never the planner) when a calendar
+       * event_start reminder's missing recipient was resolved from a
+       * saved contact / lead record (NCPO-134). The worker runs the
+       * full lead-send protections on the resolved number, including
+       * do-not-contact on reminderPhoneEmail, and records the source
+       * in the step result.
+       */
+      reminderPhoneSource?: ReminderPhoneSource;
+      /** Invitee email paired with a reminderPhoneSource resolution. */
+      reminderPhoneEmail?: string;
+      /**
+       * Emails on the matching lead rows (lead_record source only):
+       * each one is do-not-contact checked before the send, since a
+       * website-tied lead can belong to a different email than the
+       * invitee.
+       */
+      reminderPhoneLeadEmails?: string[];
     }
   | {
       /**
@@ -592,6 +612,17 @@ export type StepAction =
       body: string;
       /** Templated recipient resolved to nothing usable → skip, not fail. */
       skipReason?: string;
+      /** Worker-set reminder phone fallback source; see send_sms. */
+      reminderPhoneSource?: ReminderPhoneSource;
+      /** Invitee email paired with a reminderPhoneSource resolution. */
+      reminderPhoneEmail?: string;
+      /**
+       * Emails on the matching lead rows (lead_record source only):
+       * each one is do-not-contact checked before the send, since a
+       * website-tied lead can belong to a different email than the
+       * invitee.
+       */
+      reminderPhoneLeadEmails?: string[];
     }
   | {
       /**
@@ -1548,8 +1579,9 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
         const candidate = typeof rawMedia === "string" ? rawMedia.trim() : "";
         if (/^https?:\/\//i.test(candidate)) mediaUrl = candidate;
       }
-      // One flag for every real send. Skip plans below omit it on purpose:
-      // there is no message to attach the image to.
+      // One flag for every real send. The no-recipient skip below
+      // carries it too: the reminder phone fallback may rewrite that
+      // skip into a send, which must attach exactly like a normal one.
       const shot =
         step.attachScreenshot === true ? { attachScreenshot: true as const } : {};
       let quiet: SendSmsQuietPlan | undefined;
@@ -1715,9 +1747,25 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
       const emptyish = isEmptyishRecipient(toRaw);
       if (emptyish) {
         if (fromTemplateVar) {
+          // Carry every field a normal send would: the worker may
+          // rewrite this skip into a real send when the reminder
+          // phone fallback resolves a number, and that send must
+          // still honor quiet hours, media, and the screenshot flag.
+          // A skip that stays a skip ignores them, and test-mode
+          // simulation reports the skip unchanged.
           return {
             ok: true,
-            action: { kind: "send_sms", to: "", body, skipReason: "no_recipient_phone" }
+            action: {
+              kind: "send_sms",
+              to: "",
+              body,
+              // ownerFacing stays off: the fallback never rewrites an
+              // owner-facing step, so the flag has no send to ride.
+              ...(quiet ? { quiet } : {}),
+              ...(mediaUrl ? { mediaUrl } : {}),
+              ...shot,
+              skipReason: "no_recipient_phone"
+            }
           };
         }
         return { ok: false, error: "send_sms: recipient is empty after templating" };

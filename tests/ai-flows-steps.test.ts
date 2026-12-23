@@ -1327,7 +1327,7 @@ describe("planStep: send_sms", () => {
       }
     });
   });
-  it("carries attachScreenshot only on a real send", () => {
+  it("carries attachScreenshot on a real send and on the no-recipient skip (fallback rewrite)", () => {
     const withShot = planStep(
       { ...step, attachScreenshot: true },
       { vars: { seller_phone: "+15555550123" }, trigger: { from: "+15551112222" } }
@@ -1342,9 +1342,13 @@ describe("planStep: send_sms", () => {
     expect(skipped.ok && skipped.action.kind === "send_sms" && skipped.action.skipReason).toBe(
       "no_recipient_phone"
     );
+    // The no-recipient skip carries it too: the reminder phone
+    // fallback may rewrite that skip into a send, which must attach
+    // exactly like the normal send. A skip that stays a skip never
+    // reaches the attach path.
     expect(
-      skipped.ok && skipped.action.kind === "send_sms" && "attachScreenshot" in skipped.action
-    ).toBe(false);
+      skipped.ok && skipped.action.kind === "send_sms" && skipped.action.attachScreenshot
+    ).toBe(true);
   });
   it("carries ownerFacing only on a real send, and never by default", () => {
     // Footer scope, inverted: the worker skips the footer only for a

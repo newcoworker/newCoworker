@@ -695,6 +695,11 @@ serve(async (req: Request) => {
       ? {
           runId: String(record.log_payload?.run_id ?? ""),
           stepIndex: String(record.log_payload?.step_index ?? ""),
+          // Caller-keyed dedupe (payload->>dedupeKey) when the sender
+          // supplied one; absent keeps the run+step identity alone.
+          ...(record.log_payload?.dedupe_key
+            ? { dedupeKey: String(record.log_payload.dedupe_key) }
+            : {}),
           fallbackReason
         }
       : {})
