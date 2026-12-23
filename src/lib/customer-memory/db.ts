@@ -673,6 +673,31 @@ export async function updateCustomerOwnerFields(
 }
 
 /**
+ * Fill a contact's birthday only while it is still empty. The
+ * `birthday IS NULL` predicate makes the write atomic against a
+ * concurrent owner/CSV/booking/tool save: whichever lands first wins
+ * and the loser updates zero rows instead of overwriting. Returns
+ * whether this call wrote the birthday.
+ */
+export async function setCustomerBirthdayIfEmpty(
+  businessId: string,
+  customerE164: string,
+  birthday: string,
+  client?: SupabaseClient
+): Promise<boolean> {
+  const db = client ?? (await createSupabaseServiceClient());
+  const { data, error } = await db
+    .from("contacts")
+    .update({ birthday, updated_at: new Date().toISOString() })
+    .eq("business_id", businessId)
+    .eq("customer_e164", customerE164)
+    .is("birthday", null)
+    .select("customer_e164");
+  if (error) throw new Error(`setCustomerBirthdayIfEmpty: ${error.message}`);
+  return (data ?? []).length > 0;
+}
+
+/**
  * Set a contact's SMS reply mode, creating a minimal contact row when none
  * exists yet. The SMS-thread page offers the toggle for any number with
  * message history, including senders that never got an auto-created profile

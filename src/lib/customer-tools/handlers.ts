@@ -18,12 +18,16 @@
 import {
   getCustomerMemory,
   recordInteractionAndIncrement,
+  setCustomerBirthdayIfEmpty,
   updateCustomerOwnerFields
 } from "@/lib/customer-memory/db";
 import { summarizeCustomerMemoryAndLog } from "@/lib/customer-memory/summarizer";
 import { createSupabaseServiceClient } from "@/lib/supabase/server";
 import { loadContactTimeline } from "../../../supabase/functions/_shared/contact_context";
-import { parseBirthdayInput } from "../../../supabase/functions/_shared/birthday_input";
+import {
+  BIRTHDAY_PLACEHOLDER_YEAR,
+  parseBirthdayInput
+} from "../../../supabase/functions/_shared/birthday_input";
 
 export type CustomerToolResult = {
   ok: boolean;
@@ -310,32 +314,47 @@ export async function setCustomerBirthday(
     await recordInteractionAndIncrement(businessId, phone, channel, {});
     existing = await getCustomerMemory(businessId, phone);
   }
-  const current = existing?.birthday ? existing.birthday.slice(0, 10) : null;
-  if (current) {
-    if (current === parsed.iso) {
-      return {
-        ok: true,
-        data: {
-          updated: false,
-          reason: "birthday_already_set_matches",
-          savedBirthday: current,
-          message: BIRTHDAY_ALREADY_MATCHES_MESSAGE
-        }
-      };
-    }
+  const alreadyOnFile = (current: string): CustomerToolResult => {
+    // A yearless side (placeholder year) agrees on month/day alone:
+    // "March 5" against a stored 1990-03-05 is the same birthday, not
+    // a conflict, and a full date against a stored yearless birthday
+    // is not filled in either (customer channels never overwrite).
+    const yearless =
+      !parsed.hasYear || current.startsWith(`${BIRTHDAY_PLACEHOLDER_YEAR}-`);
+    const matches =
+      current === parsed.iso ||
+      (yearless && current.slice(5) === parsed.iso.slice(5));
     return {
       ok: true,
-      data: {
-        updated: false,
-        reason: "birthday_already_set",
-        savedBirthday: current,
-        message: BIRTHDAY_UNCHANGED_MESSAGE
-      }
+      data: matches
+        ? {
+            updated: false,
+            reason: "birthday_already_set_matches",
+            savedBirthday: current,
+            message: BIRTHDAY_ALREADY_MATCHES_MESSAGE
+          }
+        : {
+            updated: false,
+            reason: "birthday_already_set",
+            savedBirthday: current,
+            message: BIRTHDAY_UNCHANGED_MESSAGE
+          }
     };
+  };
+  const current = existing?.birthday ? existing.birthday.slice(0, 10) : null;
+  if (current) return alreadyOnFile(current);
+  const wrote = await setCustomerBirthdayIfEmpty(
+    businessId,
+    existing?.customer_e164 ?? phone,
+    parsed.iso
+  );
+  if (!wrote) {
+    // Lost the race (or the force-created row never materialized):
+    // re-read so a concurrent save is reported, never overwritten.
+    const reread = await getCustomerMemory(businessId, phone);
+    const winner = reread?.birthday ? reread.birthday.slice(0, 10) : null;
+    if (winner) return alreadyOnFile(winner);
   }
-  await updateCustomerOwnerFields(businessId, existing?.customer_e164 ?? phone, {
-    birthday: parsed.iso
-  });
   return {
     ok: true,
     data: {

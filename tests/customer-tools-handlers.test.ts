@@ -12,6 +12,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 vi.mock("@/lib/customer-memory/db", () => ({
   getCustomerMemory: vi.fn(),
   recordInteractionAndIncrement: vi.fn(),
+  setCustomerBirthdayIfEmpty: vi.fn().mockResolvedValue(true),
   updateCustomerOwnerFields: vi.fn()
 }));
 
@@ -39,6 +40,7 @@ import {
 import {
   getCustomerMemory,
   recordInteractionAndIncrement,
+  setCustomerBirthdayIfEmpty,
   updateCustomerOwnerFields
 } from "@/lib/customer-memory/db";
 import { summarizeCustomerMemoryAndLog } from "@/lib/customer-memory/summarizer";
@@ -312,9 +314,7 @@ describe("setCustomerBirthday", () => {
       ok: true,
       data: { updated: true, birthday: "1600-03-05" }
     });
-    expect(updateCustomerOwnerFields).toHaveBeenCalledWith(BIZ, PHONE, {
-      birthday: "1600-03-05"
-    });
+    expect(setCustomerBirthdayIfEmpty).toHaveBeenCalledWith(BIZ, PHONE, "1600-03-05");
   });
 
   it("force-creates a missing contact like the sibling tools, then saves", async () => {
@@ -327,12 +327,14 @@ describe("setCustomerBirthday", () => {
   });
 
   it("falls back to the texter number when the force-created row does not materialize", async () => {
-    vi.mocked(getCustomerMemory).mockResolvedValueOnce(null).mockResolvedValueOnce(null);
+    vi.mocked(getCustomerMemory)
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce(null);
+    vi.mocked(setCustomerBirthdayIfEmpty).mockResolvedValueOnce(false);
     const result = await setCustomerBirthday(BIZ, PHONE, "1990-03-05", "sms");
     expect(result).toMatchObject({ ok: true, data: { updated: true } });
-    expect(updateCustomerOwnerFields).toHaveBeenCalledWith(BIZ, PHONE, {
-      birthday: "1990-03-05"
-    });
+    expect(setCustomerBirthdayIfEmpty).toHaveBeenCalledWith(BIZ, PHONE, "1990-03-05");
   });
 
   it("never overwrites a different birthday already on file", async () => {
@@ -349,7 +351,7 @@ describe("setCustomerBirthday", () => {
           "corrected, or noted. If the saved birthday is wrong, say a teammate will fix it."
       }
     });
-    expect(updateCustomerOwnerFields).not.toHaveBeenCalled();
+    expect(setCustomerBirthdayIfEmpty).not.toHaveBeenCalled();
   });
 
   it("reports already-on-file when the same birthday is repeated", async () => {
@@ -365,7 +367,7 @@ describe("setCustomerBirthday", () => {
           "it is fine; just do not claim you changed or corrected it."
       }
     });
-    expect(updateCustomerOwnerFields).not.toHaveBeenCalled();
+    expect(setCustomerBirthdayIfEmpty).not.toHaveBeenCalled();
   });
 
   it("refuses an unparsable or future birthday without writing", async () => {
@@ -374,7 +376,7 @@ describe("setCustomerBirthday", () => {
     const future = await setCustomerBirthday(BIZ, PHONE, "2999-01-01", "sms");
     expect(future).toMatchObject({ ok: false, detail: "future_birthday" });
     expect(getCustomerMemory).not.toHaveBeenCalled();
-    expect(updateCustomerOwnerFields).not.toHaveBeenCalled();
+    expect(setCustomerBirthdayIfEmpty).not.toHaveBeenCalled();
   });
 
   it("refuses email-keyed and malformed phones", async () => {
@@ -382,7 +384,7 @@ describe("setCustomerBirthday", () => {
       const result = await setCustomerBirthday(BIZ, phone, "March 5", "sms");
       expect(result).toMatchObject({ ok: false, detail: "invalid_phone" });
     }
-    expect(updateCustomerOwnerFields).not.toHaveBeenCalled();
+    expect(setCustomerBirthdayIfEmpty).not.toHaveBeenCalled();
   });
 
   it("writes against the surviving primary number for an alias-resolved contact", async () => {
@@ -390,8 +392,77 @@ describe("setCustomerBirthday", () => {
       memory({ customer_e164: "+15559998888" })
     );
     await setCustomerBirthday(BIZ, PHONE, "1990-03-05", "sms");
-    expect(updateCustomerOwnerFields).toHaveBeenCalledWith(BIZ, "+15559998888", {
-      birthday: "1990-03-05"
+    expect(setCustomerBirthdayIfEmpty).toHaveBeenCalledWith(
+      BIZ,
+      "+15559998888",
+      "1990-03-05"
+    );
+  });
+
+  it("treats a yearless repeat of a full-year birthday as a match", async () => {
+    vi.mocked(getCustomerMemory).mockResolvedValueOnce(
+      memory({ birthday: "1990-03-05" })
+    );
+    const result = await setCustomerBirthday(BIZ, PHONE, "March 5", "sms");
+    expect(result).toMatchObject({
+      ok: true,
+      data: {
+        updated: false,
+        reason: "birthday_already_set_matches",
+        savedBirthday: "1990-03-05"
+      }
+    });
+    expect(setCustomerBirthdayIfEmpty).not.toHaveBeenCalled();
+  });
+
+  it("treats a full date against a stored yearless birthday as a match, no fill", async () => {
+    vi.mocked(getCustomerMemory).mockResolvedValueOnce(
+      memory({ birthday: "1600-03-05" })
+    );
+    const result = await setCustomerBirthday(BIZ, PHONE, "1990-03-05", "sms");
+    expect(result).toMatchObject({
+      ok: true,
+      data: { updated: false, reason: "birthday_already_set_matches" }
+    });
+    expect(setCustomerBirthdayIfEmpty).not.toHaveBeenCalled();
+  });
+
+  it("yearless input with a different month/day still conflicts", async () => {
+    vi.mocked(getCustomerMemory).mockResolvedValueOnce(
+      memory({ birthday: "1990-06-01" })
+    );
+    const result = await setCustomerBirthday(BIZ, PHONE, "March 5", "sms");
+    expect(result).toMatchObject({
+      ok: true,
+      data: { updated: false, reason: "birthday_already_set" }
+    });
+  });
+
+  it("reports a concurrent save instead of overwriting it", async () => {
+    vi.mocked(getCustomerMemory)
+      .mockResolvedValueOnce(memory())
+      .mockResolvedValueOnce(memory({ birthday: "1985-06-01" }));
+    vi.mocked(setCustomerBirthdayIfEmpty).mockResolvedValueOnce(false);
+    const result = await setCustomerBirthday(BIZ, PHONE, "March 5", "sms");
+    expect(result).toMatchObject({
+      ok: true,
+      data: {
+        updated: false,
+        reason: "birthday_already_set",
+        savedBirthday: "1985-06-01"
+      }
+    });
+  });
+
+  it("reports a concurrent same-month/day save as a match", async () => {
+    vi.mocked(getCustomerMemory)
+      .mockResolvedValueOnce(memory())
+      .mockResolvedValueOnce(memory({ birthday: "1990-03-05" }));
+    vi.mocked(setCustomerBirthdayIfEmpty).mockResolvedValueOnce(false);
+    const result = await setCustomerBirthday(BIZ, PHONE, "March 5", "sms");
+    expect(result).toMatchObject({
+      ok: true,
+      data: { updated: false, reason: "birthday_already_set_matches" }
     });
   });
 });

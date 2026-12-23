@@ -16,6 +16,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 vi.mock("@/lib/customer-memory/db", () => ({
   getCustomerMemory: vi.fn(),
   updateCustomerOwnerFields: vi.fn(),
+  setCustomerBirthdayIfEmpty: vi.fn().mockResolvedValue(true),
   recordInteractionAndIncrement: vi.fn()
 }));
 
@@ -41,6 +42,7 @@ import { POST as setBirthdayPOST } from "@/app/api/voice/tools/customer-set-birt
 import {
   getCustomerMemory,
   recordInteractionAndIncrement,
+  setCustomerBirthdayIfEmpty,
   updateCustomerOwnerFields
 } from "@/lib/customer-memory/db";
 import { verifyGatewayTokenForBusiness } from "@/lib/rowboat/gateway-token";
@@ -614,9 +616,7 @@ describe("POST /api/voice/tools/customer-set-birthday", () => {
     expect(body).toMatchObject({ ok: true, data: { updated: true, birthday: "1600-03-05" } });
     // The other number was never read or written.
     expect(getCustomerMemory).toHaveBeenCalledWith(BIZ, PHONE);
-    expect(updateCustomerOwnerFields).toHaveBeenCalledWith(BIZ, PHONE, {
-      birthday: "1600-03-05"
-    });
+    expect(setCustomerBirthdayIfEmpty).toHaveBeenCalledWith(BIZ, PHONE, "1600-03-05");
     expect(vi.mocked(isAgentToolEnabled)).toHaveBeenCalledWith(
       BIZ,
       "voice",
@@ -634,7 +634,7 @@ describe("POST /api/voice/tools/customer-set-birthday", () => {
       })
     );
     expect(await res.json()).toEqual({ ok: false, detail: "tool_disabled" });
-    expect(updateCustomerOwnerFields).not.toHaveBeenCalled();
+    expect(setCustomerBirthdayIfEmpty).not.toHaveBeenCalled();
   });
 
   it("400s without a usable caller number", async () => {
@@ -646,6 +646,6 @@ describe("POST /api/voice/tools/customer-set-birthday", () => {
       })
     );
     expect(res.status).toBe(400);
-    expect(updateCustomerOwnerFields).not.toHaveBeenCalled();
+    expect(setCustomerBirthdayIfEmpty).not.toHaveBeenCalled();
   });
 });
