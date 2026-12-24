@@ -412,15 +412,19 @@ export function capForEachList(hrefs) {
  *      ignored: they are as likely to be list positions as deal ids, and a
  *      position-keyed identity would skip the wrong deal after a reorder;
  *   3. a non-contact link nested in the row container (the deal page);
- *      Both 2 and 3 ALWAYS carry the text identity from 4 as a suffix,
- *      never gated on uniqueness in the current snapshot: whether a strong
- *      id or link is unique depends on which sibling rows the filter kept
- *      this pass, so a uniqueness gate flips a processed row between
- *      id:/link: and text: when a sibling leaves or joins the filtered
- *      set, the stored hash stops matching, and the deal is updated again
- *      (Bugbot on #2577). The always-on suffix also keeps a generic shared
- *      value (an agent id or profile link on every row) from collapsing
- *      distinct rows into one identity, because their text differs;
+ *      For 2 and 3, uniqueness is judged against the FULL unfiltered DOM
+ *      snapshot, never the filtered rows this pass acts on: whether a
+ *      strong id or link is unique among the FILTERED set depends on
+ *      which sibling rows the name/marker/skip filters kept, so gating on
+ *      that flips a processed row between id:/link: and text: when a
+ *      sibling leaves or joins the filtered set, the stored hash stops
+ *      matching, and the deal is updated again (Bugbot on #2577). A value
+ *      unique in the whole DOM stands alone, so arbitrary wording changes
+ *      outside the volatile fragments cannot resurrect a processed row
+ *      either (the always-on text suffix did exactly that). Only a value
+ *      shared by 2+ DOM rows (a generic agent id or profile link on every
+ *      row) carries the text identity from 4 as a suffix, which keeps
+ *      distinct rows from collapsing into one identity;
  *   4. normalized row text plus normalized container text, with volatile
  *      fragments stripped (due dates, "awaiting update" badges, relative
  *      day counts): posting the update changes exactly those fragments, so
@@ -474,13 +478,49 @@ const FOREACH_ROTATING_PARAM_WORDS = new Set([
 ]);
 
 /**
+ * Known lowercase compound credential params, matched EXACTLY against the
+ * separator-stripped lowercase name. Whole-word matching alone misses
+ * these: sessionid, jsessionid, and authtoken contain no snake/kebab/camel
+ * boundary to split on, so they survived normalization and a rotating
+ * value resurrected a processed row (Bugbot on #2577). Exact match only,
+ * never substring: assigned, author, and signal stay intact.
+ */
+const FOREACH_ROTATING_PARAM_COMPOUNDS = new Set([
+  "sessionid",
+  "jsessionid",
+  "phpsessid",
+  "aspsessionid",
+  "sessionkey",
+  "authtoken",
+  "accesstoken",
+  "idtoken",
+  "refreshtoken",
+  "bearertoken",
+  "csrftoken",
+  "xsrftoken",
+  "authkey",
+  "apikey",
+  "xapikey",
+  "secretkey",
+  "clientsecret",
+  "privatekey",
+  "signingkey",
+  "xamzsignature",
+  "xamzcredential",
+  "xamzsecuritytoken"
+]);
+
+/**
  * Is this query param a rotating credential? Matched on whole words only
- * (snake/kebab/camel boundaries), never substrings: a substring test strips
- * stable params like assigned, author, or signal, and distinct rows that
- * differ only in one of those collapse into a single identity (Bugbot on
- * #2577). authToken, session_id, x-amz-signature, and expires_at still go.
+ * (snake/kebab/camel boundaries) or as an exact known lowercase compound,
+ * never substrings: a substring test strips stable params like assigned,
+ * author, or signal, and distinct rows that differ only in one of those
+ * collapse into a single identity (Bugbot on #2577). authToken,
+ * session_id, sessionid, x-amz-signature, and expires_at still go.
  */
 function isRotatingForEachParam(name) {
+  const compact = String(name).toLowerCase().replace(/[^a-z0-9]/g, "");
+  if (FOREACH_ROTATING_PARAM_COMPOUNDS.has(compact)) return true;
   const words = String(name)
     .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
     .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
@@ -519,8 +559,10 @@ export function hashForEachIdentity(identity) {
 /**
  * Assign each snapshot row its identity string (see the block comment
  * above). Rows are the raw parts the snapshot evaluate collects:
- * { text, href, linkHref, idAttr, containerText }. Pure and exported so
- * the collision rules are pinned by unit tests without a browser.
+ * { text, href, linkHref, idAttr, containerText }. `unfilteredRows` is
+ * the full DOM snapshot before name/marker/skip filtering; strong-id and
+ * nested-link uniqueness is judged against it. Pure and exported so the
+ * collision rules are pinned by unit tests without a browser.
  */
 function isStrongForEachIdAttr(idAttr) {
   const value = String(idAttr ?? "").slice(String(idAttr ?? "").indexOf("=") + 1);
@@ -531,7 +573,26 @@ function isStrongForEachIdAttr(idAttr) {
   );
 }
 
-export function assignForEachIdentities(rows) {
+export function assignForEachIdentities(rows, unfilteredRows = rows) {
+  // Uniqueness counts come from the FULL unfiltered DOM snapshot, never
+  // from `rows` (the filtered set this pass acts on): a sibling the
+  // name/marker/skip filters dropped this pass is still in the DOM, so
+  // its presence must keep a shared id/link suffixed, and its absence
+  // from the filtered set must not flip the identity form between passes
+  // (see the block comment above). A value unique in the whole DOM needs
+  // no text suffix, which is what makes the identity survive arbitrary
+  // wording changes when the update posts.
+  const idCounts = new Map();
+  const linkCounts = new Map();
+  for (const row of unfilteredRows) {
+    if (row.idAttr && isStrongForEachIdAttr(row.idAttr)) {
+      idCounts.set(row.idAttr, (idCounts.get(row.idAttr) ?? 0) + 1);
+    }
+    if (row.linkHref) {
+      const link = normalizeForEachHref(row.linkHref);
+      linkCounts.set(link, (linkCounts.get(link) ?? 0) + 1);
+    }
+  }
   return rows.map((row) => {
     if (row.href) return `href:${normalizeForEachHref(row.href)}`;
     const textKey = normalizeForEachRowText(row.text).slice(0, 160);
@@ -540,15 +601,15 @@ export function assignForEachIdentities(rows) {
       containerKey && containerKey !== textKey
         ? `text:${textKey}|${containerKey}`
         : `text:${textKey}`;
-    // The text suffix is unconditional (see the block comment above): a
-    // strong id or nested link that is unique in THIS pass's filtered set
-    // may be shared in the next, and gating on that cardinality flips the
-    // identity form between passes and defeats the processed skip.
     if (row.idAttr && isStrongForEachIdAttr(row.idAttr)) {
-      return `id:${row.idAttr}|${textIdentity}`;
+      return (idCounts.get(row.idAttr) ?? 0) > 1
+        ? `id:${row.idAttr}|${textIdentity}`
+        : `id:${row.idAttr}`;
     }
     const link = row.linkHref ? normalizeForEachHref(row.linkHref) : null;
-    if (link) return `link:${link}|${textIdentity}`;
+    if (link) {
+      return (linkCounts.get(link) ?? 0) > 1 ? `link:${link}|${textIdentity}` : `link:${link}`;
+    }
     return textIdentity;
   });
 }
@@ -979,30 +1040,36 @@ async function performForEachRowInPlace(page, forEachLink, row, actions, opts = 
   let opened = false;
   try {
     opened = await page.evaluate(
-      ({ sel, key, identityHash, uniqueKey }) => {
+      ({ sel, key, identityHash }) => {
         const norm = (s) => (s || "").trim().toLowerCase().replace(/\s+/g, " ");
         const rows = [...document.querySelectorAll(sel)];
         // Prefer the identity stamp the snapshot left on this exact element:
         // two rows can share a label, and a text search would open whichever
         // same-label row comes first. The text fallback is only for a list
-        // that re-rendered and dropped the stamp, and only when the key was
-        // unique in the snapshot; with a duplicated key and no stamp, failing
-        // this row beats opening (and updating) the wrong deal. The caller
-        // also disables the fallback entirely while a skip list is active:
-        // processed rows were filtered out of the snapshot, so an owed row's
-        // key looks unique there while the DOM still holds the processed
-        // same-label row (unmarked after a reload), and the fallback would
-        // reopen that processed deal (Bugbot on #2577). Failing the row is
-        // safe: the next pass re-snapshots and re-stamps it.
-        const rowEl =
-          rows.find(
-            (el) => !el.dataset.ncForEachDone && el.dataset.ncForEachId === identityHash
-          ) ||
-          (uniqueKey
-            ? rows.find(
-                (el) => !el.dataset.ncForEachDone && norm(el.textContent).includes(key)
-              )
-            : undefined);
+        // that re-rendered and dropped the stamp, and it is safe only when
+        // the key matches exactly ONE row in the live DOM, counting every
+        // row the selector finds: already-processed rows (done-marked this
+        // pass, or unmarked again after a reload while a skip list is
+        // active) and rows the filters excluded all count, so a processed
+        // same-label deal in the DOM makes the key ambiguous and blocks
+        // the fallback instead of being reopened (Bugbot on #2577).
+        // Judging uniqueness in the live DOM, not the snapshot, is also
+        // what lets a uniquely-labelled owed row still open on a
+        // continuation pass after saving row 1 re-rendered the list and
+        // dropped every stamp. With an ambiguous key and no stamp, failing
+        // this row beats opening the wrong deal; the failure is reported
+        // as unstamped so the worker retries on a fresh pass that
+        // re-snapshots and re-stamps it.
+        const stamped = rows.find(
+          (el) => !el.dataset.ncForEachDone && el.dataset.ncForEachId === identityHash
+        );
+        let rowEl = stamped;
+        if (!rowEl && key) {
+          const matches = rows.filter((el) => norm(el.textContent).includes(key));
+          if (matches.length === 1 && !matches[0].dataset.ncForEachDone) {
+            rowEl = matches[0];
+          }
+        }
         if (!rowEl) return false;
         rowEl.dataset.ncForEachDone = "1";
         const controls = [...rowEl.querySelectorAll("button, a, [role=button]")];
@@ -1013,8 +1080,7 @@ async function performForEachRowInPlace(page, forEachLink, row, actions, opts = 
       {
         sel: forEachLink,
         key: row.key,
-        identityHash: row.identityHash ?? "",
-        uniqueKey: row.uniqueKey === true && opts.allowTextFallback !== false
+        identityHash: row.identityHash ?? ""
       }
     );
   } catch (e) {
@@ -1024,8 +1090,14 @@ async function performForEachRowInPlace(page, forEachLink, row, actions, opts = 
     };
   }
   if (!opened) {
+    // No stamp and no safe text match: the row may still be owed (a
+    // re-render dropped its stamp and its label is ambiguous in the live
+    // DOM), so flag it unstamped. The worker retries those on a fresh
+    // pass that re-snapshots and re-stamps, instead of closing the sweep
+    // as drained with the row silently left behind (Bugbot on #2577).
     return {
       completed: 0,
+      unstamped: true,
       error: `forEachLink "${forEachLink}": row "${row.text.slice(0, 80)}" is no longer listed`
     };
   }
@@ -1140,6 +1212,7 @@ export async function performForEach(page, forEachLink, actions, matchNames, lis
         notes: [],
         skipped: 0,
         processedIdentities: [],
+        unstamped: 0,
         errors: [`forEach setup actions failed: ${setup.error}`.slice(0, 200)],
         ...(setupCaptures.length ? { captures: setupCaptures } : {})
       };
@@ -1198,9 +1271,11 @@ export async function performForEach(page, forEachLink, actions, matchNames, lis
           }
           // A stable id, when the portal puts one on the row: data-*-id style
           // attributes or an element id with a digit in it (a bare word id is
-          // usually a shared hook, not a deal). Strength and the always-on
-          // text disambiguator are judged in Node (assignForEachIdentities);
-          // a repeated value still identifies its row via that suffix.
+          // usually a shared hook, not a deal). Strength and the
+          // shared-value text disambiguator are judged in Node
+          // (assignForEachIdentities); a value repeated in the full DOM
+          // still identifies its row via that suffix, a DOM-unique value
+          // stands alone.
           let idAttr = null;
           for (const node of [el, container]) {
             for (const attr of [
@@ -1258,6 +1333,7 @@ export async function performForEach(page, forEachLink, actions, matchNames, lis
       notes: [],
       skipped: 0,
       processedIdentities: [],
+      unstamped: 0,
       errors: [`forEachLink "${forEachLink}": ${String(e?.message ?? e)}`.slice(0, 200)],
       ...(setupCaptures.length ? { captures: setupCaptures } : {})
     };
@@ -1295,13 +1371,14 @@ export async function performForEach(page, forEachLink, actions, matchNames, lis
     if (!row.href && !row.key) return false;
     return true;
   });
-  const identities = assignForEachIdentities(rows);
-  const keyCounts = new Map();
-  for (const row of rows) keyCounts.set(row.key, (keyCounts.get(row.key) ?? 0) + 1);
+  // Identity uniqueness is judged against the full unfiltered snapshot:
+  // rows the name/marker filters dropped are still in the DOM, and a
+  // shared id/link must stay suffixed whether or not its sibling passed
+  // this pass's filters.
+  const identities = assignForEachIdentities(rows, snapshot);
   rows = rows.map((row, i) => ({
     ...row,
-    identityHash: hashForEachIdentity(identities[i]),
-    uniqueKey: keyCounts.get(row.key) === 1
+    identityHash: hashForEachIdentity(identities[i])
   }));
   // Exact-duplicate identities are one deal rendered twice (or two rows with
   // nothing distinguishing them): act once, as the old href/key dedupe did.
@@ -1362,13 +1439,20 @@ export async function performForEach(page, forEachLink, actions, matchNames, lis
   }
   const captures = [...setupCaptures];
   const processedIdentities = [];
+  // In-place rows that could not be opened because a re-render dropped
+  // their identity stamp and their label was ambiguous in the live DOM.
+  // Reported separately from plain failures: these are retryable on a
+  // fresh pass (re-snapshot, re-stamp), and the worker must not close
+  // the sweep as drained while they are still owed.
+  let unstamped = 0;
   // Stamp each in-place row element with its identity hash so the in-place
   // loop opens THIS row, not the first same-label row. Verified against the
   // snapshot text at the same DOM index: if the list re-rendered between
   // snapshot and stamp, the element there is a different row and stamping it
   // would open the wrong deal, so a mismatch leaves it unstamped and the
-  // unique-key text fallback decides. Best effort: a stamp failure degrades
-  // to that fallback, never fails the sweep.
+  // live-DOM-unique text fallback decides. Best effort: a stamp failure
+  // degrades to that fallback (or an unstamped retry), never fails the
+  // sweep outright.
   const inPlaceRows = rows.filter((row) => !row.href);
   if (inPlaceRows.length > 0) {
     try {
@@ -1418,14 +1502,12 @@ export async function performForEach(page, forEachLink, actions, matchNames, lis
       }
       continue;
     }
-    const inPlace = await performForEachRowInPlace(page, forEachLink, row, actions, {
-      ...actionOpts,
-      allowTextFallback: skipSet.size === 0
-    });
+    const inPlace = await performForEachRowInPlace(page, forEachLink, row, actions, actionOpts);
     if (Array.isArray(inPlace.captures)) captures.push(...inPlace.captures);
     actionsCompleted += inPlace.completed;
     if (inPlace.error) {
       failed++;
+      if (inPlace.unstamped) unstamped++;
       errors.push(inPlace.error.slice(0, 200));
     } else {
       succeeded++;
@@ -1442,6 +1524,7 @@ export async function performForEach(page, forEachLink, actions, matchNames, lis
     notes,
     skipped,
     processedIdentities,
+    unstamped,
     errors: errors.slice(0, 20),
     ...(captures.length ? { captures } : {})
   };

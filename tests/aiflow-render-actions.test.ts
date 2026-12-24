@@ -1275,7 +1275,7 @@ describe("forEachLink row identity", () => {
     expect(a).toBe(b);
   });
 
-  it("prefers a strong id attribute with a text suffix, and ignores a repeated generic one", () => {
+  it("prefers a DOM-unique strong id attribute alone, and ignores a repeated generic one", () => {
     const [a, b] = assignForEachIdentities([
       row({ idAttr: "data-deal-id=9f2c1a4e-1111-4222-8333-444455556666" }),
       row({
@@ -1284,12 +1284,10 @@ describe("forEachLink row identity", () => {
         idAttr: "data-deal-id=9f2c1a4e-7777-4888-8999-aaaabbbbcccc"
       })
     ]);
-    expect(a).toBe(
-      "id:data-deal-id=9f2c1a4e-1111-4222-8333-444455556666|text:jane doe|jane doe 12 oak st"
-    );
-    expect(b).toBe(
-      "id:data-deal-id=9f2c1a4e-7777-4888-8999-aaaabbbbcccc|text:john smith|john smith 4 elm st"
-    );
+    // Each id is unique in the DOM snapshot, so it stands alone: no text
+    // suffix for arbitrary wording changes to break (Bugbot on #2577).
+    expect(a).toBe("id:data-deal-id=9f2c1a4e-1111-4222-8333-444455556666");
+    expect(b).toBe("id:data-deal-id=9f2c1a4e-7777-4888-8999-aaaabbbbcccc");
 
     const [c, d] = assignForEachIdentities([
       row({ idAttr: "data-perf=today-row-1" }),
@@ -1316,11 +1314,11 @@ describe("forEachLink row identity", () => {
     expect(e).not.toBe(f);
   });
 
-  it("uses a nested deal link with a text suffix, so a shared profile link cannot collapse rows", () => {
+  it("uses a DOM-unique nested deal link alone, and suffixes a shared profile link", () => {
     const [a] = assignForEachIdentities([
       row({ linkHref: "https://portal/deals/101?token=abc" })
     ]);
-    expect(a).toBe("link:https://portal/deals/101|text:jane doe|jane doe 12 oak st");
+    expect(a).toBe("link:https://portal/deals/101");
 
     const [b, c] = assignForEachIdentities([
       row({ linkHref: "https://portal/agents/amy" }),
@@ -1338,32 +1336,63 @@ describe("forEachLink row identity", () => {
     // Bugbot on #2577: gating id/link identity on uniqueness in the current
     // filtered set flipped a processed row between id:/link: and text: when
     // a sibling row left (or joined) the filter, so the stored processed
-    // hash stopped matching and the deal was updated again. The identity
-    // must not depend on which other rows are in the snapshot.
+    // hash stopped matching and the deal was updated again. Uniqueness is
+    // judged against the full unfiltered DOM snapshot instead: the sibling
+    // is still in the DOM when the filters drop it, so the shared value
+    // stays suffixed and the identity is identical either way.
     const strongId = "data-deal-id=9f2c1a4e-1111-4222-8333-444455556666";
-    const alone = assignForEachIdentities([row({ idAttr: strongId })])[0];
-    const [sharedFirst] = assignForEachIdentities([
+    const idDom = [
       row({ idAttr: strongId }),
       row({
         text: "John Smith",
         containerText: "John Smith 4 Elm St",
         idAttr: strongId
       })
-    ]);
-    expect(sharedFirst).toBe(alone);
+    ];
+    const [idBothFiltered] = assignForEachIdentities(idDom, idDom);
+    const [idSiblingFilteredOut] = assignForEachIdentities([idDom[0]], idDom);
+    expect(idSiblingFilteredOut).toBe(idBothFiltered);
+    expect(idBothFiltered).toContain("|text:");
 
-    const linkAlone = assignForEachIdentities([
-      row({ linkHref: "https://portal/agents/amy" })
-    ])[0];
-    const [linkSharedFirst] = assignForEachIdentities([
+    const linkDom = [
       row({ linkHref: "https://portal/agents/amy" }),
       row({
         text: "John Smith",
         containerText: "John Smith 4 Elm St",
         linkHref: "https://portal/agents/amy"
       })
-    ]);
-    expect(linkSharedFirst).toBe(linkAlone);
+    ];
+    const [linkBothFiltered] = assignForEachIdentities(linkDom, linkDom);
+    const [linkSiblingFilteredOut] = assignForEachIdentities([linkDom[0]], linkDom);
+    expect(linkSiblingFilteredOut).toBe(linkBothFiltered);
+    expect(linkBothFiltered).toContain("|text:");
+  });
+
+  it("keeps a DOM-unique id/link identity stable across arbitrary wording changes", () => {
+    // Bugbot on #2577: the always-on text suffix meant posting an update
+    // that changed wording outside the volatile fragments (a status line,
+    // a note preview) changed the identity, so the processed row was no
+    // longer skipped. A DOM-unique strong id or deal link stands alone.
+    const strongId = "data-deal-id=9f2c1a4e-1111-4222-8333-444455556666";
+    const before = assignForEachIdentities([row({ idAttr: strongId })])[0];
+    const after = assignForEachIdentities([
+      row({
+        idAttr: strongId,
+        containerText: "Jane Doe 12 Oak St Update posted, seller motivated, call Friday"
+      })
+    ])[0];
+    expect(after).toBe(before);
+
+    const linkBefore = assignForEachIdentities([
+      row({ linkHref: "https://portal/deals/101" })
+    ])[0];
+    const linkAfter = assignForEachIdentities([
+      row({
+        linkHref: "https://portal/deals/101",
+        containerText: "Jane Doe 12 Oak St Update posted, seller motivated, call Friday"
+      })
+    ])[0];
+    expect(linkAfter).toBe(linkBefore);
   });
 
   it("strips rotating href params on word boundaries only, keeping assigned/author/signal", () => {
@@ -1380,6 +1409,23 @@ describe("forEachLink row identity", () => {
       row({ href: "https://portal/card/9?assigned=jo" })
     ]);
     expect(a).not.toBe(b);
+  });
+
+  it("strips known lowercase compound credential params exactly, keeping assigned/author/signal", () => {
+    // Bugbot on #2577: whole-word matching has no boundary to split in
+    // sessionid / jsessionid / authtoken, so those rotating values
+    // survived normalization and resurrected processed rows. Exact-match
+    // compounds go; stable lookalikes stay.
+    expect(
+      normalizeForEachHref(
+        "https://portal/card/9?assigned=amy&author=jo&signal=hot&sessionid=a&jsessionid=b&phpsessid=c&aspsessionid=d&authtoken=e&accesstoken=f&idtoken=g&refreshtoken=h&csrftoken=i&xsrftoken=j&authkey=k&apikey=l&xamzsignature=m"
+      )
+    ).toBe("https://portal/card/9?assigned=amy&author=jo&signal=hot");
+    const [a, b] = assignForEachIdentities([
+      row({ href: "https://portal/card/9?sessionid=first&authtoken=one" }),
+      row({ href: "https://portal/card/9?sessionid=second&authtoken=two" })
+    ]);
+    expect(a).toBe(b);
   });
 
   it("normalizes href identity across rotating token params and fragments", () => {

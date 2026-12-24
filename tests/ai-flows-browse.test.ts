@@ -493,6 +493,34 @@ describe("parseForEach remaining", () => {
     ).toBe(1);
   });
 
+  it("parses unstamped and clamps it to failed, since unstamped rows count inside failed", () => {
+    expect(
+      parseActionResponse(
+        {
+          actionsCompleted: 4,
+          forEach: { items: 5, succeeded: 3, failed: 2, remaining: 0, unstamped: 2, errors: [] }
+        },
+        "u"
+      )?.forEach?.unstamped
+    ).toBe(2);
+    expect(
+      parseActionResponse(
+        {
+          actionsCompleted: 4,
+          forEach: { items: 5, succeeded: 4, failed: 1, remaining: 0, unstamped: 9, errors: [] }
+        },
+        "u"
+      )?.forEach?.unstamped
+    ).toBe(1);
+    // Absent on an older render service: no unstamped retry chaining.
+    expect(
+      parseActionResponse(
+        { actionsCompleted: 4, forEach: { items: 2, succeeded: 2, failed: 0 } },
+        "u"
+      )?.forEach?.unstamped
+    ).toBeUndefined();
+  });
+
   it("treats a negative or non-numeric remaining as absent", () => {
     for (const bad of [-3, "24", null]) {
       expect(
@@ -708,6 +736,72 @@ describe("decideForEach", () => {
     });
   });
 
+  it("retries unstamped rows on a fresh pass instead of draining with remaining 0", () => {
+    // Bugbot on #2577: saving row 1 re-rendered the list and dropped the
+    // identity stamps, later owed rows failed unstamped, and because all
+    // owed rows fit under the cap (remaining 0) the sweep closed as
+    // list_drained and abandoned them. Unstamped rows are retryable: the
+    // next pass re-snapshots and re-stamps.
+    expect(
+      decideForEach(
+        fe({ items: 4, succeeded: 1, failed: 3, remaining: 0, unstamped: 3 }),
+        { passes: 1, updated: 6, lastLeft: 4 },
+        20
+      )
+    ).toEqual({
+      kind: "continue",
+      progress: { passes: 2, updated: 7, lastLeft: 3 }
+    });
+    // Same on the first pass, as long as it made progress.
+    expect(
+      decideForEach(fe({ items: 4, succeeded: 1, failed: 3, remaining: 0, unstamped: 3 }), null, 20)
+    ).toEqual({
+      kind: "continue",
+      progress: { passes: 1, updated: 1, lastLeft: 3 }
+    });
+  });
+
+  it("gives a zero-progress unstamped pass one retry, then stops", () => {
+    // Every owed row unstamped on a continuation pass: one fresh pass to
+    // re-stamp, flagged in progress so a portal that strips stamps on
+    // every render cannot burn the whole pass cap.
+    expect(
+      decideForEach(
+        fe({ items: 3, succeeded: 0, failed: 3, remaining: 0, unstamped: 3 }),
+        { passes: 2, updated: 6, lastLeft: 3 },
+        20
+      )
+    ).toEqual({
+      kind: "continue",
+      progress: { passes: 3, updated: 6, lastLeft: 3, unstampedRetry: true }
+    });
+    expect(
+      decideForEach(
+        fe({ items: 3, succeeded: 0, failed: 3, remaining: 0, unstamped: 3 }),
+        { passes: 3, updated: 6, lastLeft: 3, unstampedRetry: true },
+        20
+      )
+    ).toEqual({
+      kind: "done",
+      passes: 4,
+      updated: 6,
+      left: 3,
+      terminal: "list_drained"
+    });
+    // Progress on the retry pass clears the flag: a later unstamped batch
+    // earns its own retry.
+    expect(
+      decideForEach(
+        fe({ items: 3, succeeded: 2, failed: 1, remaining: 0, unstamped: 1 }),
+        { passes: 3, updated: 6, lastLeft: 3, unstampedRetry: true },
+        20
+      )
+    ).toEqual({
+      kind: "continue",
+      progress: { passes: 4, updated: 8, lastLeft: 1 }
+    });
+  });
+
   it("stops when a full continuation pass made no progress (a stuck head would loop forever)", () => {
     expect(
       decideForEach(
@@ -902,6 +996,16 @@ describe("forEach progress var", () => {
       updated: 6,
       lastLeft: 4
     });
+  });
+
+  it("round-trips the unstamped-retry flag and drops non-boolean values", () => {
+    const p = { passes: 3, updated: 6, lastLeft: 3, unstampedRetry: true };
+    expect(parseForEachProgress(encodeForEachProgress(p))).toEqual(p);
+    expect(
+      parseForEachProgress(
+        JSON.stringify({ passes: 3, updated: 6, lastLeft: 3, unstampedRetry: "yes" })
+      )
+    ).toEqual({ passes: 3, updated: 6, lastLeft: 3 });
   });
 
   it("names the var by step id, __-prefixed like other engine bookkeeping", () => {

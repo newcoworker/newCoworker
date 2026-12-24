@@ -832,9 +832,74 @@ describeChromium("forEachLink already-processed skip and marker filter", () => {
         const pass2 = await performForEach(page as never, DEAL_ROW_SEL, SAVE_ONLY(), null, null, {
           skipIdentities: pass1.processedIdentities
         });
-        expect(pass2).toMatchObject({ items: 1, succeeded: 0, failed: 1, skipped: 1 });
+        expect(pass2).toMatchObject({
+          items: 1,
+          succeeded: 0,
+          failed: 1,
+          skipped: 1,
+          unstamped: 1
+        });
         // Neither deal was saved: above all not the processed 12 Oak St.
+        // The unstamped count is what makes the worker retry this row on a
+        // fresh pass instead of closing the sweep as drained.
         expect(await dealSaved(page)).toEqual([]);
+      } finally {
+        await page.close();
+      }
+    },
+    60_000
+  );
+
+  it(
+    "with a skip list active, a uniquely-labelled owed row still opens when stamps are dropped",
+    async () => {
+      // Bugbot on #2577: disabling the text fallback for EVERY row while a
+      // skip list was active abandoned owed rows whose label was unique in
+      // the whole DOM (saving row 1 re-renders the list and drops stamps,
+      // the rest fail, remaining is 0, sweep drains). Uniqueness is now
+      // judged against every live DOM row, processed ones included, so a
+      // unique label is safe to open and an ambiguous one still is not.
+      const page = await browser!.newPage();
+      try {
+        const processed: DealFixtureRow = {
+          name: "Jane Doe",
+          addr: "12 Oak St",
+          badge: "Awaiting update"
+        };
+        const owed: DealFixtureRow = {
+          name: "John Smith",
+          addr: "99 Pine Ave",
+          badge: "Awaiting update"
+        };
+        await page.setContent(dealListPage([processed]));
+        const pass1 = await performForEach(page as never, DEAL_ROW_SEL, SAVE_ONLY(), null, null);
+        expect(pass1).toMatchObject({ items: 1, succeeded: 1, skipped: 0 });
+
+        await page.setContent(dealListPage([processed, owed]));
+        await page.evaluate(() => {
+          const observer = new MutationObserver(() => {
+            for (const el of document.querySelectorAll("[data-nc-for-each-id]")) {
+              el.removeAttribute("data-nc-for-each-id");
+            }
+          });
+          observer.observe(document.body, {
+            attributes: true,
+            attributeFilter: ["data-nc-for-each-id"],
+            subtree: true
+          });
+        });
+        const pass2 = await performForEach(page as never, DEAL_ROW_SEL, SAVE_ONLY(), null, null, {
+          skipIdentities: pass1.processedIdentities
+        });
+        expect(pass2).toMatchObject({
+          items: 1,
+          succeeded: 1,
+          failed: 0,
+          skipped: 1,
+          unstamped: 0
+        });
+        // Only the owed deal was saved, not the processed Jane Doe.
+        expect(await dealSaved(page)).toEqual(["99 Pine Ave"]);
       } finally {
         await page.close();
       }

@@ -992,6 +992,10 @@ async function respondWithActions(
         // progress. An older worker ignores both.
         skipped: fe.skipped ?? 0,
         processedIdentities: fe.processedIdentities ?? [],
+        // Rows a re-render left unstamped with an ambiguous label: still
+        // owed, retryable on a fresh pass. An older worker ignores it and
+        // closes as drained, exactly as before this field existed.
+        unstamped: fe.unstamped ?? 0,
         errors: fe.errors
       },
       text: "",

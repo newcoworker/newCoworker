@@ -104,9 +104,15 @@ export function normalizeForEachRowText(text: unknown): string;
 export function normalizeForEachHref(href: unknown): string;
 /** Hash a row identity into the bounded form carried between passes. */
 export function hashForEachIdentity(identity: unknown): string;
-/** Assign each snapshot row its stable identity string, in input order. */
+/**
+ * Assign each snapshot row its stable identity string, in input order.
+ * Strong-id / nested-link uniqueness is judged against `unfilteredRows`
+ * (the full DOM snapshot before filtering; defaults to `rows`): a value
+ * unique there stands alone, a shared value carries a text suffix.
+ */
 export function assignForEachIdentities(
-  rows: readonly ForEachIdentityRow[]
+  rows: readonly ForEachIdentityRow[],
+  unfilteredRows?: readonly ForEachIdentityRow[]
 ): string[];
 export const CLICK_TEXT_APPEAR_MS: number;
 export const FOREACH_LINK_APPEAR_MS: number;
@@ -383,6 +389,12 @@ export interface ForEachLoopResult {
   skipped: number;
   /** Identity hashes of rows this pass succeeded on, for the next pass. */
   processedIdentities: string[];
+  /**
+   * Rows that could not be opened because a re-render dropped their
+   * identity stamp and their label was ambiguous in the live DOM.
+   * Counted inside `failed`; retryable on a fresh pass.
+   */
+  unstamped: number;
   errors: string[];
   /** Debug-max frames from setup and per-row actions. Omitted when empty. */
   captures?: Array<{

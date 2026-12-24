@@ -167,6 +167,16 @@ export type ForEachSummary = {
    * not belong in run context. Absent on an older render service.
    */
   processedIdentities?: string[];
+  /**
+   * In-place rows this pass could not open because a re-render dropped
+   * their identity stamp and their label was ambiguous in the live DOM
+   * (counted inside `failed` too). Unlike a plain failure these are
+   * retryable as-is: a fresh pass re-snapshots and re-stamps them, so
+   * decideForEach chains another pass instead of closing the sweep as
+   * drained with owed rows left behind. Absent (0) on an older render
+   * service.
+   */
+  unstamped?: number;
 };
 
 export type ActionRenderResult = {
@@ -262,6 +272,9 @@ function parseForEach(raw: unknown): ForEachSummary | null {
     : [];
   const listWait = parseForEachListWait(f.listWait);
   const skipped = num(f.skipped) ?? 0;
+  // Unstamped rows are a subset of `failed`; clamp a malformed body the
+  // same way `remaining` is clamped above.
+  const unstamped = Math.min(num(f.unstamped) ?? 0, failed);
   // Identity hashes only, bounded: a pass succeeds on at most the render
   // cap, so anything past a generous ceiling is malformed, not a backlog.
   const processedIdentities = Array.isArray(f.processedIdentities)
@@ -281,6 +294,7 @@ function parseForEach(raw: unknown): ForEachSummary | null {
     ...(notes.length ? { notes } : {}),
     ...(listWait ? { listWait } : {}),
     ...(skipped > 0 ? { skipped } : {}),
+    ...(unstamped > 0 ? { unstamped } : {}),
     ...(processedIdentities.length ? { processedIdentities } : {})
   };
 }
@@ -336,6 +350,14 @@ export type ForEachProgress = {
    * cap times the per-pass cap.
    */
   processed?: string[];
+  /**
+   * The last pass made no progress and was chained ONLY to retry
+   * unstamped rows (dropped identity stamps). Bounds that retry to one
+   * consecutive zero-progress pass: a portal that strips stamps on every
+   * render ends as no_progress instead of burning the whole pass cap.
+   * Absent on progress written before this field existed.
+   */
+  unstampedRetry?: boolean;
 };
 
 /** Context var holding a step's in-flight chained-sweep progress. */
@@ -377,7 +399,8 @@ export function parseForEachProgress(raw: unknown): ForEachProgress | null {
     passes,
     updated,
     lastLeft,
-    ...(processed.length ? { processed } : {})
+    ...(processed.length ? { processed } : {}),
+    ...(p.unstampedRetry === true ? { unstampedRetry: true } : {})
   };
 }
 
@@ -514,10 +537,21 @@ export function decideForEach(
     // or portal that broke for EVERY card must stay loud (today's semantics).
     return { kind: "fail_first_pass", attempted: fe.items - fe.remaining, error: fe.errors[0] ?? "" };
   }
-  if (fe.remaining === 0) {
+  // Unstamped rows (a re-render dropped their identity stamp and their
+  // label was ambiguous in the live DOM) are still owed and retryable
+  // as-is: a fresh pass re-snapshots and re-stamps them. Without this, a
+  // pass whose owed rows all fit under the cap reports remaining 0 and
+  // the sweep closes as list_drained with those rows silently abandoned
+  // (Bugbot on #2577). The retry is bounded: progress resets it, but a
+  // zero-progress pass chained only for unstamped rows gets one retry,
+  // so a portal that strips stamps on every render stops (drained or
+  // no_progress, left still truthful) instead of burning the pass cap.
+  const retryUnstamped =
+    (fe.unstamped ?? 0) > 0 && (fe.succeeded > 0 || prior?.unstampedRetry !== true);
+  if (fe.remaining === 0 && !retryUnstamped) {
     return { kind: "done", passes, updated, left, terminal: "list_drained" };
   }
-  if (fe.succeeded === 0) {
+  if (fe.succeeded === 0 && !retryUnstamped) {
     return { kind: "done", passes, updated, left, terminal: "no_progress" };
   }
   if (passes >= maxPasses) {
@@ -532,7 +566,10 @@ export function decideForEach(
       passes,
       updated,
       lastLeft: left,
-      ...(processed.length ? { processed } : {})
+      ...(processed.length ? { processed } : {}),
+      // A zero-success pass only reaches continue via the unstamped retry
+      // above, so flag it to bound that retry to one consecutive pass.
+      ...(fe.succeeded === 0 ? { unstampedRetry: true } : {})
     }
   };
 }
