@@ -10,9 +10,10 @@
  * when the model reaches for capture_lead anyway: before any transfer
  * attempt on such a session, capture does not proceed as intake, the
  * transfer starts (the bridge cues it and answers the tool call with an
- * immediate-transfer instruction). Callback and email capture opens only
- * after a transfer has actually failed, where the existing failed-transfer
- * capture in transfer-live-lead.ts owns it. Caller ID stays the fallback
+ * immediate-transfer instruction). Once the ladder is ringing in the
+ * background, name/callback capture opens DURING the ring (the caller is
+ * engaged instead of sitting in dead air), and the existing failed-transfer
+ * capture in transfer-live-lead.ts owns it after an exhausted ring. Caller ID stays the fallback
  * callback number for the team alert either way.
  */
 
@@ -45,3 +46,88 @@ export const PARTNER_TRANSFER_FIRST_CUE =
   "[Coordinator, do NOT speak yet] This is a partner live transfer: connecting the caller " +
   "is the first action, before any callback number or email collection. Tell them one " +
   "moment while you get the agent on the line, then call transfer_to_owner immediately.";
+
+/**
+ * Immediate tool answer for an inbound warm forward: the reach ladder runs
+ * in the background, so Gemini must NOT wait in dead air for the ring to
+ * finish (Dec 18-23 2026: callers hung up 7-12s into silent rings). The
+ * detail keeps the caller engaged and opens name/callback capture during
+ * the ring; `decidePartnerCapture` already allows `capture_lead` once a
+ * transfer attempt has started. It must never claim a connection that has
+ * not happened yet.
+ */
+export function partnerRingingDetail(agentName?: string): string {
+  const agent = agentName?.trim() || "the team";
+  return (
+    `ringing: ${agent}'s phone is ringing now, but you are NOT connected yet. ` +
+    `Keep the caller on the line and warmly ask for their name and best callback ` +
+    `number in case ${agent} cannot pick up right away, recording what they give ` +
+    `you with capture_lead. Do not say ${agent} has picked up, do not ask about ` +
+    `anything else yet, and do not call transfer_to_owner again: you will be ` +
+    `told here if nobody answers.`
+  );
+}
+
+export interface PartnerRingCompletion {
+  /** Inject a coordinator cue carrying the failure detail to Gemini. */
+  cue: boolean;
+  /** Stamp `transfer_failed: true` on the session (genuine exhaustion). */
+  stampTransferFailed: boolean;
+  /** Open the callback booking tools (`forwardTried`). */
+  unlockBooking: boolean;
+  /** Arm the live-lead voicemail refusal. */
+  armLiveLead: boolean;
+}
+
+/**
+ * What the bridge does when a background partner ring finishes. The tool
+ * call was already answered with `partnerRingingDetail`, so a failure can
+ * only reach the model as a coordinator cue; a success detaches the AI
+ * through the existing transfer path and needs no cue. A caller who hung
+ * up mid-ring (`caller_gone`) is silent and stamps nothing: the transfer
+ * did not fail, the caller left. Gate refusals (`skipLiveLead`: lead
+ * voicemail / not confirmed live) cue the model with their detail but
+ * stamp nothing and keep booking locked, so a later retry stays possible.
+ * A proven machine greeting gets no cue and no stamp: there is no live
+ * caller to collect from.
+ */
+export function decidePartnerRingCompletion(input: {
+  ok: boolean;
+  detail?: string;
+  skipLiveLead?: boolean;
+  machineDetected: boolean;
+}): PartnerRingCompletion {
+  const silent: PartnerRingCompletion = {
+    cue: false,
+    stampTransferFailed: false,
+    unlockBooking: false,
+    armLiveLead: false
+  };
+  if (input.ok) return silent;
+  if (input.detail === "caller_gone") return silent;
+  if (input.skipLiveLead) return { ...silent, cue: !input.machineDetected };
+  return {
+    cue: !input.machineDetected,
+    stampTransferFailed: !input.machineDetected,
+    unlockBooking: true,
+    armLiveLead: !input.machineDetected
+  };
+}
+
+/**
+ * Coordinator cue carrying a finished ring's failure detail to Gemini. The
+ * ladder's exhaustion details are already model-facing collect-and-book
+ * scripts; a short internal code (a config error, a thrown execute) is not,
+ * so it is replaced with the same honest script rather than spoken raw.
+ */
+export function partnerRingExhaustedCue(detail: string): string {
+  const script =
+    detail.trim().length > 40
+      ? detail.trim()
+      : "The team could not pick up right now. The caller is live on the line: " +
+        "do not read the voicemail script. Apologize briefly, finish collecting " +
+        "their name and best callback number (read it back digit by digit) with " +
+        "capture_lead, then offer a phone call back and book the time they " +
+        "confirm. Do not call transfer_to_owner again on this call.";
+  return `[Coordinator, speak aloud now] ${script}`;
+}

@@ -98,6 +98,9 @@ import {
 import { decideTransferStart } from "./transfer-gate.js";
 import {
   decidePartnerCapture,
+  decidePartnerRingCompletion,
+  partnerRingExhaustedCue,
+  partnerRingingDetail,
   PARTNER_TRANSFER_FIRST_CUE
 } from "./partner-transfer-fast-path.js";
 import {
@@ -3415,6 +3418,25 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
         }
         transferInFlight = true;
         transferAttemptCount += 1;
+        // Inbound warm forward: answer the tool call NOW and ring in the
+        // background. Waiting for runReachLadder here left Gemini with no
+        // tool response for the whole ring, so the caller sat in dead
+        // silence and hung up mid-ring (Dec 18-23 2026). The immediate
+        // detail keeps the caller engaged and opens name/callback capture
+        // during the ring; the completion below cues Gemini on exhaustion
+        // and detaches on a bridge, exactly as the blocking path did.
+        // Outbound reach and non-forward transfers keep the blocking
+        // answer: their scripts depend on the one true result.
+        const engageDuringRing = intakeInboundForward;
+        if (engageDuringRing) {
+          emitDiag("voice_bridge_partner_ring_engaged", {
+            agent: intake?.transferAgentName ?? null
+          });
+          sendToolResponse(call.id, name, {
+            ok: true,
+            detail: partnerRingingDetail(intake?.transferAgentName)
+          });
+        }
         // `execute` may throw on network-layer failures; catching here stops
         // the unhandled rejection from tearing down every active call on the
         // VPS under Node >= 15.
@@ -3431,10 +3453,22 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
           }
           transferInFlight = false;
           if (!result.ok) transferLastExhaustedAtMs = Date.now();
+          const ringCompletion = engageDuringRing
+            ? decidePartnerRingCompletion({
+                ok: result.ok,
+                detail: result.detail,
+                skipLiveLead: result.skipLiveLead,
+                machineDetected: heardMachinePhrase || voicemailReachedAccepted
+              })
+            : null;
           // The forward was genuinely tried and did not connect: open the
           // callback booking. A gate refusal or a mid-ladder voicemail
           // (skipLiveLead) and a departed caller do not count.
-          if (!result.ok && !result.skipLiveLead && result.detail !== "caller_gone") {
+          if (
+            ringCompletion
+              ? ringCompletion.unlockBooking
+              : !result.ok && !result.skipLiveLead && result.detail !== "caller_gone"
+          ) {
             forwardTried = true;
           }
           // A transfer that fails while the caller is live on the line
@@ -3455,13 +3489,15 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
           // in-flight, cooldown and attempts), so this check is what
           // keeps a machine greeting from looking live.
           if (
-            !result.ok &&
-            result.detail !== "caller_gone" &&
-            !result.skipLiveLead &&
-            callerIsLive(
-              callerSpeech.turns(),
-              heardMachinePhrase || voicemailReachedAccepted
-            )
+            ringCompletion
+              ? ringCompletion.armLiveLead
+              : !result.ok &&
+                result.detail !== "caller_gone" &&
+                !result.skipLiveLead &&
+                callerIsLive(
+                  callerSpeech.turns(),
+                  heardMachinePhrase || voicemailReachedAccepted
+                )
           ) {
             transferFailedLiveLead = true;
             // Stamp from the one place the flag is armed: the execute
@@ -3476,10 +3512,31 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
               console.error("gemini-bridge: onTransferFailedLive threw", err);
             }
           }
-          sendToolResponse(call.id, name, {
-            ok: result.ok,
-            detail: result.detail ?? (result.ok ? "transfer initiated" : "transfer failed")
-          });
+          if (ringCompletion) {
+            // The tool call was answered when the ring started, so the
+            // outcome reaches the model as a coordinator cue (failure) or
+            // not at all (bridge detach below, caller already gone). The
+            // exhaustion detail already carries the collect-and-book
+            // script, and forwardTried above has unlocked the calendar
+            // tools it names.
+            if (ringCompletion.cue && result.detail) {
+              emitDiag("voice_bridge_partner_ring_exhausted", {
+                detail: result.detail.slice(0, 120)
+              });
+              try {
+                session.sendRealtimeInput({
+                  text: partnerRingExhaustedCue(result.detail)
+                });
+              } catch (err) {
+                console.error("gemini-bridge: partner ring cue failed", err);
+              }
+            }
+          } else {
+            sendToolResponse(call.id, name, {
+              ok: result.ok,
+              detail: result.detail ?? (result.ok ? "transfer initiated" : "transfer failed")
+            });
+          }
           // TRANSLATOR MODE: stay on the line as an interpreter instead of
           // leaving. Only when the call was ARMED at answer time, because the
           // Telnyx target-legs parameter has to be set before the legs bridge:

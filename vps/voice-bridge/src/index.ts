@@ -3622,7 +3622,8 @@ function main(): void {
             voicemailCutShort: false,
             voicemailClaimed: false,
             voicemailBeepDetected: false,
-            transferFailed: false
+            transferFailed: false,
+            transferBridged: false
           };
           let liveLink: FlowRunLink | null = null;
           if (intake) {
@@ -3676,7 +3677,18 @@ function main(): void {
           // set on successful bridge init). If Gemini never started (init
           // failure / disabled / no key) we must NOT text the owner a phantom
           // "lead" with no captured fields and no transcript.
-          if (intake && intakeNotifyE164 && geminiGetLead) {
+          // A bridged inbound warm transfer is not a missed handoff: the
+          // teammate is talking to the caller, so the missed-handoff
+          // summary must not send on AI detach (Dec 21 2026). Captured
+          // fields were already persisted on the session above. Outbound
+          // summaries keep their existing shape.
+          const bridgedInbound = callDirection === "inbound" && alertCtx.transferBridged;
+          if (bridgedInbound) {
+            console.log("voice-bridge: intake SMS skipped (transfer bridged)", {
+              callControlId
+            });
+          }
+          if (intake && intakeNotifyE164 && geminiGetLead && !bridgedInbound) {
             // Direction decides what the remote number means. Inbound: the ANI
             // is the transfer partner's line, "Transferred via" only. Outbound:
             // the platform dialed the LEAD, so that number goes on the Lead

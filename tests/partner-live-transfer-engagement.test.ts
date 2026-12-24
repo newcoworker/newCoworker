@@ -1,0 +1,463 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { describe, expect, it } from "vitest";
+import {
+  composeIntakeLeadSms,
+  extractIntakeAlertContext,
+  isIntakeBusinessHeaderLine,
+  partnerReferralDetails,
+  INTAKE_CALLER_HUNG_UP_HEADER_WORDING,
+  INTAKE_CAPTURED_HEADER_WORDING,
+  INTAKE_MISSED_NO_DETAILS_HEADER_WORDING
+} from "../vps/voice-bridge/src/intake";
+import {
+  decidePartnerCapture,
+  decidePartnerRingCompletion,
+  partnerRingExhaustedCue,
+  partnerRingingDetail
+} from "../vps/voice-bridge/src/partner-transfer-fast-path";
+import {
+  runReachLadder,
+  type ReachLadderConfig,
+  type ReachTelnyxDeps
+} from "../vps/voice-bridge/src/reach-teammate";
+import { reachOutcomeShouldApply } from "../supabase/functions/_shared/voice_reach";
+import {
+  buildPreCallBrief,
+  expectedTransferAlertTextFromRunContext
+} from "../supabase/functions/_shared/voice_handoff";
+
+/**
+ * Unanswered partner live transfers (Dec 18-23 2026): callers hung up in
+ * dead air while the reach ladder blocked Gemini, the owner alert then
+ * claimed a capture that never happened (or a missed handoff that had
+ * actually bridged), and the partner announcement never reached the AI
+ * brief or the alert when a separate SMS cue flow armed the transfer.
+ * All data here is synthetic.
+ */
+
+const BIZ = "Example Realty";
+const ALERT =
+  "New partner referral: Pat Example, seller in Mesa, AZ, list price $450,000, " +
+  "property 123 Main St. Reply Y to connect.";
+
+function summary(over: Record<string, unknown> = {}): string {
+  return composeIntakeLeadSms({
+    businessName: BIZ,
+    lead: {},
+    transferFromE164: "+18335550100",
+    transcript: "",
+    maxChars: 3000,
+    ...over
+  } as Parameters<typeof composeIntakeLeadSms>[0]);
+}
+
+describe("engage caller during the ring", () => {
+  it("answers transfer_to_owner immediately with a keep-them-engaged detail", () => {
+    const detail = partnerRingingDetail("Gabrielle");
+    expect(detail).toContain("Gabrielle's phone is ringing now");
+    expect(detail).toContain("NOT connected yet");
+    expect(detail).toContain("ask for their name and best callback number");
+    expect(detail).toContain("capture_lead");
+    expect(detail).toContain("do not call transfer_to_owner again");
+    expect(partnerRingingDetail()).toContain("the team's phone is ringing");
+    expect(partnerRingingDetail("  ")).toContain("the team's phone is ringing");
+  });
+
+  it("allows capture_lead during the ring, not only after a failure", () => {
+    expect(
+      decidePartnerCapture({
+        inboundForward: true,
+        transferAttempted: true,
+        transferFailed: false
+      })
+    ).toEqual({ action: "capture" });
+    // Before any attempt the fast path still transfers first.
+    expect(
+      decidePartnerCapture({
+        inboundForward: true,
+        transferAttempted: false,
+        transferFailed: false
+      }).action
+    ).toBe("transfer_first");
+  });
+
+  it("decides ring completion: exhaustion cues, stamps and unlocks booking", () => {
+    expect(
+      decidePartnerRingCompletion({
+        ok: false,
+        detail: "nobody answered script",
+        machineDetected: false
+      })
+    ).toEqual({
+      cue: true,
+      stampTransferFailed: true,
+      unlockBooking: true,
+      armLiveLead: true
+    });
+  });
+
+  it("mid-ring caller hangup is silent and stamps nothing", () => {
+    expect(
+      decidePartnerRingCompletion({
+        ok: false,
+        detail: "caller_gone",
+        machineDetected: false
+      })
+    ).toEqual({
+      cue: false,
+      stampTransferFailed: false,
+      unlockBooking: false,
+      armLiveLead: false
+    });
+  });
+
+  it("a bridged ring needs no cue (detach owns it)", () => {
+    expect(decidePartnerRingCompletion({ ok: true, machineDetected: false }).cue).toBe(
+      false
+    );
+  });
+
+  it("gate refusals cue the model but stamp nothing and keep booking locked", () => {
+    expect(
+      decidePartnerRingCompletion({
+        ok: false,
+        detail: "lead not live script",
+        skipLiveLead: true,
+        machineDetected: false
+      })
+    ).toEqual({
+      cue: true,
+      stampTransferFailed: false,
+      unlockBooking: false,
+      armLiveLead: false
+    });
+  });
+
+  it("a proven machine greeting gets no cue and no stamp, booking still unlocks", () => {
+    expect(
+      decidePartnerRingCompletion({
+        ok: false,
+        detail: "nobody answered script",
+        machineDetected: true
+      })
+    ).toEqual({
+      cue: false,
+      stampTransferFailed: false,
+      unlockBooking: true,
+      armLiveLead: false
+    });
+  });
+
+  it("exhaustion cue carries the collect-and-book script, never a raw code", () => {
+    const script =
+      "Gabrielle could not pick up right now; finish collecting their name " +
+      "and callback number, then offer a phone call back with Gabrielle.";
+    expect(partnerRingExhaustedCue(script)).toBe(
+      `[Coordinator, speak aloud now] ${script}`
+    );
+    const fallback = partnerRingExhaustedCue("transfer not configured");
+    expect(fallback).not.toContain("transfer not configured");
+    expect(fallback).toContain("could not pick up");
+    expect(fallback).toContain("capture_lead");
+  });
+
+  it("bridge answers the tool before the ladder runs, only on inbound forward", () => {
+    const src = readFileSync(
+      join(process.cwd(), "vps/voice-bridge/src/gemini-telnyx-bridge.ts"),
+      "utf8"
+    );
+    const engage = src.indexOf("const engageDuringRing = intakeInboundForward;");
+    const immediate = src.indexOf("detail: partnerRingingDetail(");
+    const execute = src.indexOf("result = await opts.transfer!.execute(");
+    expect(engage).toBeGreaterThan(-1);
+    expect(immediate).toBeGreaterThan(engage);
+    expect(execute).toBeGreaterThan(immediate);
+    expect(src).toContain("partnerRingExhaustedCue(result.detail)");
+  });
+});
+
+describe("caller_gone reach stamp", () => {
+  it("precedence: caller_gone beats a landed no_answer, never an answer", () => {
+    expect(
+      reachOutcomeShouldApply(
+        { attempt: 0, status: "no_answer" },
+        { attempt: 0, status: "caller_gone" }
+      )
+    ).toBe(true);
+    expect(
+      reachOutcomeShouldApply(
+        { attempt: 0, status: "caller_gone" },
+        { attempt: 0, status: "no_answer" }
+      )
+    ).toBe(false);
+    expect(
+      reachOutcomeShouldApply(
+        { attempt: 0, status: "answered" },
+        { attempt: 0, status: "caller_gone" }
+      )
+    ).toBe(false);
+    expect(
+      reachOutcomeShouldApply(
+        { attempt: 0, status: "answered" },
+        { attempt: 0, status: "no_answer" }
+      )
+    ).toBe(false);
+    expect(
+      reachOutcomeShouldApply(
+        { attempt: 0, status: "caller_gone" },
+        { attempt: 1, status: "no_answer" }
+      )
+    ).toBe(true);
+    expect(
+      reachOutcomeShouldApply(
+        { attempt: 1, status: "caller_gone" },
+        { attempt: 0, status: "answered" }
+      )
+    ).toBe(false);
+  });
+
+  const CONFIG: ReachLadderConfig = {
+    targets: [{ name: "Gabrielle", e164: "+16025550121" }],
+    ringSeconds: 5,
+    preSmsBody: "Seller on the line now. Pick up!",
+    connectionId: "conn-1",
+    fromE164: "+16232633832"
+  };
+
+  function ladderHarness(contexts: Array<Record<string, unknown>>) {
+    let i = 0;
+    const events: string[] = [];
+    const supabase = {
+      from: () => ({
+        select: () => ({
+          eq: () => ({
+            maybeSingle: async () => {
+              const context = contexts[Math.min(i, contexts.length - 1)];
+              i += 1;
+              return { data: { context }, error: null };
+            }
+          })
+        })
+      }),
+      rpc: async (fn: string, args: Record<string, unknown>) => {
+        events.push(`rpc:${fn}:${String(args.p_status ?? "")}`);
+        return { data: true, error: null };
+      }
+    };
+    const telnyx: ReachTelnyxDeps = {
+      dial: async () => ({ ok: true, status: 200, callControlId: "b-leg-1" }),
+      bridge: async () => ({ ok: true, status: 200 }),
+      hangup: async (leg) => {
+        events.push(`hangup:${leg}`);
+        return { ok: true, status: 200 };
+      },
+      sendPreSms: async () => undefined
+    };
+    return { supabase, telnyx, events };
+  }
+
+  it("mid-ring caller hangup stamps caller_gone before cancelling the B leg", async () => {
+    const { supabase, telnyx, events } = ladderHarness([{}]);
+    const controller = new AbortController();
+    const result = await runReachLadder(
+      supabase as Parameters<typeof runReachLadder>[0],
+      telnyx,
+      {
+        businessId: "biz-1",
+        aLegCallControlId: "a-leg-1",
+        config: CONFIG,
+        signal: controller.signal,
+        poll: {
+          pollMs: 1,
+          graceMs: 0,
+          sleep: async () => {
+            controller.abort();
+          }
+        }
+      }
+    );
+    expect(result).toEqual({ ok: false, detail: "caller_gone" });
+    expect(events).toEqual([
+      "rpc:record_reach_outcome:caller_gone",
+      "hangup:b-leg-1"
+    ]);
+  });
+
+  it("a genuine ring-out stays nobody_answered with no caller_gone stamp", async () => {
+    const { supabase, telnyx, events } = ladderHarness([
+      { reach: { attempt: 0, status: "no_answer", b_leg: "b-leg-1" } }
+    ]);
+    const result = await runReachLadder(
+      supabase as Parameters<typeof runReachLadder>[0],
+      telnyx,
+      {
+        businessId: "biz-1",
+        aLegCallControlId: "a-leg-1",
+        config: CONFIG,
+        poll: { pollMs: 1, graceMs: 0, sleep: async () => undefined }
+      }
+    );
+    expect(result).toEqual({ ok: false, detail: "nobody_answered" });
+    expect(events).toEqual(["hangup:b-leg-1"]);
+  });
+});
+
+describe("honest owner alerts", () => {
+  it("empty capture after a failed transfer says no details were captured", () => {
+    const text = summary({ transferFailed: true, callerTurns: 2 });
+    expect(text.split("\n")[0]).toBe(
+      `${BIZ}: ${INTAKE_MISSED_NO_DETAILS_HEADER_WORDING}`
+    );
+    expect(text).not.toContain("so I captured this");
+  });
+
+  it("empty capture with no failed transfer says the caller hung up", () => {
+    const text = summary({});
+    expect(text.split("\n")[0]).toBe(
+      `${BIZ}: ${INTAKE_CALLER_HUNG_UP_HEADER_WORDING}`
+    );
+    expect(text).not.toContain("so I captured this");
+  });
+
+  it("blank fields are not a capture", () => {
+    const text = summary({ lead: { name: "  ", phone: "" }, transferFailed: true });
+    expect(text).toContain(INTAKE_MISSED_NO_DETAILS_HEADER_WORDING);
+  });
+
+  it("captured header only with a field or a booked callback", () => {
+    expect(summary({ lead: { name: "Pat Example" } })).toContain(
+      INTAKE_CAPTURED_HEADER_WORDING
+    );
+    expect(summary({ lead: { callback_phone: "+16025550199" } })).toContain(
+      INTAKE_CAPTURED_HEADER_WORDING
+    );
+    expect(
+      summary({ callbackBooking: { startLocal: "Fri, Dec 26 at 10:00 AM" } })
+    ).toContain(INTAKE_CAPTURED_HEADER_WORDING);
+    expect(summary({ callbackBooking: { startLocal: "  " } })).toContain(
+      INTAKE_CALLER_HUNG_UP_HEADER_WORDING
+    );
+  });
+
+  it("new headers are recognized business header lines", () => {
+    expect(
+      isIntakeBusinessHeaderLine(`${BIZ}: ${INTAKE_MISSED_NO_DETAILS_HEADER_WORDING}`)
+    ).toBe(true);
+    expect(
+      isIntakeBusinessHeaderLine(`${BIZ}: ${INTAKE_CALLER_HUNG_UP_HEADER_WORDING}`)
+    ).toBe(true);
+    expect(isIntakeBusinessHeaderLine(`${BIZ}: ${INTAKE_CAPTURED_HEADER_WORDING}`)).toBe(
+      true
+    );
+    expect(isIntakeBusinessHeaderLine("Referral details: something")).toBe(false);
+  });
+
+  it("bridged stamps suppress the missed-handoff summary", () => {
+    expect(extractIntakeAlertContext({ reach_bridged: { attempt: 0 } }).transferBridged).toBe(true);
+    expect(
+      extractIntakeAlertContext({ reach: { attempt: 0, status: "answered" } })
+        .transferBridged
+    ).toBe(true);
+    expect(extractIntakeAlertContext({ transfer_initiated: true }).transferBridged).toBe(true);
+    expect(extractIntakeAlertContext({ reach_bridged: null }).transferBridged).toBe(false);
+    expect(
+      extractIntakeAlertContext({ reach: { attempt: 0, status: "caller_gone" } })
+        .transferBridged
+    ).toBe(false);
+    const src = readFileSync(
+      join(process.cwd(), "vps/voice-bridge/src/index.ts"),
+      "utf8"
+    );
+    expect(src).toContain(
+      'const bridgedInbound = callDirection === "inbound" && alertCtx.transferBridged;'
+    );
+    expect(src).toContain("geminiGetLead && !bridgedInbound");
+  });
+});
+
+describe("partner announcement details", () => {
+  it("strips the pre-call brief wrapper, round-tripping buildPreCallBrief", () => {
+    expect(partnerReferralDetails(buildPreCallBrief(ALERT))).toBe(ALERT);
+    expect(partnerReferralDetails("Authored model instructions.")).toBeNull();
+    expect(partnerReferralDetails("")).toBeNull();
+    expect(partnerReferralDetails(undefined)).toBeNull();
+    expect(partnerReferralDetails(null)).toBeNull();
+  });
+
+  it("renders clean Referral details even on an empty capture", () => {
+    const text = summary({
+      transferFailed: true,
+      callerTurns: 1,
+      flowContextNote: buildPreCallBrief(ALERT)
+    });
+    expect(text).toContain(INTAKE_MISSED_NO_DETAILS_HEADER_WORDING);
+    expect(text).toContain(`Referral details: ${ALERT}`);
+    expect(text).not.toContain("verbatim");
+    expect(text).not.toContain("never ask for it");
+    expect(text).not.toContain("Call briefing:");
+  });
+
+  it("renders referral details alongside a capture too", () => {
+    const text = summary({
+      lead: { name: "Pat Example", phone: "+16025550199" },
+      flowContextNote: buildPreCallBrief(ALERT)
+    });
+    expect(text).toContain(INTAKE_CAPTURED_HEADER_WORDING);
+    expect(text).toContain(`Referral details: ${ALERT}`);
+  });
+
+  it("never renders an unwrapped authored note inbound", () => {
+    const text = summary({ flowContextNote: "Model-only: ask about the roof age." });
+    expect(text).not.toContain("roof age");
+    expect(text).not.toContain("Referral details:");
+  });
+
+  it("outbound keeps Call briefing and gains no Referral details line", () => {
+    const text = summary({
+      callDirection: "outbound",
+      leadE164: "+16025550199",
+      flowContextNote: buildPreCallBrief(ALERT)
+    });
+    expect(text).toContain("Call briefing:");
+    expect(text).not.toContain("Referral details:");
+  });
+
+  it("reads the triggering SMS text off the arming flow run", () => {
+    expect(
+      expectedTransferAlertTextFromRunContext({
+        trigger: { windowText: ALERT, messageText: "Y" }
+      })
+    ).toBe(ALERT);
+    expect(
+      expectedTransferAlertTextFromRunContext({
+        trigger: { windowText: "  ", messageText: ALERT }
+      })
+    ).toBe(ALERT);
+    expect(expectedTransferAlertTextFromRunContext({ trigger: {} })).toBe("");
+    expect(expectedTransferAlertTextFromRunContext(null)).toBe("");
+    expect(expectedTransferAlertTextFromRunContext("nope")).toBe("");
+  });
+
+  it("inbound brief: needle first, then armed expected transfer, then consume", () => {
+    const src = readFileSync(
+      join(process.cwd(), "supabase/functions/telnyx-voice-inbound/index.ts"),
+      "utf8"
+    );
+    const brief = src.slice(src.indexOf("const withPreCallBrief"));
+    const needleAt = brief.indexOf("if (needle)");
+    const authoredAt = brief.indexOf("if ((ai.context_note ?? \"\").trim()) return ctx;");
+    const windowAt = brief.indexOf('.from("voice_expected_transfers")');
+    const runAt = brief.indexOf('.from("ai_flow_runs")');
+    const consumeAt = brief.indexOf("consumed_call_control_id: callControlId");
+    expect(needleAt).toBeGreaterThan(-1);
+    expect(authoredAt).toBeGreaterThan(needleAt);
+    expect(windowAt).toBeGreaterThan(authoredAt);
+    expect(runAt).toBeGreaterThan(windowAt);
+    expect(consumeAt).toBeGreaterThan(runAt);
+    expect(brief).toContain('.is("consumed_at", null)');
+    expect(brief).toContain('.gt("expires_at", nowIso)');
+    expect(brief).toContain("expectedTransferAlertTextFromRunContext(");
+    expect(brief).toContain("buildPreCallBrief(alertText)");
+  });
+});

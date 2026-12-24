@@ -106,6 +106,28 @@ export function buildPreCallBrief(alertText: string): string {
 }
 
 /**
+ * The triggering inbound SMS text carried on an AiFlow run's context
+ * (`context.trigger.windowText`, falling back to `messageText`), or ""
+ * when the run carries none. Used by the expected-transfer pre-call brief
+ * fallback: a separate SMS cue flow armed `voice_expected_transfers`, and
+ * its run is where the partner announcement text lives when the voice
+ * flow that matched the call has no `brief_sms_contains` of its own.
+ */
+export function expectedTransferAlertTextFromRunContext(context: unknown): string {
+  const ctx =
+    context && typeof context === "object" ? (context as Record<string, unknown>) : {};
+  const trigger =
+    ctx.trigger && typeof ctx.trigger === "object"
+      ? (ctx.trigger as Record<string, unknown>)
+      : {};
+  for (const key of ["windowText", "messageText"]) {
+    const value = trigger[key];
+    if (typeof value === "string" && value.trim()) return value.trim();
+  }
+  return "";
+}
+
+/**
  * Ceiling on the wait between answering and the AI speaking. The whole accept
  * sequence runs inside ONE Telnyx webhook, so a longer wait risks the webhook
  * timing out and Telnyx retrying a call the AI has already answered. Raising

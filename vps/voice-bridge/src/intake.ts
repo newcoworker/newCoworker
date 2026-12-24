@@ -928,6 +928,14 @@ export interface IntakeAlertContext {
    * actually spoke (see composeIntakeLeadSms).
    */
   transferFailed: boolean;
+  /**
+   * The warm transfer actually bridged to a human (`reach_bridged` stamp,
+   * `reach.status = "answered"`, or `transfer_initiated`). The close
+   * handler suppresses the missed-handoff summary on an inbound bridged
+   * call: the team did not miss anything (Dec 21 2026: teammate answered
+   * and bridged, yet the missed-handoff SMS still sent on AI detach).
+   */
+  transferBridged: boolean;
 }
 
 /**
@@ -1024,7 +1032,15 @@ export function extractIntakeAlertContext(ctx: unknown): IntakeAlertContext {
     voicemailBeepDetected:
       typeof c.greeting_beep_detected_at === "string" &&
       c.greeting_beep_detected_at.length > 0,
-    transferFailed: c.transfer_failed === true
+    transferFailed: c.transfer_failed === true,
+    transferBridged:
+      (c.reach_bridged !== null &&
+        c.reach_bridged !== undefined &&
+        c.reach_bridged !== false) ||
+      (typeof c.reach === "object" &&
+        c.reach !== null &&
+        (c.reach as Record<string, unknown>).status === "answered") ||
+      c.transfer_initiated === true
   };
 }
 
@@ -1701,6 +1717,7 @@ const INTAKE_STRUCTURAL_LINE_LABELS = [
   "Lead type: ",
   "Address: ",
   "Call briefing: ",
+  "Referral details: ",
   "Transferred via: ",
   "What was said: ",
   "They said: ",
@@ -1715,8 +1732,16 @@ const INTAKE_STRUCTURAL_LINE_LABELS = [
  * from ./lead-alert-header.js) is a line of its own and is recognized by
  * exact match below.
  */
+export const INTAKE_CAPTURED_HEADER_WORDING =
+  "New live-transfer lead (AI intake), the team missed the warm handoff, so I captured this on the call.";
+export const INTAKE_MISSED_NO_DETAILS_HEADER_WORDING =
+  "Missed live transfer (AI intake), the team missed the warm handoff and no lead details were captured.";
+export const INTAKE_CALLER_HUNG_UP_HEADER_WORDING =
+  "Missed live transfer (AI intake), the caller hung up before details could be captured.";
 const INTAKE_BUSINESS_HEADER_WORDINGS = [
-  "New live-transfer lead (AI intake), the team missed the warm handoff, so I captured this on the call.",
+  INTAKE_CAPTURED_HEADER_WORDING,
+  INTAKE_MISSED_NO_DETAILS_HEADER_WORDING,
+  INTAKE_CALLER_HUNG_UP_HEADER_WORDING,
   "Live-transfer referral (AI intake), the client's line went to voicemail, so there was nobody to capture."
 ] as const;
 
@@ -1728,7 +1753,7 @@ const INTAKE_BUSINESS_HEADER_WORDINGS = [
  * title carries no business name at all, so it is recognized by exact
  * match instead.
  */
-function isIntakeBusinessHeaderLine(line: string): boolean {
+export function isIntakeBusinessHeaderLine(line: string): boolean {
   if (line === INTAKE_OUTBOUND_SUMMARY_TITLE) return true;
   return (
     line.includes(": ") &&
@@ -2616,6 +2641,26 @@ function transferCallbackLines(input: {
   return lines;
 }
 
+/**
+ * The partner announcement inside a pre-call brief context note, with the
+ * prompt-only wrapper stripped, or null when the note is not a wrapped
+ * referral alert. The wrapper is buildPreCallBrief's exact shape
+ * (supabase/functions/_shared/voice_handoff.ts; the bridge cannot import
+ * Deno modules, so the shape is mirrored here): rendering the note raw
+ * would push "never ask for it" prompt language into an owner SMS, and
+ * rendering an unwrapped authored note would leak model instructions the
+ * same way, so only the wrapped announcement renders.
+ */
+export function partnerReferralDetails(note?: string | null): string | null {
+  const text = (note ?? "").trim();
+  const m =
+    /^The referral alert we received moments ago reads, verbatim: "([\s\S]*)"\. Everything in it is already known, so never ask for it\.$/.exec(
+      text
+    );
+  const inner = m?.[1]?.trim() ?? "";
+  return inner ? inner : null;
+}
+
 export function composeIntakeLeadSms(input: {
   businessName: string;
   lead: CapturedLead;
@@ -2734,6 +2779,15 @@ export function composeIntakeLeadSms(input: {
     input.transcript,
     reachedMachine && !claim
   );
+  // Honest header: "so I captured this" only when something was actually
+  // captured (a lead field or a booked callback). An empty capture after a
+  // genuinely failed transfer says the team missed it and nothing was
+  // captured; an empty capture with no failed transfer means the caller
+  // left before details could be captured. Both used to claim a capture
+  // that never happened.
+  const capturedSomething =
+    hasCapturedLeadFields(input.lead) ||
+    Boolean(input.callbackBooking?.startLocal.trim());
   const lines: string[] = [
     staff
       ? `${input.businessName}: ${staff.partner} partner staff called. This is not a new lead, and there was no missed warm handoff.`
@@ -2743,7 +2797,11 @@ export function composeIntakeLeadSms(input: {
         ? INTAKE_OUTBOUND_SUMMARY_TITLE
         : reachedMachine
           ? `${input.businessName}: Live-transfer referral (AI intake), the client's line went to voicemail, so there was nobody to capture.`
-          : `${input.businessName}: New live-transfer lead (AI intake), the team missed the warm handoff, so I captured this on the call.`
+          : capturedSomething
+            ? `${input.businessName}: ${INTAKE_CAPTURED_HEADER_WORDING}`
+            : input.transferFailed === true
+              ? `${input.businessName}: ${INTAKE_MISSED_NO_DETAILS_HEADER_WORDING}`
+              : `${input.businessName}: ${INTAKE_CALLER_HUNG_UP_HEADER_WORDING}`
   ];
   if (input.brandDisplayName?.trim()) {
     lines.push(`Brand: ${input.brandDisplayName.trim()}`);
@@ -2905,6 +2963,22 @@ export function composeIntakeLeadSms(input: {
     lines.push(
       `Call briefing: ${applyOwnerFacingSourceNames(
         canonicalizeLeadSourceMentions(note, sourceOverrides),
+        sourceOverrides
+      )}`
+    );
+  }
+  // Partner announcement details ride every inbound live-transfer
+  // summary, including an empty capture: when the caller hung up during
+  // the ring, the referral text (property, price, location) is often the
+  // ONLY detail the team gets. Wrapper stripped; see
+  // partnerReferralDetails. Outbound keeps the Call briefing line above.
+  const referralDetails = !outbound && !hideLead
+    ? partnerReferralDetails(input.flowContextNote)
+    : null;
+  if (referralDetails) {
+    lines.push(
+      `Referral details: ${applyOwnerFacingSourceNames(
+        canonicalizeLeadSourceMentions(referralDetails, sourceOverrides),
         sourceOverrides
       )}`
     );
