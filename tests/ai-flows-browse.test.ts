@@ -686,6 +686,73 @@ describe("decideForEach", () => {
     });
   });
 
+  it("does not fail the first pass when every failure is retryable unstamped", () => {
+    // Bugbot on #2577: fail_first_pass fired before retryUnstamped was
+    // evaluated, so a first pass whose attempted labels were all
+    // ambiguous aborted the sweep and never attempted rows beyond the
+    // cap. Unstamped rows get their one bounded re-stamp retry instead;
+    // the flag in progress is what bounds it.
+    expect(
+      decideForEach(
+        fe({
+          items: 10,
+          succeeded: 0,
+          failed: 6,
+          remaining: 4,
+          unstamped: 6,
+          errors: ["ambiguous label"]
+        }),
+        null,
+        20
+      )
+    ).toEqual({
+      kind: "continue",
+      progress: { passes: 1, updated: 0, lastLeft: 10, unstampedRetry: true }
+    });
+  });
+
+  it("fails loudly when the bounded unstamped retry also applies nothing", () => {
+    // Deferring the first-pass failure for one re-stamp pass must not
+    // soften it into a quiet drained/no_progress finish: with zero
+    // updated across the whole sweep the run is still retry-safe, so
+    // the loud failure is preserved on the retry pass, whether rows
+    // remain beyond the cap or all of them fit under it, and whether
+    // the retry failures are unstamped again or plain failures.
+    const prior = { passes: 1, updated: 0, lastLeft: 10, unstampedRetry: true };
+    expect(
+      decideForEach(
+        fe({
+          items: 10,
+          succeeded: 0,
+          failed: 6,
+          remaining: 4,
+          unstamped: 6,
+          errors: ["ambiguous label"]
+        }),
+        prior,
+        20
+      )
+    ).toEqual({ kind: "fail_first_pass", attempted: 6, error: "ambiguous label" });
+    expect(
+      decideForEach(
+        fe({ items: 4, succeeded: 0, failed: 4, remaining: 0, unstamped: 4, errors: ["ambiguous"] }),
+        { passes: 1, updated: 0, lastLeft: 4, unstampedRetry: true },
+        20
+      )
+    ).toEqual({ kind: "fail_first_pass", attempted: 4, error: "ambiguous" });
+    expect(
+      decideForEach(
+        fe({ items: 4, succeeded: 0, failed: 4, errors: ["Provide Update: no matching control"] }),
+        { passes: 1, updated: 0, lastLeft: 4, unstampedRetry: true },
+        20
+      )
+    ).toEqual({
+      kind: "fail_first_pass",
+      attempted: 4,
+      error: "Provide Update: no matching control"
+    });
+  });
+
   it("continues when the cap truncated the list and the pass made progress", () => {
     expect(decideForEach(fe({ items: 30, succeeded: 6, failed: 24, remaining: 24 }), null, 20)).toEqual({
       kind: "continue",

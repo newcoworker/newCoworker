@@ -532,11 +532,6 @@ export function decideForEach(
     }
     return { kind: "done", passes, updated, left: 0, terminal: "list_drained" };
   }
-  if (fe.succeeded === 0 && passes === 1) {
-    // Nothing was applied, so failing the run is retry-safe, and a selector
-    // or portal that broke for EVERY card must stay loud (today's semantics).
-    return { kind: "fail_first_pass", attempted: fe.items - fe.remaining, error: fe.errors[0] ?? "" };
-  }
   // Unstamped rows (a re-render dropped their identity stamp and their
   // label was ambiguous in the live DOM) are still owed and retryable
   // as-is: a fresh pass re-snapshots and re-stamps them. Without this, a
@@ -546,8 +541,24 @@ export function decideForEach(
   // zero-progress pass chained only for unstamped rows gets one retry,
   // so a portal that strips stamps on every render stops (drained or
   // no_progress, left still truthful) instead of burning the pass cap.
+  // This must be decided BEFORE the first-pass failure below: a first
+  // pass where every attempted label was ambiguous is exactly the
+  // retryable case, and failing it there would abort the sweep before
+  // the bounded retry (and before rows beyond the cap are attempted).
   const retryUnstamped =
     (fe.unstamped ?? 0) > 0 && (fe.succeeded > 0 || prior?.unstampedRetry !== true);
+  if (fe.succeeded === 0 && !retryUnstamped && (passes === 1 || updated === 0)) {
+    // Nothing was applied in the whole sweep, so failing the run is
+    // retry-safe, and a selector or portal that broke for EVERY card
+    // must stay loud. That covers a plain all-failed first pass
+    // (unstamped 0: broken selectors fail immediately) and the bounded
+    // unstamped retry also applying nothing: deferring the loud failure
+    // for one re-stamp pass must not turn it into a quiet drained or
+    // no_progress finish. Once anything has been updated, a zero pass
+    // instead ends as no_progress below, since the run is no longer
+    // cleanly retryable from scratch.
+    return { kind: "fail_first_pass", attempted: fe.items - fe.remaining, error: fe.errors[0] ?? "" };
+  }
   if (fe.remaining === 0 && !retryUnstamped) {
     return { kind: "done", passes, updated, left, terminal: "list_drained" };
   }

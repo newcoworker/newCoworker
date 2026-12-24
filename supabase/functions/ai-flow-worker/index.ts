@@ -10761,9 +10761,11 @@ async function browseActionStepAttempt(
           result: { finalUrl: parsed.finalUrl, ...listDebug }
         };
       case "fail_first_pass":
-        // Every attempted item failed on the FIRST pass → the selectors are
-        // wrong (or every page changed). Fail so we notice; nothing was
-        // applied, so a retry won't double-update.
+        // Every attempted item failed and nothing has been applied in the
+        // whole sweep (a plain first pass, or the bounded unstamped retry
+        // also applying nothing) -> the selectors are wrong (or every page
+        // changed). Fail so we notice; nothing was applied, so a retry
+        // won't double-update.
         return {
           kind: "fail",
           error: `browse_action: all ${decision.attempted} attempted list item(s) failed${
