@@ -51,6 +51,44 @@ describe("named screenshots worker wiring", () => {
     expect(worker).toContain("`lead-screenshot-${shotIndex + 1}.jpg`");
   });
 
+  it("passes owner-direct media through the nudge park sender", () => {
+    // The initial owner-direct text parks as pause_agent/operational; the
+    // park sender must forward outcome.mediaUrls or opted-in screenshots
+    // are dropped from that first text (nudges stay text-only).
+    expect(worker).toContain(
+      [
+        "await sendOwnerSms(",
+        "            supabase,",
+        "            run,",
+        "            outcome.offerText,",
+        "            outcome.idempotencyKey,",
+        "            outcome.mediaUrls",
+        "          );"
+      ].join("\n")
+    );
+  });
+
+  it("aligns the latest shot before a blank-read early return", () => {
+    // browse_extract publishes the named shot on scope but the latest-shot
+    // var rides `out`, which the blankRead return skips; without aligning
+    // scope first, a continueOnFailure skip leaves an earlier stale path
+    // for a later latest-shot / "all" attach.
+    const blankAt = worker.indexOf("const blankRead = blankDetailsFailure(");
+    const assignAt = worker.indexOf("Object.assign(scope.vars, out);", blankAt);
+    expect(blankAt).toBeGreaterThan(-1);
+    expect(assignAt).toBeGreaterThan(blankAt);
+    expect(worker.slice(blankAt, assignAt)).toContain(
+      "if (action.screenshot) scope.vars.screenshot_path = shotPath;"
+    );
+    // browse_action assigns directly, clearing on a failed capture too.
+    expect(worker).toContain(
+      "if (action.screenshot) scope.vars.screenshot_path = screenshotPath;"
+    );
+    expect(worker).not.toContain(
+      "if (action.screenshot && screenshotPath) scope.vars.screenshot_path = screenshotPath;"
+    );
+  });
+
   it("signs owner-direct media only when explicitly opted in", () => {
     expect(worker).toContain("action.ownerDirectAttachScreenshots !== undefined");
     expect(worker).toContain(

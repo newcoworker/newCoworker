@@ -3265,7 +3265,13 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
         if (outcome.operational) {
           // Owner-direct alert/nudge: owner traffic rides the operational
           // (never refused) path, same as every other owner notice.
-          await sendOwnerSms(supabase, run, outcome.offerText, outcome.idempotencyKey);
+          await sendOwnerSms(
+            supabase,
+            run,
+            outcome.offerText,
+            outcome.idempotencyKey,
+            outcome.mediaUrls
+          );
         } else {
           await sendOfferSms(
             supabase,
@@ -9112,6 +9118,12 @@ async function browseStep(
     "browse_extract"
   );
   if (blankRead) {
+    // The named registry above already published/cleared on scope, but the
+    // latest-shot var only rides `out`, which this early return skips.
+    // Align it now (fresh path, or "" on a failed capture) so a
+    // continueOnFailure skip cannot attach an earlier step's stale shot
+    // via a later latest-shot or "all" selection.
+    if (action.screenshot) scope.vars.screenshot_path = shotPath;
     return {
       kind: "fail",
       error: blankRead,
@@ -10889,7 +10901,10 @@ async function browseActionStepAttempt(
   // to attach one (email/MMS). Writing it unconditionally would change which
   // screenshot a later attachScreenshot step picks up; visibility-only captures
   // ride along in the step result instead.
-  if (action.screenshot && screenshotPath) scope.vars.screenshot_path = screenshotPath;
+  // Assign even when empty: a failed capture clears the latest-shot var
+  // instead of leaving an earlier step's stale path for a later attach
+  // (including after a blank-read failure converted to a skip below).
+  if (action.screenshot) scope.vars.screenshot_path = screenshotPath;
   if (action.screenshotName) {
     // Publish under the name (an empty path clears a stale earlier shot of
     // the same name, mirroring the latest-shot clear on failed capture).
