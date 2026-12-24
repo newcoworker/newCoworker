@@ -54,6 +54,7 @@ import {
   buildPreCallBrief,
   canClaimArmedExpectedTransfer,
   expectedTransferAlertTextFromRunContext,
+  expectedTransferArmingRunBounds,
   expectedTransferCueFromRunContext,
   encodeHandoffClientState,
   isPartnerLiveTransferContext,
@@ -587,7 +588,16 @@ serve(async (req: Request) => {
    * indexed read, and best-effort by contract: an uninformed AI still beats a
    * dropped seller, so any failure returns the context unchanged.
    */
-  const withPreCallBrief = async (ctx: HandoffContext): Promise<HandoffContext> => {
+  // `claimCtx` is the PRE-FILTER context (before roster availability
+  // stripped unavailable teammates / rewrote summary recipients). It
+  // is used ONLY for the armed-window claim predicate: a flow whose
+  // sole link to the window is a human who is currently off must
+  // still claim its announcement. Routing, ringing, and the persisted
+  // session all keep the filtered `ctx`.
+  const withPreCallBrief = async (
+    ctx: HandoffContext,
+    claimCtx: HandoffContext = ctx
+  ): Promise<HandoffContext> => {
     const ai = ctx.ai_takeover;
     if (!ai) return ctx;
     const needle = (ai.brief_sms_contains ?? "").trim().toLowerCase();
@@ -650,7 +660,7 @@ serve(async (req: Request) => {
       const nowIso = new Date().toISOString();
       const { data: windowRow, error: windowErr } = await supabase
         .from("voice_expected_transfers")
-        .select("armed_by_flow_id, expires_at, to_e164")
+        .select("armed_by_flow_id, expires_at, to_e164, updated_at")
         .eq("business_id", businessId)
         .is("consumed_at", null)
         .gt("expires_at", nowIso)
@@ -670,12 +680,23 @@ serve(async (req: Request) => {
       let alertText = "";
       let cueFromE164 = "";
       if (typeof armedByFlowId === "string" && armedByFlowId) {
+        // Bound to the window's own horizon, NOT the 30-minute needle
+        // lookback: arm windows last up to 120 minutes, so late in a
+        // long window the arming run is far older than cutoffIso, and
+        // the newest run of the flow may be a different cue entirely.
+        // expectedTransferArmingRunBounds caps created_at at the arm
+        // instant (updated_at) and reaches one max window before it.
+        const runBounds = expectedTransferArmingRunBounds(
+          windowRow as { expires_at?: unknown; updated_at?: unknown },
+          Date.now()
+        );
         const { data: runRow, error: runErr } = await supabase
           .from("ai_flow_runs")
           .select("context")
           .eq("business_id", businessId)
           .eq("flow_id", armedByFlowId)
-          .gte("created_at", cutoffIso)
+          .gte("created_at", runBounds.sinceIso)
+          .lte("created_at", runBounds.untilIso)
           .order("created_at", { ascending: false })
           .limit(1)
           .maybeSingle();
@@ -694,7 +715,7 @@ serve(async (req: Request) => {
       // non-claimant.
       const windowToE164 = (windowRow as { to_e164?: unknown } | null)?.to_e164;
       if (
-        !canClaimArmedExpectedTransfer(ctx, {
+        !canClaimArmedExpectedTransfer(claimCtx, {
           callerE164: fromE164Informational,
           cueFromE164,
           windowToE164: typeof windowToE164 === "string" ? windowToE164 : null
@@ -1063,7 +1084,10 @@ serve(async (req: Request) => {
    * failed) so the caller falls through to the next routing source / the normal
    * AI path.
    */
-  const runHandoffChain = async (ctx: HandoffContext): Promise<Response | null> => {
+  const runHandoffChain = async (
+    ctx: HandoffContext,
+    claimCtx: HandoffContext = ctx
+  ): Promise<Response | null> => {
     const aiFirst = ctx.ai_takeover?.answer_first === true;
     const first = ctx.steps[0];
     if (!first && !aiFirst) {
@@ -1086,7 +1110,7 @@ serve(async (req: Request) => {
     // the call and the batch worker has not run a single step yet. An AI-first
     // chain whose humans are all unavailable still starts: the AI answers, and
     // a later fallback hangs up instead of ringing someone on time off.
-    const briefed = aiFirst ? await withPreCallBrief(ctx) : ctx;
+    const briefed = aiFirst ? await withPreCallBrief(ctx, claimCtx) : ctx;
     // Persist the session FIRST, the chain can only advance (call.bridged /
     // call.hangup → telnyx-voice-call-end) if a session row keyed by this A-leg
     // call_control_id exists. If the write fails, fall through rather than ringing
@@ -1354,7 +1378,9 @@ serve(async (req: Request) => {
           flow_id: flowRow.id,
           kind: "handoff"
         });
-        const handled = await runHandoffChain(ctx);
+        // Claim identity is the authored (pre-filter) context; the
+        // filtered ctx still drives routing and the session.
+        const handled = await runHandoffChain(ctx, plan.context);
         if (handled) return handled;
         // Could not start (no steps / session write), fall through to legacy.
       }
@@ -1400,7 +1426,7 @@ serve(async (req: Request) => {
           }
         });
       }
-      const handled = await runHandoffChain(ctx);
+      const handled = await runHandoffChain(ctx, built);
       if (handled) return handled;
     }
   }

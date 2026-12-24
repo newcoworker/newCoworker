@@ -249,7 +249,7 @@ describe("telnyx-voice-inbound wiring", () => {
     const src = readFileSync("supabase/functions/telnyx-voice-inbound/index.ts", "utf8");
     const at = src.indexOf("filterHandoffContext(plan.context, availability)");
     const stamp = src.indexOf('stampReachDialer(filtered, String(payload["connection_id"] ?? ""), toE164)');
-    const run = src.indexOf("const handled = await runHandoffChain(ctx);");
+    const run = src.indexOf("const handled = await runHandoffChain(ctx, plan.context);");
     expect(at).toBeGreaterThan(-1);
     expect(stamp).toBeGreaterThan(at);
     expect(run).toBeGreaterThan(stamp);

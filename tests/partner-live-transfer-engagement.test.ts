@@ -25,7 +25,9 @@ import { reachOutcomeShouldApply } from "../supabase/functions/_shared/voice_rea
 import {
   buildPreCallBrief,
   canClaimArmedExpectedTransfer,
+  EXPECTED_TRANSFER_MAX_WINDOW_MINUTES,
   expectedTransferAlertTextFromRunContext,
+  expectedTransferArmingRunBounds,
   expectedTransferCueFromRunContext
 } from "../supabase/functions/_shared/voice_handoff";
 
@@ -561,6 +563,77 @@ describe("partner announcement details", () => {
       )
     ).toBe(false);
     expect(canClaimArmedExpectedTransfer(null, {})).toBe(false);
+    // A stored/legacy context with no steps array at all still binds
+    // through its summary recipient, and binds nobody else.
+    const noSteps = {
+      ai_takeover: { notify_e164: "+16025550111", answer_first: true }
+    } as unknown as Parameters<typeof canClaimArmedExpectedTransfer>[0];
+    expect(
+      canClaimArmedExpectedTransfer(noSteps, { windowToE164: "+16025550111" })
+    ).toBe(true);
+    expect(
+      canClaimArmedExpectedTransfer(noSteps, { windowToE164: "+16025550122" })
+    ).toBe(false);
+  });
+
+  it("armed window claim uses the pre-filter humans, not the roster-filtered ones", () => {
+    // The armed human (+16025550122) is off, so filterHandoffContext
+    // stripped her ring step and rewrote the summary recipient. The
+    // filtered context alone cannot claim; the authored pre-filter
+    // context (what the inbound handler now passes as claimCtx) can,
+    // so the AI-first call still gets its announcement while routing
+    // keeps the filtered context.
+    const authored = {
+      ai_takeover: { notify_e164: "+16025550122", answer_first: true },
+      steps: [{ to_e164: "+16025550122", ring_secs: 20 }]
+    };
+    const filtered = {
+      ai_takeover: { notify_e164: "+16025550111", answer_first: true },
+      steps: []
+    };
+    const binding = {
+      callerE164: "+18335550100",
+      cueFromE164: "+18335550177",
+      windowToE164: "+16025550122"
+    };
+    expect(canClaimArmedExpectedTransfer(filtered, binding)).toBe(false);
+    expect(canClaimArmedExpectedTransfer(authored, binding)).toBe(true);
+  });
+
+  it("arming-run bounds cover the full window TTL and cap at the arm instant", () => {
+    expect(EXPECTED_TRANSFER_MAX_WINDOW_MINUTES).toBe(120);
+    // Armed 90 minutes ago for the max 120: the arming run (created
+    // just before the arm step) is far outside the 30-minute needle
+    // lookback, and a newer run of the same flow exists. Bounds must
+    // include the arming run and exclude anything created after the
+    // arm instant (updated_at on the unconsumed row).
+    const armedAt = "2026-12-24T20:00:00.000Z";
+    const bounds = expectedTransferArmingRunBounds(
+      { updated_at: armedAt, expires_at: "2026-12-24T22:00:00.000Z" },
+      Date.parse("2026-12-24T21:30:00.000Z")
+    );
+    expect(bounds.untilIso).toBe(armedAt);
+    expect(bounds.sinceIso).toBe("2026-12-24T18:00:00.000Z");
+    expect(bounds.sinceIso <= "2026-12-24T19:59:00.000Z").toBe(true);
+    expect(bounds.untilIso < "2026-12-24T21:00:00.000Z").toBe(true);
+    // Missing/unparseable updated_at degrades to the expiry; no
+    // usable stamp at all degrades to now. Never throws.
+    expect(
+      expectedTransferArmingRunBounds(
+        { updated_at: "nope", expires_at: "2026-12-24T22:00:00.000Z" },
+        0
+      )
+    ).toEqual({
+      sinceIso: "2026-12-24T20:00:00.000Z",
+      untilIso: "2026-12-24T22:00:00.000Z"
+    });
+    expect(
+      expectedTransferArmingRunBounds({ updated_at: 42 }, Date.parse(armedAt))
+    ).toEqual({ sinceIso: "2026-12-24T18:00:00.000Z", untilIso: armedAt });
+    expect(expectedTransferArmingRunBounds(null, Date.parse(armedAt))).toEqual({
+      sinceIso: "2026-12-24T18:00:00.000Z",
+      untilIso: armedAt
+    });
   });
 
   it("inbound brief: needle first, then armed expected transfer, then consume", () => {
@@ -577,7 +650,10 @@ describe("partner announcement details", () => {
     // the gate sits after those reads but before the SMS fallback and
     // the consume: a non-claimant earns no brief and burns no window,
     // while an ordinary matched partner flow can still claim.
-    const gateAt = brief.indexOf("!canClaimArmedExpectedTransfer(ctx, {");
+    // Claim predicate runs on the PRE-FILTER context: roster
+    // filtering may have stripped the armed human from ctx, and the
+    // announcement must not be lost with her.
+    const gateAt = brief.indexOf("!canClaimArmedExpectedTransfer(claimCtx, {");
     const smsFallbackAt = brief.indexOf("expected-transfer sms read failed");
     const consumeAt = brief.indexOf("consumed_call_control_id: callControlId");
     expect(needleAt).toBeGreaterThan(-1);
@@ -592,5 +668,24 @@ describe("partner announcement details", () => {
     expect(brief).toContain("expectedTransferAlertTextFromRunContext(");
     expect(brief).toContain("expectedTransferCueFromRunContext(");
     expect(brief).toContain("buildPreCallBrief(alertText)");
+    // Arming-run read is bound to the window horizon (arm instant
+    // minus max TTL, capped at the arm instant), never the 30-minute
+    // needle cutoff: windows last up to 120 minutes and a newer run
+    // of the same flow must not supply the announcement.
+    const boundsAt = brief.indexOf("expectedTransferArmingRunBounds(");
+    expect(boundsAt).toBeGreaterThan(windowAt);
+    expect(boundsAt).toBeLessThan(runAt);
+    const runQuery = brief.slice(boundsAt, gateAt);
+    expect(runQuery).toContain('.gte("created_at", runBounds.sinceIso)');
+    expect(runQuery).toContain('.lte("created_at", runBounds.untilIso)');
+    expect(runQuery).not.toContain("cutoffIso");
+    expect(brief).toContain(
+      '.select("armed_by_flow_id, expires_at, to_e164, updated_at")'
+    );
+    // Both chain entry points hand the brief their pre-filter
+    // context as the claim identity.
+    expect(src).toContain("await withPreCallBrief(ctx, claimCtx)");
+    expect(src).toContain("await runHandoffChain(ctx, plan.context)");
+    expect(src).toContain("await runHandoffChain(ctx, built)");
   });
 });

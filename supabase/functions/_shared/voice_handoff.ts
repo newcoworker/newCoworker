@@ -230,6 +230,47 @@ export function expectedTransferCueFromRunContext(context: unknown): string {
   return typeof trigger.from === "string" ? trigger.from.trim() : "";
 }
 
+/**
+ * Longest an arm_voice_transfer window can live. Mirrors the clamp in
+ * the step planner (windowMinutes 1..120); the arming-run read below
+ * must cover this horizon, not the 30-minute brief needle lookback,
+ * or a call arriving late in a long window loses its announcement
+ * and cue-sender binding.
+ */
+export const EXPECTED_TRANSFER_MAX_WINDOW_MINUTES = 120;
+
+/**
+ * Created-at bounds for finding the run that armed an expected-transfer
+ * window. The window row stores no run id, so the arming run is the
+ * newest run of `armed_by_flow_id` created no later than the arm
+ * instant: `updated_at` on an unconsumed row is that instant (the
+ * arming upsert touches it; only consumption updates the row after,
+ * and consumed rows are never read here). The upper bound is what
+ * stops a NEWER run of the same flow (a second cue that has not armed
+ * yet, or an unrelated trigger) from supplying the wrong announcement
+ * and cue sender. The lower bound reaches one max window before the
+ * arm instant, covering a run created well before its arm step ran
+ * (batch tick, earlier steps) and a call arriving at the very end of
+ * a 120-minute window, whose arming run is then ~2 hours old.
+ * Missing/unparseable stamps degrade to the expiry, then to now.
+ */
+export function expectedTransferArmingRunBounds(
+  windowRow: { expires_at?: unknown; updated_at?: unknown } | null | undefined,
+  nowMs: number
+): { sinceIso: string; untilIso: string } {
+  const parse = (value: unknown): number =>
+    typeof value === "string" ? Date.parse(value) : NaN;
+  const updatedMs = parse(windowRow?.updated_at);
+  const armedMs = Number.isFinite(updatedMs) ? updatedMs : parse(windowRow?.expires_at);
+  const untilMs = Number.isFinite(armedMs) ? armedMs : nowMs;
+  return {
+    sinceIso: new Date(
+      untilMs - EXPECTED_TRANSFER_MAX_WINDOW_MINUTES * 60_000
+    ).toISOString(),
+    untilIso: new Date(untilMs).toISOString()
+  };
+}
+
 /** Digits-only phone key; a leading US country code is not identity. */
 function phoneKey(value: string | null | undefined): string {
   const digits = (value ?? "").replace(/\D/g, "");
@@ -256,7 +297,11 @@ function phoneKey(value: string | null | undefined): string {
  *    humans (ring steps, reach ladder, summary recipients). The
  *    expected call was armed for that human; an unrelated flow that
  *    rings and notifies different people leaves the window untouched
- *    for the call it was armed for.
+ *    for the call it was armed for. Callers pass the PRE-FILTER
+ *    context: roster availability may have stripped that human (time
+ *    off, outside hours) from the routing context, but the flow's
+ *    authored humans are still its identity for the claim, and the
+ *    AI-first call still needs the announcement.
  *
  * Residual, by design: an unrelated flow sharing the armed human (the
  * owner is on most flows) can still claim. There is no stronger
