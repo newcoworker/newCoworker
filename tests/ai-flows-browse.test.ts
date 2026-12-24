@@ -767,10 +767,84 @@ describe("decideForEach", () => {
     // Everything still listed was done earlier in this run: items is 0 owed
     // but the list was seen (skipped > 0), which must not read as the
     // expired-magic-link contradiction even though work was owed before.
+    // The wait stabilized without timing out, so the snapshot is trusted to
+    // have seen the whole list: the owed rows are genuinely gone.
     expect(
       decideForEach(
-        fe({ items: 0, succeeded: 0, skipped: 10 }),
+        fe({
+          items: 0,
+          succeeded: 0,
+          skipped: 10,
+          listWait: { appeared: true, rows: 10, stable: true, timedOut: false, waitedMs: 900 }
+        }),
         { passes: 2, updated: 10, lastLeft: 4, processed: ["a".repeat(32)] },
+        20
+      )
+    ).toEqual({
+      kind: "done",
+      passes: 3,
+      updated: 10,
+      left: 0,
+      terminal: "list_drained"
+    });
+  });
+
+  it("a skip-only pass on an unproven snapshot preserves owed work as partial_list", () => {
+    // Bugbot on #2577: items 0 with skipped > 0 on a partial, virtualized,
+    // paginated, or timed-out snapshot can mean owed rows sit outside the
+    // DOM. Closing that as list_drained with left 0 silently drops them.
+    const prior = { passes: 2, updated: 10, lastLeft: 4, processed: ["a".repeat(32)] };
+    const partial = {
+      kind: "done",
+      passes: 3,
+      updated: 10,
+      left: 4,
+      terminal: "partial_list"
+    };
+    // Wait timed out while the list was still growing.
+    expect(
+      decideForEach(
+        fe({
+          items: 0,
+          succeeded: 0,
+          skipped: 6,
+          listWait: { appeared: true, rows: 6, stable: true, timedOut: true, waitedMs: 15000 }
+        }),
+        prior,
+        20
+      )
+    ).toEqual(partial);
+    // Wait never stabilized.
+    expect(
+      decideForEach(
+        fe({
+          items: 0,
+          succeeded: 0,
+          skipped: 6,
+          listWait: { appeared: true, rows: 6, stable: false, timedOut: false, waitedMs: 15000 }
+        }),
+        prior,
+        20
+      )
+    ).toEqual(partial);
+    // Older render service: no wait outcome reported at all.
+    expect(decideForEach(fe({ items: 0, succeeded: 0, skipped: 6 }), prior, 20)).toEqual(
+      partial
+    );
+  });
+
+  it("a skip-only pass with nothing owed before is drained even on an unproven snapshot", () => {
+    expect(decideForEach(fe({ items: 0, succeeded: 0, skipped: 6 }), null, 20)).toEqual({
+      kind: "done",
+      passes: 1,
+      updated: 0,
+      left: 0,
+      terminal: "list_drained"
+    });
+    expect(
+      decideForEach(
+        fe({ items: 0, succeeded: 0, skipped: 6 }),
+        { passes: 2, updated: 10, lastLeft: 0, processed: ["a".repeat(32)] },
         20
       )
     ).toEqual({

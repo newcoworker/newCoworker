@@ -408,14 +408,19 @@ export function capForEachList(hrefs) {
  *   1. the row's href, normalized (fragment and token-ish query params
  *      dropped, so a rotating session param cannot resurrect a done row);
  *   2. a strong data-*-id / element id on the row or its list container
- *      (UUID-shaped or long), but only when UNIQUE in the snapshot. Short
- *      values like row-1 / deal-101 are ignored: they are as likely to be
- *      list positions as deal ids, and a position-keyed identity would skip
- *      the wrong deal after a reorder. A generic repeated value identifies
- *      nothing either;
- *   3. a non-contact link nested in the row container (the deal page),
- *      again only when unique in the snapshot (an agent-profile link shared
- *      by every row must not collapse the list into one identity);
+ *      (UUID-shaped or long). Short values like row-1 / deal-101 are
+ *      ignored: they are as likely to be list positions as deal ids, and a
+ *      position-keyed identity would skip the wrong deal after a reorder;
+ *   3. a non-contact link nested in the row container (the deal page);
+ *      Both 2 and 3 ALWAYS carry the text identity from 4 as a suffix,
+ *      never gated on uniqueness in the current snapshot: whether a strong
+ *      id or link is unique depends on which sibling rows the filter kept
+ *      this pass, so a uniqueness gate flips a processed row between
+ *      id:/link: and text: when a sibling leaves or joins the filtered
+ *      set, the stored hash stops matching, and the deal is updated again
+ *      (Bugbot on #2577). The always-on suffix also keeps a generic shared
+ *      value (an agent id or profile link on every row) from collapsing
+ *      distinct rows into one identity, because their text differs;
  *   4. normalized row text plus normalized container text, with volatile
  *      fragments stripped (due dates, "awaiting update" badges, relative
  *      day counts): posting the update changes exactly those fragments, so
@@ -458,6 +463,33 @@ export function normalizeForEachRowText(text) {
   return out.replace(/\s+/g, " ").trim();
 }
 
+const FOREACH_ROTATING_PARAM_WORDS = new Set([
+  "token",
+  "auth",
+  "session",
+  "signature",
+  "sig",
+  "expires",
+  "secret"
+]);
+
+/**
+ * Is this query param a rotating credential? Matched on whole words only
+ * (snake/kebab/camel boundaries), never substrings: a substring test strips
+ * stable params like assigned, author, or signal, and distinct rows that
+ * differ only in one of those collapse into a single identity (Bugbot on
+ * #2577). authToken, session_id, x-amz-signature, and expires_at still go.
+ */
+function isRotatingForEachParam(name) {
+  const words = String(name)
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean);
+  return words.some((w) => FOREACH_ROTATING_PARAM_WORDS.has(w));
+}
+
 /**
  * Normalize a row href for identity: drop the fragment and token-ish query
  * params (they rotate between page loads), sort the rest. An unparseable
@@ -469,7 +501,7 @@ export function normalizeForEachHref(href) {
     const url = new URL(raw);
     url.hash = "";
     const kept = [...url.searchParams.entries()]
-      .filter(([k]) => !/token|auth|session|signature|sig|expires|secret/i.test(k))
+      .filter(([k]) => !isRotatingForEachParam(k))
       .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
     url.search = "";
     for (const [k, v] of kept) url.searchParams.append(k, v);
@@ -500,30 +532,24 @@ function isStrongForEachIdAttr(idAttr) {
 }
 
 export function assignForEachIdentities(rows) {
-  const countOf = (pick) => {
-    const counts = new Map();
-    for (const row of rows) {
-      const value = pick(row);
-      if (value) counts.set(value, (counts.get(value) ?? 0) + 1);
-    }
-    return counts;
-  };
-  const idAttrCounts = countOf((r) => r.idAttr || null);
-  const linkHrefCounts = countOf((r) =>
-    r.linkHref ? normalizeForEachHref(r.linkHref) : null
-  );
   return rows.map((row) => {
     if (row.href) return `href:${normalizeForEachHref(row.href)}`;
-    if (row.idAttr && isStrongForEachIdAttr(row.idAttr) && idAttrCounts.get(row.idAttr) === 1) {
-      return `id:${row.idAttr}`;
-    }
-    const link = row.linkHref ? normalizeForEachHref(row.linkHref) : null;
-    if (link && linkHrefCounts.get(link) === 1) return `link:${link}`;
     const textKey = normalizeForEachRowText(row.text).slice(0, 160);
     const containerKey = normalizeForEachRowText(row.containerText).slice(0, 240);
-    return containerKey && containerKey !== textKey
-      ? `text:${textKey}|${containerKey}`
-      : `text:${textKey}`;
+    const textIdentity =
+      containerKey && containerKey !== textKey
+        ? `text:${textKey}|${containerKey}`
+        : `text:${textKey}`;
+    // The text suffix is unconditional (see the block comment above): a
+    // strong id or nested link that is unique in THIS pass's filtered set
+    // may be shared in the next, and gating on that cardinality flips the
+    // identity form between passes and defeats the processed skip.
+    if (row.idAttr && isStrongForEachIdAttr(row.idAttr)) {
+      return `id:${row.idAttr}|${textIdentity}`;
+    }
+    const link = row.linkHref ? normalizeForEachHref(row.linkHref) : null;
+    if (link) return `link:${link}|${textIdentity}`;
+    return textIdentity;
   });
 }
 /**
@@ -961,7 +987,13 @@ async function performForEachRowInPlace(page, forEachLink, row, actions, opts = 
         // same-label row comes first. The text fallback is only for a list
         // that re-rendered and dropped the stamp, and only when the key was
         // unique in the snapshot; with a duplicated key and no stamp, failing
-        // this row beats opening (and updating) the wrong deal.
+        // this row beats opening (and updating) the wrong deal. The caller
+        // also disables the fallback entirely while a skip list is active:
+        // processed rows were filtered out of the snapshot, so an owed row's
+        // key looks unique there while the DOM still holds the processed
+        // same-label row (unmarked after a reload), and the fallback would
+        // reopen that processed deal (Bugbot on #2577). Failing the row is
+        // safe: the next pass re-snapshots and re-stamps it.
         const rowEl =
           rows.find(
             (el) => !el.dataset.ncForEachDone && el.dataset.ncForEachId === identityHash
@@ -982,7 +1014,7 @@ async function performForEachRowInPlace(page, forEachLink, row, actions, opts = 
         sel: forEachLink,
         key: row.key,
         identityHash: row.identityHash ?? "",
-        uniqueKey: row.uniqueKey === true
+        uniqueKey: row.uniqueKey === true && opts.allowTextFallback !== false
       }
     );
   } catch (e) {
@@ -1166,8 +1198,9 @@ export async function performForEach(page, forEachLink, actions, matchNames, lis
           }
           // A stable id, when the portal puts one on the row: data-*-id style
           // attributes or an element id with a digit in it (a bare word id is
-          // usually a shared hook, not a deal). Uniqueness is judged in Node
-          // across the whole snapshot; a repeated value identifies nothing.
+          // usually a shared hook, not a deal). Strength and the always-on
+          // text disambiguator are judged in Node (assignForEachIdentities);
+          // a repeated value still identifies its row via that suffix.
           let idAttr = null;
           for (const node of [el, container]) {
             for (const attr of [
@@ -1385,7 +1418,10 @@ export async function performForEach(page, forEachLink, actions, matchNames, lis
       }
       continue;
     }
-    const inPlace = await performForEachRowInPlace(page, forEachLink, row, actions, actionOpts);
+    const inPlace = await performForEachRowInPlace(page, forEachLink, row, actions, {
+      ...actionOpts,
+      allowTextFallback: skipSet.size === 0
+    });
     if (Array.isArray(inPlace.captures)) captures.push(...inPlace.captures);
     actionsCompleted += inPlace.completed;
     if (inPlace.error) {

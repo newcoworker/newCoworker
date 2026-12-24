@@ -1275,7 +1275,7 @@ describe("forEachLink row identity", () => {
     expect(a).toBe(b);
   });
 
-  it("prefers a unique id attribute, and ignores a repeated generic one", () => {
+  it("prefers a strong id attribute with a text suffix, and ignores a repeated generic one", () => {
     const [a, b] = assignForEachIdentities([
       row({ idAttr: "data-deal-id=9f2c1a4e-1111-4222-8333-444455556666" }),
       row({
@@ -1284,8 +1284,12 @@ describe("forEachLink row identity", () => {
         idAttr: "data-deal-id=9f2c1a4e-7777-4888-8999-aaaabbbbcccc"
       })
     ]);
-    expect(a).toBe("id:data-deal-id=9f2c1a4e-1111-4222-8333-444455556666");
-    expect(b).toBe("id:data-deal-id=9f2c1a4e-7777-4888-8999-aaaabbbbcccc");
+    expect(a).toBe(
+      "id:data-deal-id=9f2c1a4e-1111-4222-8333-444455556666|text:jane doe|jane doe 12 oak st"
+    );
+    expect(b).toBe(
+      "id:data-deal-id=9f2c1a4e-7777-4888-8999-aaaabbbbcccc|text:john smith|john smith 4 elm st"
+    );
 
     const [c, d] = assignForEachIdentities([
       row({ idAttr: "data-perf=today-row-1" }),
@@ -1312,11 +1316,11 @@ describe("forEachLink row identity", () => {
     expect(e).not.toBe(f);
   });
 
-  it("uses a unique nested deal link, and ignores a shared profile link", () => {
+  it("uses a nested deal link with a text suffix, so a shared profile link cannot collapse rows", () => {
     const [a] = assignForEachIdentities([
       row({ linkHref: "https://portal/deals/101?token=abc" })
     ]);
-    expect(a).toBe("link:https://portal/deals/101");
+    expect(a).toBe("link:https://portal/deals/101|text:jane doe|jane doe 12 oak st");
 
     const [b, c] = assignForEachIdentities([
       row({ linkHref: "https://portal/agents/amy" }),
@@ -1326,8 +1330,56 @@ describe("forEachLink row identity", () => {
         linkHref: "https://portal/agents/amy"
       })
     ]);
-    expect(b).not.toContain("agents/amy");
+    expect(b).toContain("agents/amy");
     expect(b).not.toBe(c);
+  });
+
+  it("keeps identity stable when a sibling sharing the id or link leaves the filtered set", () => {
+    // Bugbot on #2577: gating id/link identity on uniqueness in the current
+    // filtered set flipped a processed row between id:/link: and text: when
+    // a sibling row left (or joined) the filter, so the stored processed
+    // hash stopped matching and the deal was updated again. The identity
+    // must not depend on which other rows are in the snapshot.
+    const strongId = "data-deal-id=9f2c1a4e-1111-4222-8333-444455556666";
+    const alone = assignForEachIdentities([row({ idAttr: strongId })])[0];
+    const [sharedFirst] = assignForEachIdentities([
+      row({ idAttr: strongId }),
+      row({
+        text: "John Smith",
+        containerText: "John Smith 4 Elm St",
+        idAttr: strongId
+      })
+    ]);
+    expect(sharedFirst).toBe(alone);
+
+    const linkAlone = assignForEachIdentities([
+      row({ linkHref: "https://portal/agents/amy" })
+    ])[0];
+    const [linkSharedFirst] = assignForEachIdentities([
+      row({ linkHref: "https://portal/agents/amy" }),
+      row({
+        text: "John Smith",
+        containerText: "John Smith 4 Elm St",
+        linkHref: "https://portal/agents/amy"
+      })
+    ]);
+    expect(linkSharedFirst).toBe(linkAlone);
+  });
+
+  it("strips rotating href params on word boundaries only, keeping assigned/author/signal", () => {
+    // Substring matching stripped stable params (assigned contains "sig",
+    // author contains "auth", signal contains "sig"), collapsing distinct
+    // rows into one identity (Bugbot on #2577).
+    expect(
+      normalizeForEachHref(
+        "https://portal/card/9?assigned=amy&author=jo&signal=hot&authToken=x&session_id=y&x-amz-signature=z&expires_at=1&secretKey=k&sig=s&token=t"
+      )
+    ).toBe("https://portal/card/9?assigned=amy&author=jo&signal=hot");
+    const [a, b] = assignForEachIdentities([
+      row({ href: "https://portal/card/9?assigned=amy" }),
+      row({ href: "https://portal/card/9?assigned=jo" })
+    ]);
+    expect(a).not.toBe(b);
   });
 
   it("normalizes href identity across rotating token params and fragments", () => {

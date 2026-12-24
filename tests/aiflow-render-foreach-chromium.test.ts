@@ -787,4 +787,58 @@ describeChromium("forEachLink already-processed skip and marker filter", () => {
     },
     60_000
   );
+
+  it(
+    "with a skip list active, a dropped identity stamp fails the row instead of reopening the processed same-label deal",
+    async () => {
+      // Bugbot on #2577: the processed row is filtered out of the snapshot,
+      // so the owed same-label row's key looks unique there, while the DOM
+      // still holds the processed row unmarked after a reload. If a
+      // re-render drops the identity stamp, the unique-key text fallback
+      // would open the FIRST matching row: the processed deal. With a skip
+      // list active the fallback is disabled and the row fails safely; the
+      // next pass re-snapshots and re-stamps it.
+      const page = await browser!.newPage();
+      try {
+        const processed: DealFixtureRow = {
+          name: "Jane Doe",
+          addr: "12 Oak St",
+          badge: "Awaiting update"
+        };
+        const owed: DealFixtureRow = {
+          name: "Jane Doe",
+          addr: "99 Pine Ave",
+          badge: "Awaiting update"
+        };
+        await page.setContent(dealListPage([processed]));
+        const pass1 = await performForEach(page as never, DEAL_ROW_SEL, SAVE_ONLY(), null, null);
+        expect(pass1).toMatchObject({ items: 1, succeeded: 1, skipped: 0 });
+
+        await page.setContent(dealListPage([processed, owed]));
+        // Simulate the re-render dropping identity stamps as fast as the
+        // snapshot pass leaves them.
+        await page.evaluate(() => {
+          const observer = new MutationObserver(() => {
+            for (const el of document.querySelectorAll("[data-nc-for-each-id]")) {
+              el.removeAttribute("data-nc-for-each-id");
+            }
+          });
+          observer.observe(document.body, {
+            attributes: true,
+            attributeFilter: ["data-nc-for-each-id"],
+            subtree: true
+          });
+        });
+        const pass2 = await performForEach(page as never, DEAL_ROW_SEL, SAVE_ONLY(), null, null, {
+          skipIdentities: pass1.processedIdentities
+        });
+        expect(pass2).toMatchObject({ items: 1, succeeded: 0, failed: 1, skipped: 1 });
+        // Neither deal was saved: above all not the processed 12 Oak St.
+        expect(await dealSaved(page)).toEqual([]);
+      } finally {
+        await page.close();
+      }
+    },
+    60_000
+  );
 });

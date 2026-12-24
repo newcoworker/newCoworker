@@ -6311,20 +6311,11 @@ function StepFields({
               }
               help="A variable from an earlier step holding a list of names (comma/newline/semicolon separated). Only list links whose text contains one of those names are acted on. Leave blank to act on every matching link."
             />
-            <Field
-              label="Only loop over rows marked with one of these phrases (optional; comma separated)"
-              value={(step.forEachLinkMatchText ?? []).join(", ")}
-              onChange={(v) => {
-                const markers = v
-                  .split(",")
-                  .map((m) => m.trim())
-                  .filter(Boolean)
-                  .slice(0, 5);
-                patchStep(index, {
-                  forEachLinkMatchText: markers.length > 0 ? markers : undefined
-                });
-              }}
-              help="Static marker phrases, e.g. awaiting update. Only rows whose row text contains one of these are acted on, whatever tab or due date they sit under. Leave blank to act on every matching row."
+            <ForEachLinkMatchTextField
+              value={step.forEachLinkMatchText}
+              onChange={(markers) =>
+                patchStep(index, { forEachLinkMatchText: markers })
+              }
             />
             <label className={labelClass}>
               Actions to run once before the list is collected (optional; e.g. open the tab
@@ -9137,6 +9128,51 @@ function BrowseScreenshotNameFields({
         flow going
       </label>
     </>
+  );
+}
+
+/**
+ * Marker-phrase editor (forEachLinkMatchText): comma-separated static
+ * phrases. Keeps the raw text while typing and parses on blur, like
+ * FailWhenBlankField: parsing on every keystroke strips the space inside
+ * "awaiting update" and the trailing comma before a second phrase, so the
+ * phrases could never be typed (lupe low on #2577).
+ */
+function ForEachLinkMatchTextField({
+  value,
+  onChange
+}: {
+  value: string[] | undefined;
+  onChange: (next: string[] | undefined) => void;
+}) {
+  const saved = (value ?? []).join(", ");
+  const [draft, setDraft] = useState<string | null>(null);
+  const commit = (text: string) => {
+    const markers = text
+      .split(",")
+      .map((m) => m.trim())
+      .filter(Boolean)
+      .slice(0, 5);
+    onChange(markers.length > 0 ? markers : undefined);
+    setDraft(null);
+  };
+  return (
+    <div>
+      <label className={labelClass}>
+        Only loop over rows marked with one of these phrases (optional; comma separated)
+      </label>
+      <input
+        className={inputClass}
+        value={draft ?? saved}
+        onChange={(e) => setDraft(e.target.value)}
+        onBlur={(e) => commit(e.target.value)}
+      />
+      <p className="mt-1 text-[11px] text-parchment/40">
+        Static marker phrases, e.g. awaiting update. Only rows whose row text contains one of
+        these are acted on, whatever tab or due date they sit under. Leave blank to act on every
+        matching row.
+      </p>
+    </div>
   );
 }
 

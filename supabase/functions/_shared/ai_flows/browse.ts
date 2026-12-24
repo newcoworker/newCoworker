@@ -421,6 +421,13 @@ export function forEachResultVars(
  *    was still owed. An empty list is normally the finish line, but it cannot
  *    be one step after "24 still waiting", so this is a lost session or a
  *    dead link, not a completed sweep. `left` reports what was still owed.
+ *  - "partial_list": the pass saw only already-processed rows (items 0,
+ *    skipped > 0) while work was still owed, and the snapshot's completeness
+ *    was not proven (the list wait timed out, never stabilized, or an older
+ *    render service reported no wait outcome). A virtualized, paginated, or
+ *    still-hydrating list can show exactly that while owed rows sit outside
+ *    the DOM, so `left` preserves what was owed instead of closing the
+ *    sweep as drained (Bugbot on #2577).
  */
 export type ForEachDecision =
   | { kind: "fail_collect"; error: string }
@@ -431,7 +438,7 @@ export type ForEachDecision =
       passes: number;
       updated: number;
       left: number;
-      terminal: "list_drained" | "no_progress" | "pass_cap" | "lost_list";
+      terminal: "list_drained" | "no_progress" | "pass_cap" | "lost_list" | "partial_list";
     };
 
 /**
@@ -455,7 +462,11 @@ export type ForEachDecision =
  * the next pass sends them back as a skip list; `items` then counts only
  * rows still owed, and this arithmetic is unchanged. A pass that finds
  * nothing owed but skipped already-processed rows is drained, not a lost
- * list: the list is right there, everything on it is done.
+ * list: the list is right there, everything on it is done. The one
+ * exception is when the previous pass still owed work and this snapshot
+ * cannot prove it saw the whole list (wait timed out / never stabilized /
+ * no wait outcome reported): owed rows may simply be outside a partial
+ * DOM, so that ends as "partial_list" with the owed count preserved.
  */
 export function decideForEach(
   fe: ForEachSummary,
@@ -478,6 +489,19 @@ export function decideForEach(
     // previous pass's leftover keeps the owner alert truthful instead of
     // closing a half-finished sweep as clean.
     if ((fe.skipped ?? 0) > 0) {
+      // Everything VISIBLE was done earlier in this run. That is drained
+      // only if the snapshot can be trusted to have seen the whole list:
+      // a wait that timed out or never stabilized (or an older render
+      // service that reports no wait outcome at all) may have caught a
+      // partial, virtualized, or paginated view holding only processed
+      // rows, with owed rows outside the DOM. When the previous pass
+      // still owed work, preserve that count and say so instead of
+      // silently dropping the owed rows as a clean finish.
+      const lw = fe.listWait;
+      const snapshotComplete = lw !== undefined && lw.stable && !lw.timedOut;
+      if (prior && prior.lastLeft > 0 && !snapshotComplete) {
+        return { kind: "done", passes, updated, left: prior.lastLeft, terminal: "partial_list" };
+      }
       return { kind: "done", passes, updated, left: 0, terminal: "list_drained" };
     }
     if (prior && prior.lastLeft > 0) {
