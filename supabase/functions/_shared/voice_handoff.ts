@@ -62,6 +62,17 @@ export type HandoffAiTakeover = {
    * and a second press can mis-route a live call.
    */
   accept_sent?: boolean;
+  /**
+   * Partner live transfer (a partner line connects a live customer, e.g. a
+   * warm-forward reachTeammate flow, a brief-from-alert flow, or an armed
+   * expected-transfer window). Stamped at compile/brief time so the signal
+   * survives reach_targets being filtered out (teammate unavailable, dialer
+   * unstamped). With no authored accept_digits, planAiFirstAccept skips the
+   * default press-1/wait sequence for these calls: the customer is already
+   * on the line, so the AI speaks as soon as it answers instead of leaving
+   * seconds of dead air. Explicit accept_digits always win.
+   */
+  partner_live_transfer?: boolean;
 };
 
 /**
@@ -180,14 +191,54 @@ export function aiFirstDelaySeconds(
  * announcement ends is not accepted at all, whereas a shorter final pause only
  * risks the AI greeting a beat early.
  */
-export function planAiFirstAccept(ai: HandoffAiTakeover | null): {
+/**
+ * Is this AI-first context a partner live transfer, where a live customer is
+ * already connected when the AI answers? Signals, strongest first: the
+ * compile/brief-time `partner_live_transfer` stamp, a warm-forward
+ * reach_targets ladder, a partner-alert brief needle, or a pre-call brief
+ * already stamped as context_note (needle match or armed expected-transfer
+ * window). An ordinary AI-first inbound flow carries none of these and keeps
+ * the historical default accept sequence. No tenant or partner names: the
+ * flow's own configuration is the signal.
+ */
+export function isPartnerLiveTransferContext(
+  ctx: Pick<HandoffContext, "ai_takeover" | "reach_targets"> | null | undefined
+): boolean {
+  const ai = ctx?.ai_takeover;
+  if (!ai) return false;
+  if (ai.partner_live_transfer === true) return true;
+  if ((ctx?.reach_targets?.targets ?? []).some((t) => t.e164.trim().length > 0)) return true;
+  if ((ai.brief_sms_contains ?? "").trim()) return true;
+  if ((ai.context_note ?? "").trim()) return true;
+  return false;
+}
+
+export function planAiFirstAccept(
+  ai: HandoffAiTakeover | null,
+  opts?: { partnerLiveTransfer?: boolean }
+): {
   /** Every wait resolved to a concrete number, so the caller just sleeps it. */
   digits: Array<{ digit: string; after_seconds: number }>;
   mediaStartSeconds: number;
 } {
   const authored = Array.isArray(ai?.accept_digits) ? ai!.accept_digits : null;
-  const source: readonly AcceptDigit[] =
-    authored && authored.length > 0 ? authored : AI_FIRST_DEFAULT_ACCEPT;
+  const hasAuthored = Boolean(authored && authored.length > 0);
+  // Partner live transfer with NO authored accept digits: the customer is
+  // already on the line, so there is no IVR to accept and no announcement to
+  // wait out. Press nothing and attach media immediately (an authored
+  // media_start_seconds pause is still honored below). The default press-1
+  // sequence cost 5s of dead air on these calls and callers hung up in it.
+  // Explicit accept_digits (even malformed ones, which fall back to the
+  // default press below) and ordinary AI-first inbound calls are unchanged.
+  if (!hasAuthored && opts?.partnerLiveTransfer === true) {
+    const wantedMedia =
+      ai?.media_start_seconds === undefined ? 0 : coerceDelaySeconds(ai.media_start_seconds);
+    return {
+      digits: [],
+      mediaStartSeconds: Math.min(wantedMedia, AI_FIRST_MAX_DELAY_SECONDS)
+    };
+  }
+  const source: readonly AcceptDigit[] = hasAuthored ? authored! : AI_FIRST_DEFAULT_ACCEPT;
   const digits: Array<{ digit: string; after_seconds: number }> = [];
   let spent = 0;
   for (const raw of source) {
@@ -456,6 +507,7 @@ export function buildHandoffContext(input: {
           : {}),
         ...(ivrGate ? { ivr_gate: ivrGate } : {}),
         ...(o.accept_sent === true ? { accept_sent: true } : {}),
+        ...(o.partner_live_transfer === true ? { partner_live_transfer: true } : {}),
         ...(typeof o.context_note === "string" && o.context_note.trim()
           ? { context_note: o.context_note.trim() }
           : {})

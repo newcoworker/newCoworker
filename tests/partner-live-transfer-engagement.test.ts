@@ -261,7 +261,7 @@ describe("caller_gone reach stamp", () => {
     const { supabase, telnyx, events } = ladderHarness([{}]);
     const controller = new AbortController();
     const result = await runReachLadder(
-      supabase as Parameters<typeof runReachLadder>[0],
+      supabase as unknown as Parameters<typeof runReachLadder>[0],
       telnyx,
       {
         businessId: "biz-1",
@@ -289,7 +289,7 @@ describe("caller_gone reach stamp", () => {
       { reach: { attempt: 0, status: "no_answer", b_leg: "b-leg-1" } }
     ]);
     const result = await runReachLadder(
-      supabase as Parameters<typeof runReachLadder>[0],
+      supabase as unknown as Parameters<typeof runReachLadder>[0],
       telnyx,
       {
         businessId: "biz-1",

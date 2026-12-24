@@ -3968,6 +3968,23 @@ describe("voice trigger + voice steps", () => {
       ).toContain("before the AI speaks");
     });
 
+    it("partner live transfer with no acceptDigits is not charged the default press", () => {
+      // reachTeammate / brief flows speak immediately with no authored
+      // digits, so an authored media pause up to the full budget fits.
+      const def = parseAiFlowDefinition(
+        aiFirstFlow({
+          answerFirst: true,
+          briefFromSmsContaining: "Partner Referral",
+          mediaStartSeconds: 5
+        })
+      );
+      expect(validateDefinitionSemantics(def)).toEqual([]);
+      // Ordinary AI-first still counts default press (3s) + media (5s).
+      expect(
+        issuesFor(aiFirstFlow({ answerFirst: true, mediaStartSeconds: 5 }))
+      ).toContain("before the AI speaks");
+    });
+
     it("accepts answerFirst on its own, with the engine defaults doing the pressing", () => {
       const def = parseAiFlowDefinition(aiFirstFlow({ answerFirst: true }));
       expect(validateDefinitionSemantics(def)).toEqual([]);

@@ -54,6 +54,7 @@ import {
   buildPreCallBrief,
   expectedTransferAlertTextFromRunContext,
   encodeHandoffClientState,
+  isPartnerLiveTransferContext,
   planAiFirstAccept,
   type HandoffContext
 } from "../_shared/voice_handoff.ts";
@@ -636,10 +637,15 @@ serve(async (req: Request) => {
       const nowIso = new Date().toISOString();
       const { data: windowRow, error: windowErr } = await supabase
         .from("voice_expected_transfers")
-        .select("armed_by_flow_id")
+        .select("armed_by_flow_id, expires_at")
         .eq("business_id", businessId)
         .is("consumed_at", null)
         .gt("expires_at", nowIso)
+        // business_id is the PK so at most one row can match today, but
+        // order+limit keeps maybeSingle from erroring if that ever changes,
+        // and expires_at identifies the selected window generation below.
+        .order("expires_at", { ascending: true })
+        .limit(1)
         .maybeSingle();
       if (windowErr) {
         console.error("ai-first: expected-transfer brief read failed", windowErr);
@@ -693,20 +699,35 @@ serve(async (req: Request) => {
         }
       }
       const note = buildPreCallBrief(alertText);
-      if (!note) return ctx;
-      // Consume conditionally: only a still-active window stamps, so a
-      // concurrent claim is never clobbered. A lost stamp does not drop
-      // the brief this call already earned.
-      const { error: consumeErr } = await supabase
+      // An armed window matched this call even when no announcement text
+      // was found: it is still a partner live transfer, so stamp the
+      // signal (planAiFirstAccept then skips the default press-1 wait).
+      // The window stays unconsumed, as before, when no brief was earned.
+      if (!note) {
+        return { ...ctx, ai_takeover: { ...ai, partner_live_transfer: true } };
+      }
+      // Consume conditionally, scoped to the SELECTED window: business_id
+      // is the PK, and matching its expires_at means a window re-armed
+      // (new expiry) between the read and this update is never consumed
+      // by this call. A lost stamp does not drop the brief already earned.
+      const selectedExpiresAt = (windowRow as { expires_at?: unknown } | null)?.expires_at;
+      let consume = supabase
         .from("voice_expected_transfers")
         .update({ consumed_at: nowIso, consumed_call_control_id: callControlId })
         .eq("business_id", businessId)
         .is("consumed_at", null)
         .gt("expires_at", nowIso);
+      if (typeof selectedExpiresAt === "string" && selectedExpiresAt) {
+        consume = consume.eq("expires_at", selectedExpiresAt);
+      }
+      const { error: consumeErr } = await consume;
       if (consumeErr) {
         console.error("ai-first: expected-transfer consume failed", consumeErr);
       }
-      return { ...ctx, ai_takeover: { ...ai, context_note: note } };
+      return {
+        ...ctx,
+        ai_takeover: { ...ai, context_note: note, partner_live_transfer: true }
+      };
     } catch (e) {
       console.error("ai-first: pre-call brief lookup threw", e);
     }
@@ -880,7 +901,9 @@ serve(async (req: Request) => {
     // afterwards rather than letting the partner give the lead away).
     const accept = gated
       ? { digits: [] as Array<{ digit: string; after_seconds: number }>, mediaStartSeconds: 0 }
-      : planAiFirstAccept(ai);
+      : planAiFirstAccept(ai, {
+          partnerLiveTransfer: isPartnerLiveTransferContext(ctx)
+        });
     let acceptSent = false;
     for (const press of accept.digits) {
       if (press.after_seconds > 0) await sleepMs(press.after_seconds * 1000);
@@ -989,9 +1012,11 @@ serve(async (req: Request) => {
       event: "voice_ai_first_started",
       message: gated
         ? `AI answered the call from ${fromE164Informational} itself and is listening for the prompt to press ${ai.ivr_gate?.digit}`
-        : `AI answered the call from ${fromE164Informational} itself, pressed ${accept.digits
-            .map((d) => d.digit)
-            .join("")}, and is handling the conversation`,
+        : accept.digits.length > 0
+          ? `AI answered the call from ${fromE164Informational} itself, pressed ${accept.digits
+              .map((d) => d.digit)
+              .join("")}, and is handling the conversation`
+          : `AI answered the call from ${fromE164Informational} itself and is handling the conversation`,
       payload: {
         call_control_id: callControlId,
         from: fromE164Informational,

@@ -258,11 +258,17 @@ describe("telnyx-voice-inbound expected-transfer claim (contract)", () => {
     expect(handler).toMatch(
       /from\("voice_expected_transfers"\)\s*\.update\(\{ consumed_at: [\s\S]*?\.is\("consumed_at", null\)\s*\.gt\("expires_at", [\s\S]*?\.select\("to_e164, whisper"\)/
     );
-    // Runs AFTER the per-caller routing sources (exact matches win) and
-    // logs + telemetry when it fires.
-    expect(handler.indexOf('from("voice_caller_transfer_rules")')).toBeLessThan(
-      handler.indexOf('from("voice_expected_transfers")')
+    // The ROUTING claim runs AFTER the per-caller routing sources (exact
+    // matches win) and logs + telemetry when it fires. Anchor on the claim
+    // update itself, not the first voice_expected_transfers mention: the
+    // pre-call brief helper (withPreCallBrief) legitimately reads/consumes
+    // the armed window earlier for AI-first calls that already matched a
+    // voice flow, which is a separate path from this routing claim.
+    const claimAt = handler.indexOf(
+      '.update({ consumed_at: new Date().toISOString(), consumed_call_control_id: callControlId })'
     );
+    expect(claimAt).toBeGreaterThan(-1);
+    expect(handler.indexOf('from("voice_caller_transfer_rules")')).toBeLessThan(claimAt);
     expect(handler).toContain("voice_expected_transfer_matched");
   });
 

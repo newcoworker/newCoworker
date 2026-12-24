@@ -3181,13 +3181,24 @@ export function validateVoiceFlow(def: AiFlowDefinition): string[] {
       // acceptOnPrompt exempt: the webhook answers and attaches media with no
       // waiting at all, and the press happens later on the bridge's own clock.
       if (s.answerFirst && !s.acceptOnPrompt) {
-        const total = aiFirstDelaySeconds(
-          // No acceptDigits at all still costs the default press.
-          s.acceptDigits === undefined
-            ? [undefined]
-            : s.acceptDigits.map((d) => d.afterSeconds),
-          s.mediaStartSeconds
-        );
+        // Partner live transfer (warm-forward reachTeammate or a partner
+        // alert brief): a live customer is already connected, so with no
+        // authored acceptDigits the engine presses nothing and attaches
+        // media immediately. Count exactly that, or a partner flow with a
+        // longer authored media pause would be rejected for a default
+        // press it never makes. Ordinary AI-first inbound (neither signal)
+        // still costs the default press + media pause.
+        const partnerLiveTransfer = Boolean(s.reachTeammate || s.briefFromSmsContaining);
+        const total =
+          partnerLiveTransfer && s.acceptDigits === undefined
+            ? aiFirstDelaySeconds([], s.mediaStartSeconds ?? 0)
+            : aiFirstDelaySeconds(
+                // No acceptDigits at all still costs the default press.
+                s.acceptDigits === undefined
+                  ? [undefined]
+                  : s.acceptDigits.map((d) => d.afterSeconds),
+                s.mediaStartSeconds
+              );
         if (total > AI_FIRST_MAX_DELAY_SECONDS) {
           issues.push(
             `Step "${s.id}" waits ${total}s before the AI speaks; keep the accept digits plus mediaStartSeconds at or under ${AI_FIRST_MAX_DELAY_SECONDS}s (it all runs inside one webhook).`
