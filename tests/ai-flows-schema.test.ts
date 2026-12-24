@@ -4969,9 +4969,10 @@ describe("named screenshots and skippable browser steps (schema)", () => {
       }
     ]
   });
-  const clone = () => JSON.parse(JSON.stringify(namedFlow())) as ReturnType<typeof namedFlow> & {
-    steps: Array<Record<string, unknown>>;
-  };
+  const clone = () =>
+    JSON.parse(JSON.stringify(namedFlow())) as Omit<ReturnType<typeof namedFlow>, "steps"> & {
+      steps: Array<Record<string, unknown>>;
+    };
   const issuesFor = (flow: unknown) =>
     validateDefinitionSemantics(aiFlowDefinitionSchema.parse(flow));
 

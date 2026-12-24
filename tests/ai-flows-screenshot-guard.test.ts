@@ -114,6 +114,8 @@ describe("named screenshot registry", () => {
     // A failed re-capture (empty path) removes the name entirely.
     reg = publishNamedScreenshot(reg, "houses", "");
     expect(parseScreenshotRegistry(reg).map((e) => e.name)).toEqual(["lead_info", "more_info"]);
+    // Clearing a name that was never published leaves the registry unchanged.
+    expect(publishNamedScreenshot(reg, "never_published", "   ")).toBe(reg);
     expect(SCREENSHOT_REGISTRY_VAR).toBe("__screenshot_paths");
   });
 
