@@ -115,14 +115,18 @@ export function decidePartnerRingCompletion(input: {
 }
 
 /**
- * Coordinator cue carrying a finished ring's failure detail to Gemini. The
- * ladder's exhaustion details are already model-facing collect-and-book
- * scripts; a short internal code (a config error, a thrown execute) is not,
- * so it is replaced with the same honest script rather than spoken raw.
+ * Coordinator cue carrying a finished ring's failure detail to Gemini.
+ * Only a detail the executor explicitly flagged `speakableDetail` (an
+ * authored model-facing collect-and-book script) is carried through.
+ * Anything else (a config code, a thrown execute's error message, however
+ * long) is internal text the caller must never hear, so it is replaced
+ * with the same honest script rather than spoken raw. Length is not
+ * evidence of speakability: a thrown error message is routinely longer
+ * than any script threshold.
  */
-export function partnerRingExhaustedCue(detail: string): string {
+export function partnerRingExhaustedCue(detail: string, speakableDetail = false): string {
   const script =
-    detail.trim().length > 40
+    speakableDetail && detail.trim().length > 0
       ? detail.trim()
       : "The team could not pick up right now. The caller is live on the line: " +
         "do not read the voicemail script. Apologize briefly, finish collecting " +

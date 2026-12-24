@@ -929,8 +929,11 @@ export interface IntakeAlertContext {
    */
   transferFailed: boolean;
   /**
-   * The warm transfer actually bridged to a human (`reach_bridged` stamp,
-   * `reach.status = "answered"`, or `transfer_initiated`). The close
+   * The warm transfer actually bridged to a human (`reach_bridged` stamp
+   * or `transfer_initiated`). `reach.status = "answered"` is NOT proof:
+   * the ladder stamps it when the B leg picks up, including voicemail,
+   * before AMD clearance and before any bridge, so counting it would
+   * suppress the intake SMS on an unbridged answer. The close
    * handler suppresses the missed-handoff summary on an inbound bridged
    * call: the team did not miss anything (Dec 21 2026: teammate answered
    * and bridged, yet the missed-handoff SMS still sent on AI detach).
@@ -1037,9 +1040,6 @@ export function extractIntakeAlertContext(ctx: unknown): IntakeAlertContext {
       (c.reach_bridged !== null &&
         c.reach_bridged !== undefined &&
         c.reach_bridged !== false) ||
-      (typeof c.reach === "object" &&
-        c.reach !== null &&
-        (c.reach as Record<string, unknown>).status === "answered") ||
       c.transfer_initiated === true
   };
 }

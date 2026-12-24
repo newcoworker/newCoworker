@@ -272,6 +272,13 @@ export type TransferCapability = {
      * error) leaves it unset.
      */
     skipLiveLead?: boolean;
+    /**
+     * Set only when `detail` is an authored model-facing script that may
+     * be injected into a speak-aloud coordinator cue (the inbound-forward
+     * exhaustion and gate-refusal details). Unflagged details, including
+     * thrown error messages, are internal and never spoken to the caller.
+     */
+    speakableDetail?: boolean;
   }>;
   /**
    * Detach the AI from the call after a SUCCESSFUL warm transfer: stop the
@@ -3441,7 +3448,12 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
         // the unhandled rejection from tearing down every active call on the
         // VPS under Node >= 15.
         void (async () => {
-          let result: { ok: boolean; detail?: string; skipLiveLead?: boolean };
+          let result: {
+            ok: boolean;
+            detail?: string;
+            skipLiveLead?: boolean;
+            speakableDetail?: boolean;
+          };
           try {
             result = await opts.transfer!.execute({ reason, signal: transferAbort.signal });
           } catch (err) {
@@ -3525,7 +3537,10 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
               });
               try {
                 session.sendRealtimeInput({
-                  text: partnerRingExhaustedCue(result.detail)
+                  text: partnerRingExhaustedCue(
+                    result.detail,
+                    result.speakableDetail === true
+                  )
                 });
               } catch (err) {
                 console.error("gemini-bridge: partner ring cue failed", err);

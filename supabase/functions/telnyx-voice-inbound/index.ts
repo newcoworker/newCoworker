@@ -627,6 +627,12 @@ serve(async (req: Request) => {
       // An authored context note already briefs the AI; never overwrite it
       // with an expected-transfer announcement.
       if ((ai.context_note ?? "").trim()) return ctx;
+      // Only a partner-eligible call may claim the armed window. Without
+      // this gate any unrelated AI-first caller matching some other flow
+      // would receive the partner announcement, be stamped
+      // partner_live_transfer, and consume the one-shot window so the
+      // expected partner call could no longer claim it.
+      if (!isPartnerLiveTransferContext(ctx)) return ctx;
       // Expected-transfer fallback: a separate SMS cue flow replied to the
       // partner and armed voice_expected_transfers, but this call matched
       // a fromE164 voice flow first, so the armed window (and the partner

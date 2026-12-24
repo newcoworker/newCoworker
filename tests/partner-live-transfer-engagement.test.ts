@@ -149,17 +149,28 @@ describe("engage caller during the ring", () => {
     });
   });
 
-  it("exhaustion cue carries the collect-and-book script, never a raw code", () => {
+  it("exhaustion cue carries only a flagged speakable script, never raw detail", () => {
     const script =
       "Gabrielle could not pick up right now; finish collecting their name " +
       "and callback number, then offer a phone call back with Gabrielle.";
-    expect(partnerRingExhaustedCue(script)).toBe(
+    expect(partnerRingExhaustedCue(script, true)).toBe(
       `[Coordinator, speak aloud now] ${script}`
     );
     const fallback = partnerRingExhaustedCue("transfer not configured");
     expect(fallback).not.toContain("transfer not configured");
     expect(fallback).toContain("could not pick up");
     expect(fallback).toContain("capture_lead");
+    // A thrown execute error is routinely longer than any script: length
+    // alone must never make internal text speakable to the caller.
+    const thrown =
+      "transfer error: fetch failed connecting to the telephony provider " +
+      "after three retries with socket hang up ECONNRESET";
+    const thrownCue = partnerRingExhaustedCue(thrown);
+    expect(thrownCue).not.toContain("transfer error");
+    expect(thrownCue).not.toContain("ECONNRESET");
+    expect(thrownCue).toContain("could not pick up");
+    // Even flagged, an empty detail falls back to the honest script.
+    expect(partnerRingExhaustedCue("   ", true)).toContain("could not pick up");
   });
 
   it("bridge answers the tool before the ladder runs, only on inbound forward", () => {
@@ -173,7 +184,7 @@ describe("engage caller during the ring", () => {
     expect(engage).toBeGreaterThan(-1);
     expect(immediate).toBeGreaterThan(engage);
     expect(execute).toBeGreaterThan(immediate);
-    expect(src).toContain("partnerRingExhaustedCue(result.detail)");
+    expect(src).toContain("result.speakableDetail === true");
   });
 });
 
@@ -355,10 +366,13 @@ describe("honest owner alerts", () => {
 
   it("bridged stamps suppress the missed-handoff summary", () => {
     expect(extractIntakeAlertContext({ reach_bridged: { attempt: 0 } }).transferBridged).toBe(true);
+    // reach.status "answered" only means the B leg picked up (voicemail
+    // included) before AMD clearance and any bridge: not a bridge, so the
+    // intake SMS must not be suppressed on it alone.
     expect(
       extractIntakeAlertContext({ reach: { attempt: 0, status: "answered" } })
         .transferBridged
-    ).toBe(true);
+    ).toBe(false);
     expect(extractIntakeAlertContext({ transfer_initiated: true }).transferBridged).toBe(true);
     expect(extractIntakeAlertContext({ reach_bridged: null }).transferBridged).toBe(false);
     expect(
@@ -447,12 +461,17 @@ describe("partner announcement details", () => {
     const brief = src.slice(src.indexOf("const withPreCallBrief"));
     const needleAt = brief.indexOf("if (needle)");
     const authoredAt = brief.indexOf("if ((ai.context_note ?? \"\").trim()) return ctx;");
+    // The armed window may only be claimed by a partner-eligible call: an
+    // unrelated AI-first caller must leave it untouched for the expected
+    // partner call, so the eligibility gate sits before the window read.
+    const gateAt = brief.indexOf("if (!isPartnerLiveTransferContext(ctx)) return ctx;");
     const windowAt = brief.indexOf('.from("voice_expected_transfers")');
     const runAt = brief.indexOf('.from("ai_flow_runs")');
     const consumeAt = brief.indexOf("consumed_call_control_id: callControlId");
     expect(needleAt).toBeGreaterThan(-1);
     expect(authoredAt).toBeGreaterThan(needleAt);
-    expect(windowAt).toBeGreaterThan(authoredAt);
+    expect(gateAt).toBeGreaterThan(authoredAt);
+    expect(windowAt).toBeGreaterThan(gateAt);
     expect(runAt).toBeGreaterThan(windowAt);
     expect(consumeAt).toBeGreaterThan(runAt);
     expect(brief).toContain('.is("consumed_at", null)');

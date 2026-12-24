@@ -2457,7 +2457,12 @@ async function bootGeminiCall(args: {
             // retrying the tool on this call. Not a live-lead failure, so
             // the bridge must not arm transferFailedLiveLead (Bugbot
             // c7AYyIz).
-            return { ok: false, detail: LEAD_VOICEMAIL_DETAIL, skipLiveLead: true };
+            return {
+              ok: false,
+              detail: LEAD_VOICEMAIL_DETAIL,
+              skipLiveLead: true,
+              speakableDetail: true
+            };
           }
           if (result.detail === "lead_not_live") {
             // The gate refused before any dial: the line is not confirmed
@@ -2465,7 +2470,12 @@ async function bootGeminiCall(args: {
             // may retry when a person answers. Not a live-lead failure,
             // so the bridge must not arm transferFailedLiveLead (Bugbot
             // c7AYyIz).
-            return { ok: false, detail: LEAD_NOT_LIVE_DETAIL, skipLiveLead: true };
+            return {
+              ok: false,
+              detail: LEAD_NOT_LIVE_DETAIL,
+              skipLiveLead: true,
+              speakableDetail: true
+            };
           }
           // A genuine failure with the lead still on the line: the bridge
           // stamps it via onTransferFailedLive when it arms the live-lead
@@ -2480,8 +2490,9 @@ async function bootGeminiCall(args: {
             return {
               ok: false,
               detail: forwardIntake
-              ? inboundForwardFailedDetail("dials_refused", forwardAgent, forwardCanBook)
-              : transferFailedDetail("dials_refused")
+                ? inboundForwardFailedDetail("dials_refused", forwardAgent, forwardCanBook)
+                : transferFailedDetail("dials_refused"),
+              speakableDetail: true
             };
           }
           // The honest failure the persona's script depends on: the
@@ -2494,7 +2505,8 @@ async function bootGeminiCall(args: {
             ok: false,
             detail: forwardIntake
               ? inboundForwardFailedDetail("nobody_answered", forwardAgent, forwardCanBook)
-              : transferFailedDetail("nobody_answered")
+              : transferFailedDetail("nobody_answered"),
+            speakableDetail: true
           };
         }
         console.log("voice-bridge: reach ladder bridged", {

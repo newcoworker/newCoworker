@@ -195,9 +195,11 @@ export function aiFirstDelaySeconds(
  * Is this AI-first context a partner live transfer, where a live customer is
  * already connected when the AI answers? Signals, strongest first: the
  * compile/brief-time `partner_live_transfer` stamp, a warm-forward
- * reach_targets ladder, a partner-alert brief needle, or a pre-call brief
- * already stamped as context_note (needle match or armed expected-transfer
- * window). An ordinary AI-first inbound flow carries none of these and keeps
+ * reach_targets ladder, or a partner-alert brief needle. A bare
+ * context_note is NOT a signal: an authored model note uses the same
+ * field, so counting it would let an ordinary AI-first call skip the
+ * default press-1 sequence. An ordinary AI-first inbound flow carries
+ * none of these and keeps
  * the historical default accept sequence. No tenant or partner names: the
  * flow's own configuration is the signal.
  */
@@ -209,7 +211,6 @@ export function isPartnerLiveTransferContext(
   if (ai.partner_live_transfer === true) return true;
   if ((ctx?.reach_targets?.targets ?? []).some((t) => t.e164.trim().length > 0)) return true;
   if ((ai.brief_sms_contains ?? "").trim()) return true;
-  if ((ai.context_note ?? "").trim()) return true;
   return false;
 }
 

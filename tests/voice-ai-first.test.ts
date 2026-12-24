@@ -212,7 +212,12 @@ describe("isPartnerLiveTransferContext", () => {
       isPartnerLiveTransferContext(ctx({}, { targets: [{ name: "Sam", e164: "+16025550122" }] }))
     ).toBe(true);
     expect(isPartnerLiveTransferContext(ctx({ brief_sms_contains: "Partner Referral" }))).toBe(true);
-    expect(isPartnerLiveTransferContext(ctx({ context_note: "brief" }))).toBe(true);
+    // A bare context_note is not a partner signal: an authored model note
+    // uses the same field, so it must not skip the default press-1 wait.
+    expect(isPartnerLiveTransferContext(ctx({ context_note: "brief" }))).toBe(false);
+    expect(
+      isPartnerLiveTransferContext(ctx({ answer_first: true, context_note: "ask about roof" }))
+    ).toBe(false);
     // Ordinary AI-first inbound: answerFirst alone is not a partner signal.
     expect(isPartnerLiveTransferContext(ctx({ answer_first: true }))).toBe(false);
     expect(isPartnerLiveTransferContext(ctx({}, { targets: [] }))).toBe(false);
