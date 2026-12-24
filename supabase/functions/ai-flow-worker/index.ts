@@ -275,6 +275,7 @@ import {
   EMPTYISH_RECIPIENTS,
   MAX_WAIT_MINUTES,
   SHARE_URL_TOKEN,
+  browserStepFailureOutcome,
   emailExtractTransportOutcome,
   planStep,
   resolveCallWindowZone,
@@ -590,8 +591,12 @@ import {
 import { isTestModeTrigger, simulateTestAction } from "../_shared/ai_flows/test_mode.ts";
 import { executeAddTableRow } from "../_shared/ai_flows/custom_table_row.ts";
 import {
+  SCREENSHOT_REGISTRY_VAR,
   flowMediaSent,
-  tenantScreenshotPath
+  parseScreenshotRegistry,
+  publishNamedScreenshot,
+  selectScreenshotPaths,
+  type AttachScreenshots
 } from "../_shared/ai_flows/screenshot_guard.ts";
 import { isBackfillSkipExistingTrigger } from "../_shared/ai_flows/backfill.ts";
 import {
@@ -958,6 +963,13 @@ type Scope = {
   // waits resolve instantly. Derived from trigger.test_mode each claim (the
   // trigger scope persists verbatim, so the flag survives parks/resumes).
   testMode?: boolean;
+  /**
+   * Named screenshots the CURRENT browser step actually published (or
+   * cleared on an empty capture). Lets a continueOnFailure skip tell a
+   * fresh capture from a stale same-name shot left by an earlier step:
+   * only the stale one is cleared. Transient, never persisted.
+   */
+  namedScreenshotPublished?: Set<string>;
   // The flow's own name, read each claim. A lead's SOURCE on the Tasks page
   // is derived from it (see _shared/leads/source_label.ts) because the flow
   // that files a lead is what names its origin: "Clever Lead - Accept",
@@ -6750,6 +6762,16 @@ async function runStep(
     }
   }
   if (!plan.ok) {
+    // A browser step that opted into continueOnFailure skips even when the
+    // failure is at plan time (e.g. its urlVar never filled because an
+    // earlier portal read came up empty): the offer behind it still goes.
+    if (
+      (step.type === "browse_extract" || step.type === "browse_action") &&
+      step.continueOnFailure === true
+    ) {
+      if (step.screenshotName) clearNamedScreenshot(scope, step.screenshotName);
+      return browserStepFailureOutcome(true, plan.error);
+    }
     return { kind: "fail", error: plan.error };
   }
   const action = plan.action;
@@ -6801,7 +6823,12 @@ async function runStep(
       Object.assign(scope.vars, action.vars);
       return { kind: "ok", result: { vars: action.vars } };
     case "browse":
-      return browseStep(supabase, run, index, scope, action);
+      return withBrowserContinueOnFailure(
+        action.continueOnFailure === true,
+        scope,
+        action.screenshotName,
+        () => browseStep(supabase, run, index, scope, action)
+      );
     case "extract_text":
       return extractTextStep(supabase, run, scope, action);
     case "email_extract":
@@ -6909,10 +6936,15 @@ async function runStep(
     case "browse_action":
       // step.id keys the chained-sweep progress var and the published
       // `<id>_updated`/`<id>_left` vars, edit-proof the way route_step_id is.
-      if (isHomeLightContactDetailsStep(step)) {
-        return runHomeLightContactDetails(supabase, run, index, scope, action, step.id);
-      }
-      return browseActionStep(supabase, run, index, scope, action, step.id);
+      return withBrowserContinueOnFailure(
+        action.continueOnFailure === true,
+        scope,
+        action.screenshotName,
+        () =>
+          isHomeLightContactDetailsStep(step)
+            ? runHomeLightContactDetails(supabase, run, index, scope, action, step.id)
+            : browseActionStep(supabase, run, index, scope, action, step.id)
+      );
     case "recall_url":
       return recallUrlStep(supabase, run, scope, action);
     case "upsert_customer":
@@ -9052,6 +9084,21 @@ async function browseStep(
   // capture/upload can never leave a stale path from an earlier browse.
   const shotPath = await storeScreenshotBestEffort(supabase, run, index, page.screenshotBase64);
   if (action.screenshot) out.screenshot_path = shotPath;
+  if (action.screenshotName) {
+    // Directly on scope (not via `out`): publish state, not extraction, so
+    // a blank-parse failure converted to a continueOnFailure skip still
+    // clears a stale same-name shot instead of attaching it later.
+    if (shotPath) {
+      scope.vars[SCREENSHOT_REGISTRY_VAR] = publishNamedScreenshot(
+        scope.vars[SCREENSHOT_REGISTRY_VAR],
+        action.screenshotName,
+        shotPath
+      );
+    } else {
+      clearNamedScreenshot(scope, action.screenshotName);
+    }
+    markNamedScreenshotPublished(scope, action.screenshotName);
+  }
   // Store the page source alongside the screenshot (diagnostic only, never an
   // attach var) so the run timeline can link "View page source" for the shot.
   const srcPath = shotPath ? await storeSourceBestEffort(supabase, run, index, page.html) : "";
@@ -10843,6 +10890,20 @@ async function browseActionStepAttempt(
   // screenshot a later attachScreenshot step picks up; visibility-only captures
   // ride along in the step result instead.
   if (action.screenshot && screenshotPath) scope.vars.screenshot_path = screenshotPath;
+  if (action.screenshotName) {
+    // Publish under the name (an empty path clears a stale earlier shot of
+    // the same name, mirroring the latest-shot clear on failed capture).
+    if (screenshotPath) {
+      scope.vars[SCREENSHOT_REGISTRY_VAR] = publishNamedScreenshot(
+        scope.vars[SCREENSHOT_REGISTRY_VAR],
+        action.screenshotName,
+        screenshotPath
+      );
+    } else {
+      clearNamedScreenshot(scope, action.screenshotName);
+    }
+    markNamedScreenshotPublished(scope, action.screenshotName);
+  }
 
   // Same-pass extraction: when the step asked for `fields`, read them out of the
   // page text the render service returned AFTER the actions (e.g. the accepted
@@ -11438,32 +11499,112 @@ function runClaimer(run: RunRow, scope: Scope): BroadcastMember | null {
 }
 
 /**
- * Sign a short-lived URL for the screenshot the flow published.
- *
- * The published path is `scope.vars.screenshot_path`. Each step that asks to
- * publish overwrites it, so the var is already the latest shot the flow chose
- * to send. Failure pages, login-failure shots, and debug captures are stored
- * for the timeline and are not published, so they must not replace this path.
- * Returns null (and logs) when nothing was published or signing fails.
+ * Run one browser step under its continueOnFailure opt-in: a fail outcome
+ * or a thrown transient fault becomes a recorded skip so the run carries
+ * on to the lead text / team offer. Without the opt-in both propagate
+ * exactly as today (fail outcome, or throw into the retry path). Park /
+ * defer / end-run outcomes are never converted.
  */
-async function screenshotMmsUrl(
+function markNamedScreenshotPublished(scope: Scope, name: string): void {
+  (scope.namedScreenshotPublished ??= new Set()).add(name);
+}
+
+/**
+ * Remove a named screenshot and, when the latest-shot var still points at
+ * that same path, clear it too so an "all" attach cannot resurrect the
+ * cleared shot as the unnamed latest. A different latest shot is kept.
+ */
+function clearNamedScreenshot(scope: Scope, name: string): void {
+  const previous = parseScreenshotRegistry(scope.vars[SCREENSHOT_REGISTRY_VAR]).find(
+    (entry) => entry.name === name
+  );
+  scope.vars[SCREENSHOT_REGISTRY_VAR] = publishNamedScreenshot(
+    scope.vars[SCREENSHOT_REGISTRY_VAR],
+    name,
+    ""
+  );
+  if (previous && scope.vars.screenshot_path === previous.path) {
+    scope.vars.screenshot_path = "";
+  }
+}
+
+async function withBrowserContinueOnFailure(
+  continueOnFailure: boolean,
+  scope: Scope,
+  screenshotName: string | undefined,
+  runStep: () => Promise<StepOutcome>
+): Promise<StepOutcome> {
+  if (screenshotName) scope.namedScreenshotPublished?.delete(screenshotName);
+  if (!continueOnFailure) return runStep();
+  // A converted failure must not leave a stale same-name shot from an
+  // earlier step attached later. A shot this step itself published (even
+  // if a later extraction in the same step then failed) is fresh and
+  // stays; publish sites mark it via markNamedScreenshotPublished.
+  const clearStale = () => {
+    if (screenshotName && !scope.namedScreenshotPublished?.has(screenshotName)) {
+      clearNamedScreenshot(scope, screenshotName);
+    }
+  };
+  try {
+    const outcome = await runStep();
+    if (outcome.kind !== "fail") return outcome;
+    clearStale();
+    console.warn(`${outcome.error} (continuing: browser step opted into continueOnFailure)`);
+    return browserStepFailureOutcome(true, outcome.error, outcome.result);
+  } catch (e) {
+    clearStale();
+    const error = e instanceof Error ? e.message : String(e);
+    console.warn(`${error} (continuing: browser step opted into continueOnFailure)`);
+    const diag = e instanceof StepDiagnosticError ? e.result : undefined;
+    return browserStepFailureOutcome(true, error, diag);
+  }
+}
+
+/** True when a send/offer step asked for any screenshot attachment. */
+function wantsScreenshots(action: {
+  attachScreenshot?: boolean;
+  attachScreenshots?: AttachScreenshots;
+}): boolean {
+  return action.attachScreenshot === true || action.attachScreenshots !== undefined;
+}
+
+/**
+ * Sign short-lived URLs for the screenshots a step attaches, in order.
+ *
+ * Without `attach` this is the legacy single latest shot
+ * (`scope.vars.screenshot_path`, overwritten by each publishing step).
+ * With a name list / "all" it is the named registry selection (max 3, see
+ * selectScreenshotPaths). Failure pages, login-failure shots, and debug
+ * captures are stored for the timeline and are not published, so they can
+ * never be selected. Every path passes the tenant guard before signing:
+ * the vars share scope.vars with extraction outputs, whose values inbound
+ * text controls (see screenshot_guard.ts). A shot that fails to sign is
+ * dropped; the text still goes out with the rest.
+ */
+async function screenshotMmsUrls(
   supabase: Supabase,
   run: RunRow,
-  scope: Scope
-): Promise<string | null> {
-  // Tenant guard: only a path under THIS run's business prefix is signable.
-  // The var shares scope.vars with extraction outputs, whose values inbound
-  // text controls (see screenshot_guard.ts).
-  const path = tenantScreenshotPath(run.business_id, scope.vars.screenshot_path);
-  if (!path) return null;
-  const { data: signed, error } = await supabase.storage
-    .from(SCREENSHOT_BUCKET)
-    .createSignedUrl(path, SCREENSHOT_MMS_URL_TTL_S);
-  if (error || !signed?.signedUrl) {
-    console.error("screenshot MMS sign failed", error?.message ?? "no signed url");
-    return null;
+  scope: Scope,
+  attach?: AttachScreenshots
+): Promise<string[]> {
+  const paths = selectScreenshotPaths(
+    run.business_id,
+    scope.vars[SCREENSHOT_REGISTRY_VAR],
+    attach,
+    scope.vars.screenshot_path
+  );
+  const urls: string[] = [];
+  for (const path of paths) {
+    const { data: signed, error } = await supabase.storage
+      .from(SCREENSHOT_BUCKET)
+      .createSignedUrl(path, SCREENSHOT_MMS_URL_TTL_S);
+    if (error || !signed?.signedUrl) {
+      console.error("screenshot MMS sign failed", error?.message ?? "no signed url");
+      continue;
+    }
+    urls.push(signed.signedUrl);
   }
-  return signed.signedUrl;
+  return urls;
 }
 
 /**
@@ -13876,12 +14017,12 @@ async function sendSmsStep(
   // Only a step that asked for the screenshot attaches one. A teammate text
   // with attachScreenshot false is that way on purpose (HomeLight stops
   // route and route_text from MMS-ing the post-claim overlay).
-  const lookedForMedia = action.attachScreenshot;
-  const screenshotUrl =
+  const lookedForMedia = wantsScreenshots(action);
+  const screenshotUrls =
     lookedForMedia && !isInternationalSmsDestination(destinationCountry)
-      ? await screenshotMmsUrl(supabase, run, scope)
-      : null;
-  const mediaUrls = [action.mediaUrl, screenshotUrl].filter(
+      ? await screenshotMmsUrls(supabase, run, scope, action.attachScreenshots)
+      : [];
+  const mediaUrls = [action.mediaUrl, ...screenshotUrls].filter(
     (u): u is string => typeof u === "string" && u.length > 0
   );
   // A TEXT to an international destination with no P2P gateway configured
@@ -14317,10 +14458,10 @@ async function sendGroupSmsStep(
 
   // Group recipients are domestic by the partition above, so a browse
   // screenshot can ride as MMS. Signed once and shared across the legs.
-  const groupScreenshot = action.attachScreenshot
-    ? await screenshotMmsUrl(supabase, run, scope)
-    : null;
-  const groupMediaUrls = [action.mediaUrl, groupScreenshot].filter(
+  const groupScreenshots = wantsScreenshots(action)
+    ? await screenshotMmsUrls(supabase, run, scope, action.attachScreenshots)
+    : [];
+  const groupMediaUrls = [action.mediaUrl, ...groupScreenshots].filter(
     (u): u is string => typeof u === "string" && u.length > 0
   );
 
@@ -14710,6 +14851,8 @@ type FlowEmailArgs = {
   subject: string;
   body: string;
   attachScreenshot: boolean;
+  /** Named screenshots to attach instead of only the latest. Wins over attachScreenshot. */
+  attachScreenshots?: AttachScreenshots;
   /** Rendered `business-docs:<documentId>` ref to attach (Resend path only). */
   attachDocumentRef?: string;
   /**
@@ -14850,48 +14993,56 @@ async function deliverFlowEmail(
     storage_path: string;
     bucket: string;
   }[] = [];
-  // Copy (or refuse) the screenshot before any send. A copy failure throws
-  // out of this await, so the Resend fetch below does not run. The result is
-  // the return value: assigning it inside the callback would leave the outer
-  // binding narrowed to the initial "omit" for the type checker.
-  const shot: FlowEmailScreenshot = await sendFlowEmailAfterScreenshot({
-    resolve: async () => {
-      if (!action.attachScreenshot) return { action: "omit" };
-      // The published path only. A folder listing would also see failure and
-      // debug shots the flow never published (see screenshotMmsUrl).
-      const path = tenantScreenshotPath(run.business_id, scope.vars.screenshot_path);
-      if (!path) return { action: "omit" };
-      return resolveFlowEmailScreenshot({
-        businessId: run.business_id,
-        sourcePath: path,
-        filename: SCREENSHOT_FILENAME,
-        download: async (objectPath) => {
-          const { data, error } = await supabase.storage.from(SCREENSHOT_BUCKET).download(objectPath);
-          if (error) return { data: null, error: { message: error.message } };
-          if (!data) return { data: null, error: null };
-          return { data: new Uint8Array(await data.arrayBuffer()), error: null };
-        },
-        upload: async (bucket, dest, body) => {
-          const { error: upErr } = await supabase.storage.from(bucket).upload(dest, body, {
-            contentType: "image/jpeg",
-            upsert: true
-          });
-          return { error: upErr ? { message: upErr.message } : null };
-        },
-        log: (message, details) => console.error(message, details)
-      });
-    },
-    send: async (ready) => ready
-  });
-  if (shot.action === "fail") {
-    return { kind: "fail", error: shot.error };
-  }
-  if (shot.action === "attach") {
-    attachments.push({
-      filename: shot.meta.filename,
-      content: bytesToBase64(shot.bytes)
+  // Copy (or refuse) each attached screenshot before any send. A copy
+  // failure throws out of this await, so the Resend fetch below does not
+  // run. Selection is the published paths only (latest, or the named
+  // registry list / "all"): a folder listing would also see failure and
+  // debug shots the flow never published (see screenshotMmsUrls). Every
+  // path is tenant-guarded inside selectScreenshotPaths.
+  const shotPaths = wantsScreenshots(action)
+    ? selectScreenshotPaths(
+        run.business_id,
+        scope.vars[SCREENSHOT_REGISTRY_VAR],
+        action.attachScreenshots,
+        scope.vars.screenshot_path
+      )
+    : [];
+  for (const [shotIndex, path] of shotPaths.entries()) {
+    const filename =
+      shotIndex === 0 ? SCREENSHOT_FILENAME : `lead-screenshot-${shotIndex + 1}.jpg`;
+    const shot: FlowEmailScreenshot = await sendFlowEmailAfterScreenshot({
+      resolve: async () =>
+        resolveFlowEmailScreenshot({
+          businessId: run.business_id,
+          sourcePath: path,
+          filename,
+          download: async (objectPath) => {
+            const { data, error } = await supabase.storage.from(SCREENSHOT_BUCKET).download(objectPath);
+            if (error) return { data: null, error: { message: error.message } };
+            if (!data) return { data: null, error: null };
+            return { data: new Uint8Array(await data.arrayBuffer()), error: null };
+          },
+          upload: async (bucket, dest, body) => {
+            const { error: upErr } = await supabase.storage.from(bucket).upload(dest, body, {
+              contentType: "image/jpeg",
+              upsert: true
+            });
+            return { error: upErr ? { message: upErr.message } : null };
+          },
+          log: (message, details) => console.error(message, details)
+        }),
+      send: async (ready) => ready
     });
-    attachmentMetas.push(shot.meta);
+    if (shot.action === "fail") {
+      return { kind: "fail", error: shot.error };
+    }
+    if (shot.action === "attach") {
+      attachments.push({
+        filename: shot.meta.filename,
+        content: bytesToBase64(shot.bytes)
+      });
+      attachmentMetas.push(shot.meta);
+    }
   }
   if (action.attachDocumentRef) {
     // Tenant gate: the ref must resolve to a READY document row keyed on THIS
@@ -16273,9 +16424,9 @@ async function notifyLeadOwnerStep(
   // Signed once and reused on every delivery of this step, and only when
   // the step asked. International recipients drop it (text-only gateway);
   // a missing shot sends the text.
-  const screenshotUrl = action.attachScreenshot
-    ? await screenshotMmsUrl(supabase, run, scope)
-    : null;
+  const screenshotUrls = wantsScreenshots(action)
+    ? await screenshotMmsUrls(supabase, run, scope, action.attachScreenshots)
+    : [];
 
   // The contact owner, plus whoever claimed the lead when that is a
   // different phone. Time off drops them unless the account owner is the
@@ -16344,7 +16495,7 @@ async function notifyLeadOwnerStep(
         const text = prepareSmsBody(
           applyLeadAlertCategoryHeader(run.business_id, `[AiFlow] ${shortened.text}`)
         );
-        const ownerMedia = domesticMmsUrls(recipient.phone, [screenshotUrl]);
+        const ownerMedia = domesticMmsUrls(recipient.phone, screenshotUrls);
         // The contact owner's key stays `aiflow-lead-owner:${run}:${index}` so
         // a retry does not send them a second copy. An extra claimer gets a
         // suffix so their send is not swallowed as that duplicate.
@@ -16404,7 +16555,7 @@ async function notifyLeadOwnerStep(
           );
           const thisMedia = flowMediaSent(ownerMedia);
           mediaSent = mediaSent || thisMedia;
-          if (action.attachScreenshot) {
+          if (wantsScreenshots(action)) {
             await logFlowTextMedia(supabase, run, {
               to: recipient.phone,
               mediaSent: thisMedia,
@@ -16459,7 +16610,7 @@ async function notifyLeadOwnerStep(
       index,
       scope,
       action,
-      screenshotUrl
+      screenshotUrls
     );
     if (alerted) {
       await recordTarget("team_broadcast");
@@ -16479,7 +16630,7 @@ async function notifyLeadOwnerStep(
       kind: "notify_owner",
       message: action.message
     },
-    screenshotUrl ? [screenshotUrl] : undefined
+    screenshotUrls.length > 0 ? screenshotUrls : undefined
   );
   // The forward number is the business owner. A teammate who claimed this
   // lead is a different phone, and the owner-fallback path would otherwise
@@ -16496,16 +16647,16 @@ async function notifyLeadOwnerStep(
         run,
         index,
         action.message,
-        screenshotUrl,
+        screenshotUrls,
         claimer,
-        action.attachScreenshot === true
+        wantsScreenshots(action)
       );
     }
   }
   const ownerMediaSent = ownerTo
-    ? flowMediaSent(domesticMmsUrls(ownerTo, [screenshotUrl]))
+    ? flowMediaSent(domesticMmsUrls(ownerTo, screenshotUrls))
     : false;
-  if (ownerTo && action.attachScreenshot) {
+  if (ownerTo && wantsScreenshots(action)) {
     await logFlowTextMedia(supabase, run, {
       to: ownerTo,
       mediaSent: ownerMediaSent,
@@ -16549,7 +16700,7 @@ async function sendClaimerNotice(
   run: RunRow,
   index: number,
   message: string,
-  screenshotUrl: string | null,
+  screenshotUrls: string[],
   claimer: BroadcastMember,
   lookedForMedia: boolean
 ): Promise<string | null> {
@@ -16582,7 +16733,7 @@ async function sendClaimerNotice(
   const text = prepareSmsBody(
     applyLeadAlertCategoryHeader(run.business_id, `[AiFlow] ${shortened.text}`)
   );
-  const media = domesticMmsUrls(claimer.phone, [screenshotUrl]);
+  const media = domesticMmsUrls(claimer.phone, screenshotUrls);
   let sent = false;
   try {
     const send = await sendQuotaReservedSms(supabase, run.business_id, {
@@ -16649,7 +16800,7 @@ async function alertBroadcastTeam(
   index: number,
   scope: Scope,
   action: Extract<StepAction, { kind: "notify_lead_owner" }>,
-  screenshotUrl: string | null
+  screenshotUrls: string[]
 ): Promise<StepOutcome | null> {
   const { data, error } = await supabase
     .from("ai_flow_team_members")
@@ -16726,7 +16877,7 @@ async function alertBroadcastTeam(
     const text = prepareSmsBody(
       applyLeadAlertCategoryHeader(run.business_id, `[AiFlow] ${shortened.text}`)
     );
-    const teamMedia = domesticMmsUrls(phone, [screenshotUrl]);
+    const teamMedia = domesticMmsUrls(phone, screenshotUrls);
     let sent = false;
     try {
       const send = await sendQuotaReservedSms(supabase, run.business_id, {
@@ -16776,7 +16927,7 @@ async function alertBroadcastTeam(
       );
       const thisMedia = flowMediaSent(teamMedia);
       mediaSent = mediaSent || thisMedia;
-      if (action.attachScreenshot) {
+      if (wantsScreenshots(action)) {
         await logFlowTextMedia(supabase, run, {
           to: phone,
           mediaSent: thisMedia,
@@ -18951,7 +19102,9 @@ async function routeToTeamStep(
       // Auto-assign has no claim handshake, so there is never a stated ETA.
       scope.vars.claimed_agent_phone = agent.phone;
       scope.vars.claimed_agent_eta_minutes = "0";
-      const fyiMms = action.attachScreenshot ? await screenshotMmsUrl(supabase, run, scope) : null;
+      const fyiMms = wantsScreenshots(action)
+        ? await screenshotMmsUrls(supabase, run, scope, action.attachScreenshots)
+        : [];
       const fyiBody =
         "New lead assigned to you (auto-assign is on, it's yours, no reply " +
         'needed; reply "86" to hand it back):\n' +
@@ -18970,7 +19123,7 @@ async function routeToTeamStep(
           agent.phone,
           fyiBody,
           `aiflow-assign:${run.id}:${tried.length}`,
-          fyiMms ? [fyiMms] : undefined
+          fyiMms.length > 0 ? fyiMms : undefined
         );
       } catch (e) {
         console.error("route_to_team auto-assign FYI send failed", e);
@@ -19072,7 +19225,9 @@ async function routeToTeamStep(
     // is persisted (state before side effect); we only carry the rendered body
     // and a per-agent idempotency key here. The MMS URL is signed fresh per
     // offer so an escalation hours later never carries an expired link.
-    const mmsUrl = action.attachScreenshot ? await screenshotMmsUrl(supabase, run, scope) : null;
+    const mmsUrls = wantsScreenshots(action)
+      ? await screenshotMmsUrls(supabase, run, scope, action.attachScreenshots)
+      : [];
     let offerText = renderTemplate(
       action.offerTemplate,
       agentScope(scope, agent, formatInTimeZone(deadlineMs, offerWindow?.timezone || "UTC")),
@@ -19105,7 +19260,7 @@ async function routeToTeamStep(
       respondByMs: Math.max(60_000, deadlineMs - nowMs),
       offerText,
       idempotencyKey: `aiflow-offer:${run.id}:${tried.length}`,
-      ...(mmsUrl ? { mediaUrls: [mmsUrl] } : {})
+      ...(mmsUrls.length > 0 ? { mediaUrls: mmsUrls } : {})
     };
   }
 
@@ -19162,6 +19317,13 @@ async function maybeOwnerDirect(
     var: action.ownerDirectWhen.var,
     value: String(scope.vars[action.ownerDirectWhen.var] ?? "")
   });
+  // Opt-in media only: without ownerDirectAttachScreenshots this text is
+  // text-only exactly as today, even when offers carry screenshots. The
+  // recipient is unchanged either way.
+  const ownerDirectMedia =
+    action.ownerDirectAttachScreenshots !== undefined
+      ? await screenshotMmsUrls(supabase, run, scope, action.ownerDirectAttachScreenshots)
+      : [];
   // Nudge mode (ownerDirectNudges): park on the OWNER's forward number so
   // the alert can be re-sent as ALL-CAPS reminders at 10 and 30 minutes
   // unless the owner replies "1" (an ack, never a claim, see
@@ -19177,17 +19339,25 @@ async function maybeOwnerDirect(
       // Survives finalize() so a stray owner "1" after the park ends is an
       // ack, not a late-claim of some unrelated lapsed offer.
       routing.owner_direct_e164 = forward;
+      const ownerDirectMms = domesticMmsUrls(forward, ownerDirectMedia);
       return {
         kind: "pause_agent",
         e164: forward,
         respondByMs: OWNER_DIRECT_NUDGE_1_MINUTES * 60_000,
         offerText: body,
         idempotencyKey: `aiflow-owner-direct:${run.id}`,
-        operational: true
+        operational: true,
+        ...(ownerDirectMms ? { mediaUrls: ownerDirectMms } : {})
       };
     }
   }
-  await sendOwnerSms(supabase, run, body, `aiflow-owner-direct:${run.id}`);
+  await sendOwnerSms(
+    supabase,
+    run,
+    body,
+    `aiflow-owner-direct:${run.id}`,
+    ownerDirectMedia.length > 0 ? ownerDirectMedia : undefined
+  );
   return { kind: "ok", result: { routed: "owner_direct" } };
 }
 
@@ -19234,7 +19404,9 @@ async function maybeSoloOwnerKeep(
   // Permanent marker: no live offer exists (offered/offered_log stay unset),
   // so the webhook's claim/pass/unclaim machinery never applies to this run.
   routing.solo_owner = true;
-  const mmsUrl = action.attachScreenshot ? await screenshotMmsUrl(supabase, run, scope) : null;
+  const mmsUrls = wantsScreenshots(action)
+    ? await screenshotMmsUrls(supabase, run, scope, action.attachScreenshots)
+    : [];
   // Prefix + rendered offerTemplate, the same FYI shape as the auto-assign
   // and owner-assigned notices. Deliberately no hand-back digit line:
   // nothing was claimed, so there is nothing to hand back.
@@ -19272,7 +19444,7 @@ async function maybeSoloOwnerKeep(
       solo.phone,
       body,
       `aiflow-solo-owner:${run.id}`,
-      mmsUrl ? [mmsUrl] : undefined
+      mmsUrls.length > 0 ? mmsUrls : undefined
     );
   } catch (e) {
     console.error("route_to_team solo-owner notice send failed", e);
@@ -19788,7 +19960,9 @@ async function routeBroadcastStep(
   const deadlineMs = offerRespondByMs(nowMs, action.responseMinutes, offerWindow);
   const deadlineText = formatInTimeZone(deadlineMs, offerWindow?.timezone || "UTC");
   // One signed MMS URL shared by every recipient (same run, same screenshot).
-  const mmsUrl = action.attachScreenshot ? await screenshotMmsUrl(supabase, run, scope) : null;
+  const mmsUrls = wantsScreenshots(action)
+    ? await screenshotMmsUrls(supabase, run, scope, action.attachScreenshots)
+    : [];
 
   routing.offered_all = sendable.map((a) => a.phone);
   routing.offered_names = Object.fromEntries(sendable.map((a) => [a.phone, a.name]));
@@ -19831,7 +20005,7 @@ async function routeBroadcastStep(
       // Keyed by recipient (not tried.length): all broadcast offers go out in
       // one park, and the run only ever fans out once.
       idempotencyKey: `aiflow-offer:${run.id}:${agent.phone}`,
-      ...(mmsUrl ? { mediaUrls: [mmsUrl] } : {})
+      ...(mmsUrls.length > 0 ? { mediaUrls: mmsUrls } : {})
     });
   }
   appendActionTaken(
@@ -20377,7 +20551,9 @@ async function finalizeOwnerAssigned(
   scope.vars.claimed_agent = owner.name || owner.phone;
   scope.vars.claimed_agent_phone = owner.phone;
   scope.vars.claimed_agent_eta_minutes = "0";
-  const fyiMms = action.attachScreenshot ? await screenshotMmsUrl(supabase, run, scope) : null;
+  const fyiMms = wantsScreenshots(action)
+    ? await screenshotMmsUrls(supabase, run, scope, action.attachScreenshots)
+    : [];
   const fyiBody =
     "New lead for a contact you already own, so it's yours (no reply " +
     'needed; reply "86" to hand it back):\n' +
@@ -20392,7 +20568,7 @@ async function finalizeOwnerAssigned(
       owner.phone,
       fyiBody,
       `aiflow-owner-assign:${run.id}`,
-      fyiMms ? [fyiMms] : undefined
+      fyiMms.length > 0 ? fyiMms : undefined
     );
   } catch (e) {
     console.error("route_to_team owner-assign FYI send failed", e);
@@ -21269,7 +21445,8 @@ async function sendOwnerSms(
   supabase: Supabase,
   run: RunRow,
   text: string,
-  idempotencyKey: string
+  idempotencyKey: string,
+  mediaUrls?: string[]
 ): Promise<void> {
   const { data: settingsRow } = await supabase
     .from("business_telnyx_settings")
@@ -21298,13 +21475,18 @@ async function sendOwnerSms(
   // content falling back to email. The idempotency key already uniquely
   // identifies this send within the run, so its hash is the fallback
   // step index (this helper carries no step index of its own).
+  // Media only when a caller opted in (ownerDirectAttachScreenshots);
+  // every other owner text stays text-only. International forward numbers
+  // drop the images, same rule as the other screenshot sends.
+  const ownerMedia = mediaUrls ? domesticMmsUrls(forward, mediaUrls) : undefined;
   const send = await sendQuotaReservedSms(supabase, run.business_id, {
     apiKey: cfg.apiKey,
     messagingProfileId: cfg.profile,
     fromE164: cfg.from,
     toE164: forward,
     text: body,
-    idempotencyKey
+    idempotencyKey,
+    ...(ownerMedia ? { mediaUrls: ownerMedia } : {})
   }, { surface: "route_to_team_owner" });
   if (send.capped) {
     const emailed = await emailOwnerSmsFallback(
