@@ -24,7 +24,9 @@ import {
 import { reachOutcomeShouldApply } from "../supabase/functions/_shared/voice_reach";
 import {
   buildPreCallBrief,
-  expectedTransferAlertTextFromRunContext
+  canClaimArmedExpectedTransfer,
+  expectedTransferAlertTextFromRunContext,
+  expectedTransferCueFromRunContext
 } from "../supabase/functions/_shared/voice_handoff";
 
 /**
@@ -453,6 +455,114 @@ describe("partner announcement details", () => {
     expect(expectedTransferAlertTextFromRunContext("nope")).toBe("");
   });
 
+  it("reads the cue SMS sender off the arming flow run", () => {
+    expect(
+      expectedTransferCueFromRunContext({ trigger: { from: "+18335550100" } })
+    ).toBe("+18335550100");
+    expect(expectedTransferCueFromRunContext({ trigger: { from: "  " } })).toBe("");
+    expect(expectedTransferCueFromRunContext({ trigger: {} })).toBe("");
+    expect(expectedTransferCueFromRunContext(null)).toBe("");
+    expect(expectedTransferCueFromRunContext("nope")).toBe("");
+  });
+
+  it("armed window: partner contexts claim, ordinary matched flows need a binding", () => {
+    const ordinary = {
+      ai_takeover: { notify_e164: "+16025550111", answer_first: true },
+      steps: [{ to_e164: "+16025550122", ring_secs: 20 }]
+    };
+    // Partner-eligible contexts claim outright, no binding needed.
+    expect(
+      canClaimArmedExpectedTransfer(
+        {
+          ai_takeover: {
+            notify_e164: "+16025550111",
+            answer_first: true,
+            partner_live_transfer: true
+          },
+          steps: []
+        },
+        { callerE164: "+18335550100" }
+      )
+    ).toBe(true);
+    expect(
+      canClaimArmedExpectedTransfer(
+        {
+          ai_takeover: {
+            notify_e164: "+16025550111",
+            answer_first: true,
+            brief_sms_contains: "Partner Referral"
+          },
+          steps: []
+        },
+        {}
+      )
+    ).toBe(true);
+    // The matched-call case the fallback exists for: an ordinary
+    // fromE164 answerFirst flow, and the caller is the line that sent
+    // the cue SMS that armed the window.
+    expect(
+      canClaimArmedExpectedTransfer(ordinary, {
+        callerE164: "+18335550100",
+        cueFromE164: "8335550100",
+        windowToE164: "+16025550199"
+      })
+    ).toBe(true);
+    // Or the window was armed to bridge to one of this flow's humans
+    // (ring step, summary recipient, or copy recipient).
+    expect(
+      canClaimArmedExpectedTransfer(ordinary, {
+        callerE164: "+18335550100",
+        cueFromE164: "+18335550177",
+        windowToE164: "+1 (602) 555-0122"
+      })
+    ).toBe(true);
+    expect(
+      canClaimArmedExpectedTransfer(ordinary, { windowToE164: "+16025550111" })
+    ).toBe(true);
+    expect(
+      canClaimArmedExpectedTransfer(
+        {
+          ai_takeover: {
+            notify_e164: "+16025550111",
+            also_notify_e164: "+16025550133",
+            answer_first: true
+          },
+          steps: []
+        },
+        { windowToE164: "+16025550133" }
+      )
+    ).toBe(true);
+    // An unrelated AI-first flow (different caller, different humans)
+    // must not steal the window: no brief, no stamp, no consume.
+    expect(
+      canClaimArmedExpectedTransfer(ordinary, {
+        callerE164: "+18335550100",
+        cueFromE164: "+18335550177",
+        windowToE164: "+16025550199"
+      })
+    ).toBe(false);
+    // A reach ladder filtered down to empty targets is not a partner
+    // signal and binds nobody; the notify recipient still binds.
+    expect(
+      canClaimArmedExpectedTransfer(
+        {
+          ...ordinary,
+          reach_targets: { targets: [{ name: "Nobody", e164: " " }] }
+        },
+        { windowToE164: "+16025550111" }
+      )
+    ).toBe(true);
+    // No binding data at all is not a claim, and neither is no takeover.
+    expect(canClaimArmedExpectedTransfer(ordinary, {})).toBe(false);
+    expect(
+      canClaimArmedExpectedTransfer(
+        { ai_takeover: null, steps: [] },
+        { callerE164: "+18335550100", cueFromE164: "+18335550100" }
+      )
+    ).toBe(false);
+    expect(canClaimArmedExpectedTransfer(null, {})).toBe(false);
+  });
+
   it("inbound brief: needle first, then armed expected transfer, then consume", () => {
     const src = readFileSync(
       join(process.cwd(), "supabase/functions/telnyx-voice-inbound/index.ts"),
@@ -461,22 +571,26 @@ describe("partner announcement details", () => {
     const brief = src.slice(src.indexOf("const withPreCallBrief"));
     const needleAt = brief.indexOf("if (needle)");
     const authoredAt = brief.indexOf("if ((ai.context_note ?? \"\").trim()) return ctx;");
-    // The armed window may only be claimed by a partner-eligible call: an
-    // unrelated AI-first caller must leave it untouched for the expected
-    // partner call, so the eligibility gate sits before the window read.
-    const gateAt = brief.indexOf("if (!isPartnerLiveTransferContext(ctx)) return ctx;");
     const windowAt = brief.indexOf('.from("voice_expected_transfers")');
     const runAt = brief.indexOf('.from("ai_flow_runs")');
+    // Eligibility is decided from the window + arming run binding, so
+    // the gate sits after those reads but before the SMS fallback and
+    // the consume: a non-claimant earns no brief and burns no window,
+    // while an ordinary matched partner flow can still claim.
+    const gateAt = brief.indexOf("!canClaimArmedExpectedTransfer(ctx, {");
+    const smsFallbackAt = brief.indexOf("expected-transfer sms read failed");
     const consumeAt = brief.indexOf("consumed_call_control_id: callControlId");
     expect(needleAt).toBeGreaterThan(-1);
     expect(authoredAt).toBeGreaterThan(needleAt);
-    expect(gateAt).toBeGreaterThan(authoredAt);
-    expect(windowAt).toBeGreaterThan(gateAt);
+    expect(windowAt).toBeGreaterThan(authoredAt);
     expect(runAt).toBeGreaterThan(windowAt);
-    expect(consumeAt).toBeGreaterThan(runAt);
+    expect(gateAt).toBeGreaterThan(runAt);
+    expect(smsFallbackAt).toBeGreaterThan(gateAt);
+    expect(consumeAt).toBeGreaterThan(gateAt);
     expect(brief).toContain('.is("consumed_at", null)');
     expect(brief).toContain('.gt("expires_at", nowIso)');
     expect(brief).toContain("expectedTransferAlertTextFromRunContext(");
+    expect(brief).toContain("expectedTransferCueFromRunContext(");
     expect(brief).toContain("buildPreCallBrief(alertText)");
   });
 });

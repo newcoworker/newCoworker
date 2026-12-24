@@ -214,6 +214,82 @@ export function isPartnerLiveTransferContext(
   return false;
 }
 
+/**
+ * The cue SMS sender carried on an arming run's context
+ * (`context.trigger.from`), or "" when the run carries none. The SMS cue
+ * flow that armed `voice_expected_transfers` was triggered by the
+ * partner's text, so this is the partner line that announced the call.
+ */
+export function expectedTransferCueFromRunContext(context: unknown): string {
+  const ctx =
+    context && typeof context === "object" ? (context as Record<string, unknown>) : {};
+  const trigger =
+    ctx.trigger && typeof ctx.trigger === "object"
+      ? (ctx.trigger as Record<string, unknown>)
+      : {};
+  return typeof trigger.from === "string" ? trigger.from.trim() : "";
+}
+
+/** Digits-only phone key; a leading US country code is not identity. */
+function phoneKey(value: string | null | undefined): string {
+  const digits = (value ?? "").replace(/\D/g, "");
+  return digits.length === 11 && digits.startsWith("1") ? digits.slice(1) : digits;
+}
+
+/**
+ * May this matched AI-first call claim the armed expected-transfer
+ * window (brief + partner stamp + consume)?
+ *
+ * The window row itself carries NO caller binding: business, bridge
+ * target (`to_e164`), expiry, and the arming flow id are all it knows,
+ * and the partner concierge calls from a rotating pool no rule can
+ * enumerate. Two kinds of call may claim it:
+ *
+ * 1. A partner-eligible context ({@link isPartnerLiveTransferContext}):
+ *    the flow was authored as a partner live transfer.
+ * 2. An ordinary matched flow (answerFirst, no partner signal, e.g. a
+ *    partner line pinned by trigger.fromE164 whose intake never opted
+ *    into reachTeammate or a brief needle) ONLY when the window binds
+ *    to this call: the caller is the line that sent the cue SMS
+ *    (`cueFromE164`, from the arming run), or the human the window was
+ *    armed to bridge to (`windowToE164`) is one of this flow's own
+ *    humans (ring steps, reach ladder, summary recipients). The
+ *    expected call was armed for that human; an unrelated flow that
+ *    rings and notifies different people leaves the window untouched
+ *    for the call it was armed for.
+ *
+ * Residual, by design: an unrelated flow sharing the armed human (the
+ * owner is on most flows) can still claim. There is no stronger
+ * binding in the current schema; an explicit expected-caller field on
+ * arm_voice_transfer would be the upgrade if that ever bites.
+ */
+export function canClaimArmedExpectedTransfer(
+  ctx:
+    | Pick<HandoffContext, "ai_takeover" | "reach_targets" | "steps">
+    | null
+    | undefined,
+  binding: {
+    callerE164?: string | null;
+    cueFromE164?: string | null;
+    windowToE164?: string | null;
+  }
+): boolean {
+  if (!ctx?.ai_takeover) return false;
+  if (isPartnerLiveTransferContext(ctx)) return true;
+  const caller = phoneKey(binding.callerE164);
+  const cueFrom = phoneKey(binding.cueFromE164);
+  if (caller && cueFrom && caller === cueFrom) return true;
+  const windowTo = phoneKey(binding.windowToE164);
+  if (!windowTo) return false;
+  const humans = [
+    ...(ctx.steps ?? []).map((s) => s.to_e164),
+    ...(ctx.reach_targets?.targets ?? []).map((t) => t.e164),
+    ctx.ai_takeover.notify_e164,
+    ctx.ai_takeover.also_notify_e164 ?? ""
+  ];
+  return humans.some((h) => phoneKey(h) === windowTo);
+}
+
 export function planAiFirstAccept(
   ai: HandoffAiTakeover | null,
   opts?: { partnerLiveTransfer?: boolean }

@@ -52,7 +52,9 @@ import {
   buildHandoffContext,
   stampReachDialer,
   buildPreCallBrief,
+  canClaimArmedExpectedTransfer,
   expectedTransferAlertTextFromRunContext,
+  expectedTransferCueFromRunContext,
   encodeHandoffClientState,
   isPartnerLiveTransferContext,
   planAiFirstAccept,
@@ -627,12 +629,6 @@ serve(async (req: Request) => {
       // An authored context note already briefs the AI; never overwrite it
       // with an expected-transfer announcement.
       if ((ai.context_note ?? "").trim()) return ctx;
-      // Only a partner-eligible call may claim the armed window. Without
-      // this gate any unrelated AI-first caller matching some other flow
-      // would receive the partner announcement, be stamped
-      // partner_live_transfer, and consume the one-shot window so the
-      // expected partner call could no longer claim it.
-      if (!isPartnerLiveTransferContext(ctx)) return ctx;
       // Expected-transfer fallback: a separate SMS cue flow replied to the
       // partner and armed voice_expected_transfers, but this call matched
       // a fromE164 voice flow first, so the armed window (and the partner
@@ -640,10 +636,21 @@ serve(async (req: Request) => {
       // Carry the announcement into the brief and consume the window so a
       // later unrelated call cannot claim it. The direct-transfer claim
       // below stays for calls matching no voice flow at all.
+      //
+      // The matched flow is often an ORDINARY answerFirst intake (no
+      // partner stamp, reach ladder, or brief needle), so eligibility
+      // cannot be decided from the context alone: the window row has no
+      // caller binding. Read the window and its arming run first, then
+      // canClaimArmedExpectedTransfer decides: partner-eligible contexts
+      // claim outright, ordinary matched flows only when the window
+      // binds to this call (caller sent the cue SMS, or the window's
+      // bridge target is one of this flow's humans). An unrelated flow
+      // returns the context untouched and leaves the one-shot window
+      // armed for the expected partner call.
       const nowIso = new Date().toISOString();
       const { data: windowRow, error: windowErr } = await supabase
         .from("voice_expected_transfers")
-        .select("armed_by_flow_id, expires_at")
+        .select("armed_by_flow_id, expires_at, to_e164")
         .eq("business_id", businessId)
         .is("consumed_at", null)
         .gt("expires_at", nowIso)
@@ -661,6 +668,7 @@ serve(async (req: Request) => {
         ?.armed_by_flow_id;
       if (!windowRow) return ctx;
       let alertText = "";
+      let cueFromE164 = "";
       if (typeof armedByFlowId === "string" && armedByFlowId) {
         const { data: runRow, error: runErr } = await supabase
           .from("ai_flow_runs")
@@ -674,10 +682,25 @@ serve(async (req: Request) => {
         if (runErr) {
           console.error("ai-first: expected-transfer run read failed", runErr);
         } else {
-          alertText = expectedTransferAlertTextFromRunContext(
-            (runRow as { context?: unknown } | null)?.context
-          );
+          const runContext = (runRow as { context?: unknown } | null)?.context;
+          alertText = expectedTransferAlertTextFromRunContext(runContext);
+          cueFromE164 = expectedTransferCueFromRunContext(runContext);
         }
+      }
+      // Eligibility before anything is earned: no brief, no partner
+      // stamp, and above all no consume for a call the window does not
+      // bind to. The announcement text read above stays internal until
+      // this passes, and the SMS fallback below never runs for a
+      // non-claimant.
+      const windowToE164 = (windowRow as { to_e164?: unknown } | null)?.to_e164;
+      if (
+        !canClaimArmedExpectedTransfer(ctx, {
+          callerE164: fromE164Informational,
+          cueFromE164,
+          windowToE164: typeof windowToE164 === "string" ? windowToE164 : null
+        })
+      ) {
+        return ctx;
       }
       if (!alertText) {
         // The arming run carries no trigger text (or no flow id): the
