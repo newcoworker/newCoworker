@@ -912,7 +912,8 @@ async function respondWithActions(
   referralId,
   debugCapture = null,
   navigateFrames = [],
-  expectTimeoutMs = 0
+  expectTimeoutMs = 0,
+  forEachOpts = {}
 ) {
   const actionOpts = {
     ...(referralId ? { referralId } : {}),
@@ -958,7 +959,14 @@ async function respondWithActions(
     const beforeSource = wantListDebug ? await capturePageSource(page) : null;
     const fe = await performForEach(page, forEachLink, actions, forEachMatch, listWait, {
       ...actionOpts,
-      setupActions: forEachSetupActions
+      setupActions: forEachSetupActions,
+      // Marker filter + already-processed skip list from earlier passes of
+      // this run (see performForEach). Absent on an older worker: no marker
+      // filter, no skip, exactly the old behavior.
+      ...(Array.isArray(forEachOpts.matchText) ? { matchText: forEachOpts.matchText } : {}),
+      ...(Array.isArray(forEachOpts.skipIdentities)
+        ? { skipIdentities: forEachOpts.skipIdentities }
+        : {})
     });
     // An empty or partially failed loop returns the list-page evidence
     // instead of empty strings, just like single-page respondWithActions
@@ -979,6 +987,11 @@ async function respondWithActions(
         remaining: fe.remaining,
         listWait: fe.listWait,
         notes: fe.notes,
+        // Already-processed rows skipped this pass, and the identity hashes
+        // of rows this pass succeeded on, for the worker's cross-pass
+        // progress. An older worker ignores both.
+        skipped: fe.skipped ?? 0,
+        processedIdentities: fe.processedIdentities ?? [],
         errors: fe.errors
       },
       text: "",
@@ -1231,6 +1244,45 @@ const renderHandler = async (req, res) => {
   if (forEachSetupActions && !forEachLink) {
     return res.status(400).json({ error: "invalid_for_each_setup_actions" });
   }
+  // Optional marker filter for the forEachLink loop: static phrases; only
+  // rows whose row/container text contains one are acted on. Same
+  // absent-vs-empty contract as forEachMatch: absent means no marker filter,
+  // present-but-empty matches nothing rather than every row.
+  const forEachMatchTextRaw = req.body?.forEachMatchText;
+  let forEachMatchText = null;
+  if (Array.isArray(forEachMatchTextRaw)) {
+    forEachMatchText = forEachMatchTextRaw
+      .filter((m) => typeof m === "string")
+      .map((m) => m.trim().slice(0, 80))
+      .filter(Boolean)
+      .slice(0, 5);
+  } else if (forEachMatchTextRaw !== undefined) {
+    return res.status(400).json({ error: "invalid_for_each_match_text" });
+  }
+  if (forEachMatchText && !forEachLink) {
+    return res.status(400).json({ error: "invalid_for_each_match_text" });
+  }
+  // Optional already-processed skip list: identity hashes from earlier
+  // passes of this run. Hash-shaped strings only, bounded well past the
+  // worker's pass cap times the per-pass cap (20 x 6); anything else is
+  // dropped rather than rejected, a malformed entry just fails to skip.
+  const forEachSkipRaw = req.body?.forEachSkip;
+  let forEachSkip = null;
+  if (Array.isArray(forEachSkipRaw)) {
+    forEachSkip = forEachSkipRaw
+      .filter((h) => typeof h === "string" && /^[a-f0-9]{16,64}$/i.test(h.trim()))
+      .map((h) => h.trim().toLowerCase())
+      .slice(0, 200);
+  } else if (forEachSkipRaw !== undefined) {
+    return res.status(400).json({ error: "invalid_for_each_skip" });
+  }
+  if (forEachSkip && !forEachLink) {
+    return res.status(400).json({ error: "invalid_for_each_skip" });
+  }
+  const forEachOpts = {
+    ...(forEachMatchText ? { matchText: forEachMatchText } : {}),
+    ...(forEachSkip ? { skipIdentities: forEachSkip } : {})
+  };
   // Post-action expectation (browse_action.expectText): after every action
   // completed, the page's VISIBLE text must contain this marker within
   // EXPECT_TEXT_TIMEOUT_MS or the step reports action_failed with the standard
@@ -1294,7 +1346,8 @@ const renderHandler = async (req, res) => {
               referralId,
               debugCapture,
               navigateFrames,
-              expectTimeoutMs
+              expectTimeoutMs,
+              forEachOpts
             );
       await dismissAnnouncementsBeforeCapture(page);
       const html = await page.content();
@@ -1401,7 +1454,8 @@ const renderHandler = async (req, res) => {
             referralId,
             debugCapture,
             navigateFrames,
-            expectTimeoutMs
+            expectTimeoutMs,
+            forEachOpts
           );
 
     await dismissAnnouncementsBeforeCapture(page);

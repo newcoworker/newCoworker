@@ -10266,6 +10266,23 @@ async function browseActionStepAttempt(
         // Forward the name filter even when it's an EMPTY array: a requested
         // filter that resolved to no names must update NOTHING, not every row.
         ...(Array.isArray(action.forEachMatch) ? { forEachMatch: action.forEachMatch } : {}),
+        // Marker filter (rows whose container text carries one of these
+        // phrases), same empty-means-nothing contract. An older render
+        // service ignores the unknown field and sweeps unfiltered, which is
+        // why the sidecar redeploy note matters for marker-filtered flows.
+        ...(Array.isArray(action.forEachMatchText)
+          ? { forEachMatchText: action.forEachMatchText }
+          : {}),
+        // Rows earlier passes of this run already processed, by identity
+        // hash, so a list that keeps updated rows listed (Clever "This
+        // week") does not get the same head re-posted every pass. Read from
+        // the cross-pass progress var the continue branch wrote; absent on
+        // the first pass. An older render service ignores it.
+        ...(() => {
+          if (!action.forEachLink) return {};
+          const prior = parseForEachProgress(scope.vars[forEachProgressVar(stepId)]);
+          return prior?.processed?.length ? { forEachSkip: prior.processed } : {};
+        })(),
         // Pre-loop setup runs once on the landing page before the list is
         // collected (e.g. open the tab holding the rows). The planner only
         // attaches it alongside forEachLink; an older render service ignores
@@ -10767,7 +10784,9 @@ async function browseActionStepAttempt(
           event: "ai_flow_foreach_pass",
           message:
             `forEachLink pass ${decision.progress.passes}: updated ${fe.succeeded} of ` +
-            `${fe.items} listed; ${fe.remaining} beyond the cap, continuing`,
+            `${fe.items} still owed` +
+            `${fe.skipped ? ` (${fe.skipped} already processed, skipped)` : ""}; ` +
+            `${fe.remaining} beyond the cap, continuing`,
           payload: {
             run_id: run.id,
             flow_id: run.flow_id,

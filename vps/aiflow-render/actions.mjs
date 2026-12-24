@@ -13,6 +13,7 @@
  *   condenseError(msg)        -> bounded error string that keeps the reason
  */
 
+import { createHash } from "node:crypto";
 import { decideBrowseHeal, expectedOutcomeNeedles, pageShowsExpected } from "./browse_heal.mjs";
 
 // Per-navigation timeout. Also the ceiling on the post-action network-quiet wait.
@@ -381,6 +382,149 @@ export function capForEachList(hrefs) {
         ? `forEachLink matched ${total} items; capped at ${MAX_FOREACH_ITEMS}, ${remaining} not processed`
         : null
   };
+}
+
+/**
+ * Stable per-row identity for a forEachLink sweep, so a row that STAYS in
+ * the list after being updated is never updated twice.
+ *
+ * Why this exists: the worker chains passes (cap 6 per response) and each
+ * pass re-lists from a fresh page load. Updated rows were assumed to leave
+ * the list, so re-listing yielded only what was still owed. That assumption
+ * broke on Clever's "This week" tab (2026-12-17): posting an update sets
+ * the follow-up 7 days out, which is still due later this week, so the 10
+ * listed deals stayed listed and 6 passes posted 36 updates against them.
+ * The only processed mark was a page-local dataset flag, lost on reload.
+ *
+ * The fix is run-scoped and identity-keyed, never position-keyed: this
+ * service reports the identity hash of every row it successfully processed,
+ * the worker carries those hashes in its cross-pass progress, and later
+ * passes send them back as a skip list. Rows are filtered against the skip
+ * list BEFORE the per-pass cap, so a pass always spends its 6 slots on rows
+ * not yet done. Only SUCCEEDED rows are reported: a failed row keeps its
+ * existing retry-on-a-later-pass semantics (and the no-progress stop).
+ *
+ * Identity, strongest first (see assignForEachIdentities):
+ *   1. the row's href, normalized (fragment and token-ish query params
+ *      dropped, so a rotating session param cannot resurrect a done row);
+ *   2. a strong data-*-id / element id on the row or its list container
+ *      (UUID-shaped or long), but only when UNIQUE in the snapshot. Short
+ *      values like row-1 / deal-101 are ignored: they are as likely to be
+ *      list positions as deal ids, and a position-keyed identity would skip
+ *      the wrong deal after a reorder. A generic repeated value identifies
+ *      nothing either;
+ *   3. a non-contact link nested in the row container (the deal page),
+ *      again only when unique in the snapshot (an agent-profile link shared
+ *      by every row must not collapse the list into one identity);
+ *   4. normalized row text plus normalized container text, with volatile
+ *      fragments stripped (due dates, "awaiting update" badges, relative
+ *      day counts): posting the update changes exactly those fragments, so
+ *      keeping them would change the identity of the row we just did. The
+ *      container half is what tells two same-label rows apart (same name,
+ *      different address/price in the surrounding list item).
+ *
+ * Identities leave this process only as SHA-256 hashes (truncated): the
+ * worker persists them in run context between passes, and lead names do not
+ * belong in run context or logs. Exact-duplicate identities within one
+ * snapshot still dedupe to one row, as before: a deal rendered twice (the
+ * Today and This week panels both in the DOM) is one deal, and two rows
+ * with no distinguishing text or id at all are indistinguishable from that.
+ */
+const FOREACH_VOLATILE_TEXT_RES = [
+  /\bdue (?:today|tomorrow|overdue|in \d+ days?)\b/g,
+  /\bdue on (?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]* \d{1,2}(?:,? \d{4})?\b/g,
+  /\bin \d+ days?\b/g,
+  /\b\d+ days? (?:ago|left|overdue)\b/g,
+  /\boverdue\b/g,
+  /\bawaiting (?:an )?update\b/g,
+  /\bneeds? (?:an )?update\b/g,
+  /\bupdate (?:due|needed|requested)\b/g,
+  /\b\d{1,2} \d{1,2} \d{2,4}\b/g,
+  /\b\d{1,2} \d{2} (?:am|pm)\b/g,
+  /\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]* \d{1,2}(?:,? \d{4})?\b/g,
+  /\b(?:today|tomorrow)\b/g
+];
+
+/** Lowercase, collapse whitespace, strip volatile due/badge fragments. */
+export function normalizeForEachRowText(text) {
+  // Punctuation goes too: "Awaiting update, due in 3 days" and "Due in 7
+  // days" must normalize to the same remainder, comma and all.
+  let out = String(text ?? "")
+    .trim()
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]/gu, " ")
+    .replace(/\s+/g, " ");
+  for (const re of FOREACH_VOLATILE_TEXT_RES) out = out.replace(re, " ");
+  return out.replace(/\s+/g, " ").trim();
+}
+
+/**
+ * Normalize a row href for identity: drop the fragment and token-ish query
+ * params (they rotate between page loads), sort the rest. An unparseable
+ * href is used verbatim (trimmed); it still dedupes identical rows.
+ */
+export function normalizeForEachHref(href) {
+  const raw = String(href ?? "").trim();
+  try {
+    const url = new URL(raw);
+    url.hash = "";
+    const kept = [...url.searchParams.entries()]
+      .filter(([k]) => !/token|auth|session|signature|sig|expires|secret/i.test(k))
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+    url.search = "";
+    for (const [k, v] of kept) url.searchParams.append(k, v);
+    return url.toString();
+  } catch {
+    return raw;
+  }
+}
+
+/** The hash form of a row identity: what crosses to the worker and back. */
+export function hashForEachIdentity(identity) {
+  return createHash("sha256").update(String(identity)).digest("hex").slice(0, 32);
+}
+
+/**
+ * Assign each snapshot row its identity string (see the block comment
+ * above). Rows are the raw parts the snapshot evaluate collects:
+ * { text, href, linkHref, idAttr, containerText }. Pure and exported so
+ * the collision rules are pinned by unit tests without a browser.
+ */
+function isStrongForEachIdAttr(idAttr) {
+  const value = String(idAttr ?? "").slice(String(idAttr ?? "").indexOf("=") + 1);
+  return (
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value) ||
+    /^\d{12,}$/.test(value) ||
+    (value.length >= 16 && /\d/.test(value) && /[a-z]/i.test(value))
+  );
+}
+
+export function assignForEachIdentities(rows) {
+  const countOf = (pick) => {
+    const counts = new Map();
+    for (const row of rows) {
+      const value = pick(row);
+      if (value) counts.set(value, (counts.get(value) ?? 0) + 1);
+    }
+    return counts;
+  };
+  const idAttrCounts = countOf((r) => r.idAttr || null);
+  const linkHrefCounts = countOf((r) =>
+    r.linkHref ? normalizeForEachHref(r.linkHref) : null
+  );
+  return rows.map((row) => {
+    if (row.href) return `href:${normalizeForEachHref(row.href)}`;
+    if (row.idAttr && isStrongForEachIdAttr(row.idAttr) && idAttrCounts.get(row.idAttr) === 1) {
+      return `id:${row.idAttr}`;
+    }
+    const link = row.linkHref ? normalizeForEachHref(row.linkHref) : null;
+    if (link && linkHrefCounts.get(link) === 1) return `link:${link}`;
+    const textKey = normalizeForEachRowText(row.text).slice(0, 160);
+    const containerKey = normalizeForEachRowText(row.containerText).slice(0, 240);
+    return containerKey && containerKey !== textKey
+      ? `text:${textKey}|${containerKey}`
+      : `text:${textKey}`;
+  });
 }
 /**
  * How long a SINGLE `click_text` waits for its control to turn up before
@@ -809,12 +953,24 @@ async function performForEachRowInPlace(page, forEachLink, row, actions, opts = 
   let opened = false;
   try {
     opened = await page.evaluate(
-      ({ sel, key }) => {
+      ({ sel, key, identityHash, uniqueKey }) => {
         const norm = (s) => (s || "").trim().toLowerCase().replace(/\s+/g, " ");
         const rows = [...document.querySelectorAll(sel)];
-        const rowEl = rows.find(
-          (el) => !el.dataset.ncForEachDone && norm(el.textContent).includes(key)
-        );
+        // Prefer the identity stamp the snapshot left on this exact element:
+        // two rows can share a label, and a text search would open whichever
+        // same-label row comes first. The text fallback is only for a list
+        // that re-rendered and dropped the stamp, and only when the key was
+        // unique in the snapshot; with a duplicated key and no stamp, failing
+        // this row beats opening (and updating) the wrong deal.
+        const rowEl =
+          rows.find(
+            (el) => !el.dataset.ncForEachDone && el.dataset.ncForEachId === identityHash
+          ) ||
+          (uniqueKey
+            ? rows.find(
+                (el) => !el.dataset.ncForEachDone && norm(el.textContent).includes(key)
+              )
+            : undefined);
         if (!rowEl) return false;
         rowEl.dataset.ncForEachDone = "1";
         const controls = [...rowEl.querySelectorAll("button, a, [role=button]")];
@@ -822,7 +978,12 @@ async function performForEachRowInPlace(page, forEachLink, row, actions, opts = 
         (log || rowEl).click();
         return true;
       },
-      { sel: forEachLink, key: row.key }
+      {
+        sel: forEachLink,
+        key: row.key,
+        identityHash: row.identityHash ?? "",
+        uniqueKey: row.uniqueKey === true
+      }
     );
   } catch (e) {
     return {
@@ -899,6 +1060,21 @@ async function performForEachRowInPlace(page, forEachLink, row, actions, opts = 
  * fails and the loop never starts. opts.referralId (optional) is likewise
  * threaded through to performActions.
  *
+ * opts.matchText (optional): an ARRAY of marker phrases; only rows whose
+ * row/container text contains one of them are acted on (present-but-empty
+ * matches nothing, same contract as the name filter). This is how a sweep
+ * can point at a list that mixes states (Clever's CRM page lists every
+ * active deal) and act only on the rows marked as awaiting an update,
+ * whatever their due date, instead of being limited to a due-date tab.
+ * Combined with the name filter, both must pass.
+ *
+ * opts.skipIdentities (optional): identity hashes of rows earlier passes
+ * of this same run already processed (see assignForEachIdentities). Those
+ * rows are filtered out before the cap and reported as `skipped`; the
+ * hashes of rows THIS pass succeeds on come back as `processedIdentities`
+ * for the worker to carry into the next pass. `items` counts only rows
+ * still owed work, so the worker's chaining arithmetic is unchanged.
+ *
  * Moved here from server.mjs so the loop is importable and unit-testable
  * (server.mjs calls app.listen at import time and exports nothing).
  */
@@ -930,6 +1106,8 @@ export async function performForEach(page, forEachLink, actions, matchNames, lis
           empty: false
         },
         notes: [],
+        skipped: 0,
+        processedIdentities: [],
         errors: [`forEach setup actions failed: ${setup.error}`.slice(0, 200)],
         ...(setupCaptures.length ? { captures: setupCaptures } : {})
       };
@@ -946,51 +1124,95 @@ export async function performForEach(page, forEachLink, actions, matchNames, lis
   // With setup actions the branch passes null here on purpose: the wait must
   // run AFTER setup changed the list, not before.
   listWait = listWait ?? (await waitForForEachListSettled(page, forEachLink));
-  let rows = [];
+  let snapshot = [];
   try {
-    rows = await page.evaluate(
-      ({ sel, names }) => {
-        // `names` is an ARRAY when the caller requested a name filter (act only
-        // on rows naming one of them) or NULL when no filter was requested (act
-        // on every row). A filter that's present but empty therefore matches
-        // NOTHING, we never silently fall back to acting on every row.
-        const filtering = Array.isArray(names);
-        const wanted = filtering
-          ? names.map((n) => String(n).toLowerCase()).filter(Boolean)
-          : [];
+    snapshot = await page.evaluate(
+      ({ sel }) => {
         const norm = (s) => (s || "").trim().toLowerCase().replace(/\s+/g, " ");
         const out = [];
-        const seenHref = new Set();
-        const seenKey = new Set();
-        for (const el of document.querySelectorAll(sel)) {
+        const els = [...document.querySelectorAll(sel)];
+        els.forEach((el, domIndex) => {
           const a = el.matches("a[href]") ? el : el.closest("a[href]");
           const href = a && a.href ? a.href : null;
           // A tel:, mailto: or sms: link is a contact action on the card, never
           // a list row: the beta pulse rows carry all three and must not be
           // collected as rows (or navigated to) on their account.
-          if (href && /^(tel|mailto|sms):/i.test(href)) continue;
-          // Match against the row's text (the anchor when available, else the
-          // matched element) so we only act on rows naming a requested lead.
-          const text = (a || el).textContent || "";
-          if (filtering && !wanted.some((n) => text.toLowerCase().includes(n))) continue;
-          if (href) {
-            if (seenHref.has(href)) continue;
-            seenHref.add(href);
-            out.push({ text: text.trim(), href, key: norm(text).slice(0, 120) });
-          } else {
-            // No usable href: a drawer row, acted on in place. Dedupe by the
-            // same normalized key the in-place loop re-finds the row by, so a
-            // re-rendered list cannot double-count one row as two. Rows with
-            // no text at all cannot be re-found, so they are not rows.
-            const key = norm(text).slice(0, 120);
-            if (!key || seenKey.has(key)) continue;
-            seenKey.add(key);
-            out.push({ text: text.trim(), href: null, key });
+          if (href && /^(tel|mailto|sms):/i.test(href)) return;
+          // The list-item container around the matched control: it carries
+          // the distinguishing details (address, price, status badge) the
+          // control's own label may not, which is what identity and the
+          // marker filter read. Only row-shaped ancestors count; a generic
+          // parent could be the whole list.
+          let container = el.closest('li, tr, [role="row"]');
+          if (!container) {
+            // Non-list markup (div rows): climb a few ancestors for the
+            // widest wrapper that still holds only THIS matched row, so the
+            // badge/address beside the control are in scope. An ancestor
+            // holding several matched rows is the list itself and never
+            // qualifies; its text would make every row look marked.
+            let node = el.parentElement;
+            for (let depth = 0; depth < 3 && node; depth++) {
+              const ancestorText = (node.textContent || "").trim();
+              if (ancestorText.length > 600) break;
+              if (
+                node.querySelectorAll(sel).length === 1 &&
+                ancestorText.length > (el.textContent || "").trim().length
+              ) {
+                container = node;
+              }
+              node = node.parentElement;
+            }
+            container = container || el;
           }
-        }
+          // A stable id, when the portal puts one on the row: data-*-id style
+          // attributes or an element id with a digit in it (a bare word id is
+          // usually a shared hook, not a deal). Uniqueness is judged in Node
+          // across the whole snapshot; a repeated value identifies nothing.
+          let idAttr = null;
+          for (const node of [el, container]) {
+            for (const attr of [
+              "data-deal-id",
+              "data-lead-id",
+              "data-contact-id",
+              "data-row-id",
+              "data-id",
+              "data-key",
+              "id"
+            ]) {
+              const value = node.getAttribute ? node.getAttribute(attr) : null;
+              if (value && value.trim().length >= 3 && /\d/.test(value)) {
+                idAttr = `${attr}=${value.trim()}`;
+                break;
+              }
+            }
+            if (idAttr) break;
+          }
+          // A non-contact link nested in the container (the deal page) is an
+          // identity candidate only; the row still opens in place exactly as
+          // before, navigation behavior does not change.
+          let linkHref = null;
+          if (!href && container.querySelectorAll) {
+            for (const link of container.querySelectorAll("a[href]")) {
+              if (link.href && !/^(tel|mailto|sms):/i.test(link.href)) {
+                linkHref = link.href;
+                break;
+              }
+            }
+          }
+          const text = (a || el).textContent || "";
+          out.push({
+            domIndex,
+            text: text.trim(),
+            href,
+            linkHref,
+            idAttr,
+            containerText: (container.textContent || "").trim().slice(0, 600),
+            key: norm(text).slice(0, 120)
+          });
+        });
         return out;
       },
-      { sel: forEachLink, names: matchNames }
+      { sel: forEachLink }
     );
   } catch (e) {
     return {
@@ -1001,16 +1223,85 @@ export async function performForEach(page, forEachLink, actions, matchNames, lis
       actionsCompleted: setupCompleted,
       listWait,
       notes: [],
+      skipped: 0,
+      processedIdentities: [],
       errors: [`forEachLink "${forEachLink}": ${String(e?.message ?? e)}`.slice(0, 200)],
       ...(setupCaptures.length ? { captures: setupCaptures } : {})
     };
   }
+  // Filters, identity, dedupe, and the already-processed skip all run in
+  // Node over the raw snapshot parts, where they are unit-testable without a
+  // browser. `matchNames` is an ARRAY when the caller requested a name
+  // filter or NULL when none was requested; present-but-empty matches
+  // NOTHING, we never silently fall back to acting on every row. The marker
+  // filter (opts.matchText) follows the same contract and reads the whole
+  // row container, because the state badge ("awaiting update") usually sits
+  // beside the control, not inside it. Both filters must pass.
+  const filteringNames = Array.isArray(matchNames);
+  const wantedNames = filteringNames
+    ? matchNames.map((n) => String(n).toLowerCase()).filter(Boolean)
+    : [];
+  const filteringMarkers = Array.isArray(opts.matchText);
+  const wantedMarkers = filteringMarkers
+    ? opts.matchText.map((m) => String(m).trim().toLowerCase()).filter(Boolean)
+    : [];
+  let rows = snapshot.filter((row) => {
+    if (filteringNames && !wantedNames.some((n) => row.text.toLowerCase().includes(n))) {
+      return false;
+    }
+    if (
+      filteringMarkers &&
+      !wantedMarkers.some((m) =>
+        `${row.text} ${row.containerText}`.toLowerCase().includes(m)
+      )
+    ) {
+      return false;
+    }
+    // A drawer row with no text at all cannot be re-found or identified, so
+    // it is not a row (href rows are identified by their href).
+    if (!row.href && !row.key) return false;
+    return true;
+  });
+  const identities = assignForEachIdentities(rows);
+  const keyCounts = new Map();
+  for (const row of rows) keyCounts.set(row.key, (keyCounts.get(row.key) ?? 0) + 1);
+  rows = rows.map((row, i) => ({
+    ...row,
+    identityHash: hashForEachIdentity(identities[i]),
+    uniqueKey: keyCounts.get(row.key) === 1
+  }));
+  // Exact-duplicate identities are one deal rendered twice (or two rows with
+  // nothing distinguishing them): act once, as the old href/key dedupe did.
+  const seenIdentity = new Set();
+  rows = rows.filter((row) => {
+    if (seenIdentity.has(row.identityHash)) return false;
+    seenIdentity.add(row.identityHash);
+    return true;
+  });
+  // Rows an earlier pass of this run already updated, still sitting in the
+  // list: skip them BEFORE the cap so this pass spends its slots on rows
+  // still owed. This is the Dec 17 fix: without it, a list whose updated
+  // rows stay listed re-posts the same head of the list every pass.
+  const skipSet = new Set(
+    Array.isArray(opts.skipIdentities)
+      ? opts.skipIdentities.filter((h) => typeof h === "string" && h)
+      : []
+  );
+  let skipped = 0;
+  if (skipSet.size > 0) {
+    rows = rows.filter((row) => {
+      if (!skipSet.has(row.identityHash)) return true;
+      skipped++;
+      return false;
+    });
+  }
   // Report the TRUE match count and surface any overflow as failures so the
   // worker never logs a misleading "updated N of N" while silently skipping
-  // leads past the cap. (`items` stays the pre-slice total; the skipped tail
-  // is counted inside `failed` with an explicit error for older workers, AND
-  // reported separately as `remaining`, which is what tells a chaining-aware
-  // worker to defer and come back for the next slice.)
+  // leads past the cap. (`items` stays the pre-slice total of rows still
+  // owed work, i.e. after filters and the already-processed skip; the
+  // capped tail is counted inside `failed` with an explicit error for older
+  // workers, AND reported separately as `remaining`, which is what tells a
+  // chaining-aware worker to defer and come back for the next slice.)
   const totalMatched = rows.length;
   const cap = capForEachList(rows);
   rows = cap.kept;
@@ -1027,10 +1318,51 @@ export async function performForEach(page, forEachLink, actions, matchNames, lis
   // (Bugbot discussion_r4649856064). The structured outcome rides along as
   // `listWait` in the return (and the response) either way.
   const notes = [];
-  if (listWait.timedOut || totalMatched === 0) {
+  if (listWait.timedOut || (totalMatched === 0 && skipped === 0)) {
     notes.push(formatForEachWaitNote(listWait, forEachLink));
   }
+  if (skipped > 0) {
+    notes.push(
+      `forEachLink "${forEachLink}": skipped ${skipped} row(s) already processed ` +
+        `earlier in this run, ${totalMatched} still owed`
+    );
+  }
   const captures = [...setupCaptures];
+  const processedIdentities = [];
+  // Stamp each in-place row element with its identity hash so the in-place
+  // loop opens THIS row, not the first same-label row. Verified against the
+  // snapshot text at the same DOM index: if the list re-rendered between
+  // snapshot and stamp, the element there is a different row and stamping it
+  // would open the wrong deal, so a mismatch leaves it unstamped and the
+  // unique-key text fallback decides. Best effort: a stamp failure degrades
+  // to that fallback, never fails the sweep.
+  const inPlaceRows = rows.filter((row) => !row.href);
+  if (inPlaceRows.length > 0) {
+    try {
+      await page.evaluate(
+        ({ sel, stamps }) => {
+          const norm = (s) => (s || "").trim().toLowerCase().replace(/\s+/g, " ");
+          const els = [...document.querySelectorAll(sel)];
+          for (const stamp of stamps) {
+            const el = els[stamp.domIndex];
+            if (!el || !el.dataset) continue;
+            if (norm(el.textContent).slice(0, 120) !== stamp.key) continue;
+            el.dataset.ncForEachId = stamp.identityHash;
+          }
+        },
+        {
+          sel: forEachLink,
+          stamps: inPlaceRows.map((row) => ({
+            domIndex: row.domIndex,
+            key: row.key,
+            identityHash: row.identityHash
+          }))
+        }
+      );
+    } catch {
+      // Best effort only; see above.
+    }
+  }
   for (const row of rows) {
     if (row.href) {
       try {
@@ -1049,6 +1381,7 @@ export async function performForEach(page, forEachLink, actions, matchNames, lis
         errors.push(`${row.href}: ${acted.error}`.slice(0, 200));
       } else {
         succeeded++;
+        processedIdentities.push(row.identityHash);
       }
       continue;
     }
@@ -1060,6 +1393,7 @@ export async function performForEach(page, forEachLink, actions, matchNames, lis
       errors.push(inPlace.error.slice(0, 200));
     } else {
       succeeded++;
+      processedIdentities.push(row.identityHash);
     }
   }
   return {
@@ -1070,6 +1404,8 @@ export async function performForEach(page, forEachLink, actions, matchNames, lis
     actionsCompleted,
     listWait,
     notes,
+    skipped,
+    processedIdentities,
     errors: errors.slice(0, 20),
     ...(captures.length ? { captures } : {})
   };

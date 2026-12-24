@@ -30,6 +30,10 @@ import {
   CLOSE_ICON_RE,
   MAX_FOREACH_ITEMS,
   capForEachList,
+  assignForEachIdentities,
+  hashForEachIdentity,
+  normalizeForEachHref,
+  normalizeForEachRowText,
   waitForForEachLinks,
   FOREACH_LINK_APPEAR_MS,
   waitForForEachListSettled,
@@ -1225,6 +1229,124 @@ describe("capForEachList", () => {
 
   it("handles an empty list without inventing a note", () => {
     expect(capForEachList([])).toEqual({ kept: [], remaining: 0, capNote: null });
+  });
+});
+
+/**
+ * Row identity for the already-processed skip (2026-12-17 Clever incident:
+ * updated deals stayed on the "This week" tab, so chained passes re-posted
+ * the same head of the list, 36 updates against 10 deals). Identity must be
+ * stable across a reload and across the update itself (due/badge text
+ * changes when the update posts), must tell same-label rows apart, and must
+ * not collapse distinct rows through a shared generic id or profile link.
+ */
+describe("forEachLink row identity", () => {
+  const row = (over: Record<string, unknown> = {}) => ({
+    text: "Jane Doe",
+    href: null,
+    linkHref: null,
+    idAttr: null,
+    containerText: "Jane Doe 12 Oak St Awaiting update, due in 3 days",
+    ...over
+  });
+
+  it("strips volatile due/badge fragments so posting an update keeps the identity", () => {
+    const before = assignForEachIdentities([row()])[0];
+    const after = assignForEachIdentities([
+      row({ containerText: "Jane Doe 12 Oak St Due in 7 days" })
+    ])[0];
+    expect(after).toBe(before);
+    expect(normalizeForEachRowText("Jane Doe Awaiting update Due in 3 days")).toBe(
+      "jane doe"
+    );
+    expect(normalizeForEachRowText("Jane Doe Due in 7 days")).toBe("jane doe");
+  });
+
+  it("tells same-label rows apart by their container details", () => {
+    const [a, b] = assignForEachIdentities([
+      row(),
+      row({ containerText: "Jane Doe 99 Pine Ave Awaiting update Due tomorrow" })
+    ]);
+    expect(a).not.toBe(b);
+  });
+
+  it("gives exact duplicates one identity, so a deal rendered twice acts once", () => {
+    const [a, b] = assignForEachIdentities([row(), row()]);
+    expect(a).toBe(b);
+  });
+
+  it("prefers a unique id attribute, and ignores a repeated generic one", () => {
+    const [a, b] = assignForEachIdentities([
+      row({ idAttr: "data-deal-id=9f2c1a4e-1111-4222-8333-444455556666" }),
+      row({
+        text: "John Smith",
+        containerText: "John Smith 4 Elm St",
+        idAttr: "data-deal-id=9f2c1a4e-7777-4888-8999-aaaabbbbcccc"
+      })
+    ]);
+    expect(a).toBe("id:data-deal-id=9f2c1a4e-1111-4222-8333-444455556666");
+    expect(b).toBe("id:data-deal-id=9f2c1a4e-7777-4888-8999-aaaabbbbcccc");
+
+    const [c, d] = assignForEachIdentities([
+      row({ idAttr: "data-perf=today-row-1" }),
+      row({
+        text: "John Smith",
+        containerText: "John Smith 4 Elm St",
+        idAttr: "data-perf=today-row-1"
+      })
+    ]);
+    expect(c).not.toContain("today-row");
+    expect(c).not.toBe(d);
+
+    // Short sequential ids look like list positions, not deal ids: ignoring
+    // them keeps identity on the deal text if the list reorders.
+    const [e, f] = assignForEachIdentities([
+      row({ idAttr: "id=row-1" }),
+      row({
+        text: "John Smith",
+        containerText: "John Smith 4 Elm St",
+        idAttr: "id=row-2"
+      })
+    ]);
+    expect(e).not.toContain("row-1");
+    expect(e).not.toBe(f);
+  });
+
+  it("uses a unique nested deal link, and ignores a shared profile link", () => {
+    const [a] = assignForEachIdentities([
+      row({ linkHref: "https://portal/deals/101?token=abc" })
+    ]);
+    expect(a).toBe("link:https://portal/deals/101");
+
+    const [b, c] = assignForEachIdentities([
+      row({ linkHref: "https://portal/agents/amy" }),
+      row({
+        text: "John Smith",
+        containerText: "John Smith 4 Elm St",
+        linkHref: "https://portal/agents/amy"
+      })
+    ]);
+    expect(b).not.toContain("agents/amy");
+    expect(b).not.toBe(c);
+  });
+
+  it("normalizes href identity across rotating token params and fragments", () => {
+    expect(normalizeForEachHref("https://portal/card/9?session=x&b=2&a=1#top")).toBe(
+      "https://portal/card/9?a=1&b=2"
+    );
+    const [a, b] = assignForEachIdentities([
+      row({ href: "https://portal/card/9?token=first" }),
+      row({ href: "https://portal/card/9?token=second" })
+    ]);
+    expect(a).toBe(b);
+    expect(normalizeForEachHref("not a url")).toBe("not a url");
+  });
+
+  it("hashes identities to a stable bounded hex form for run context", () => {
+    const hash = hashForEachIdentity("text:jane doe|jane doe 12 oak st");
+    expect(hash).toMatch(/^[a-f0-9]{32}$/);
+    expect(hashForEachIdentity("text:jane doe|jane doe 12 oak st")).toBe(hash);
+    expect(hash).not.toContain("jane");
   });
 });
 

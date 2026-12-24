@@ -151,6 +151,22 @@ export type ForEachSummary = {
   notes?: string[];
   /** The render service's structured list-wait outcome, when it reports one. */
   listWait?: ForEachListWait;
+  /**
+   * Rows matched but skipped because an earlier pass of this run already
+   * processed them (they stayed in the list after being updated). `items`
+   * excludes them: it counts only rows still owed work. Absent (0) on an
+   * older render service, which also never reports processedIdentities, so
+   * chaining against it keeps the old assume-rows-leave behavior.
+   */
+  skipped?: number;
+  /**
+   * Identity hashes of the rows this pass successfully processed. The
+   * worker accumulates them in the cross-pass progress and sends them back
+   * as the next pass's skip list, so a row that remains listed after its
+   * update is never updated twice in one run. Hashes only: lead names do
+   * not belong in run context. Absent on an older render service.
+   */
+  processedIdentities?: string[];
 };
 
 export type ActionRenderResult = {
@@ -245,6 +261,17 @@ function parseForEach(raw: unknown): ForEachSummary | null {
     ? f.notes.filter((e): e is string => typeof e === "string").slice(0, 20)
     : [];
   const listWait = parseForEachListWait(f.listWait);
+  const skipped = num(f.skipped) ?? 0;
+  // Identity hashes only, bounded: a pass succeeds on at most the render
+  // cap, so anything past a generous ceiling is malformed, not a backlog.
+  const processedIdentities = Array.isArray(f.processedIdentities)
+    ? f.processedIdentities
+        .filter(
+          (h): h is string => typeof h === "string" && /^[a-f0-9]{16,64}$/i.test(h)
+        )
+        .map((h) => h.toLowerCase())
+        .slice(0, 50)
+    : [];
   return {
     items,
     succeeded,
@@ -252,7 +279,9 @@ function parseForEach(raw: unknown): ForEachSummary | null {
     remaining,
     errors,
     ...(notes.length ? { notes } : {}),
-    ...(listWait ? { listWait } : {})
+    ...(listWait ? { listWait } : {}),
+    ...(skipped > 0 ? { skipped } : {}),
+    ...(processedIdentities.length ? { processedIdentities } : {})
   };
 }
 
@@ -299,6 +328,14 @@ export type ForEachProgress = {
    * the exact undercount the measured alert exists to stop.
    */
   lastLeft: number;
+  /**
+   * Identity hashes of every row processed so far in this run, sent back to
+   * the render service as the next pass's skip list. Optional so progress
+   * written before this field existed (a run parked across the deploy)
+   * still decodes; it just chains one pass the old way. Bounded by the pass
+   * cap times the per-pass cap.
+   */
+  processed?: string[];
 };
 
 /** Context var holding a step's in-flight chained-sweep progress. */
@@ -328,7 +365,20 @@ export function parseForEachProgress(raw: unknown): ForEachProgress | null {
   const updated = num(p.updated);
   const lastLeft = num(p.lastLeft);
   if (passes === null || updated === null || lastLeft === null) return null;
-  return { passes, updated, lastLeft };
+  const processed = Array.isArray(p.processed)
+    ? p.processed
+        .filter(
+          (h): h is string => typeof h === "string" && /^[a-f0-9]{16,64}$/i.test(h)
+        )
+        .map((h) => h.toLowerCase())
+        .slice(0, 200)
+    : [];
+  return {
+    passes,
+    updated,
+    lastLeft,
+    ...(processed.length ? { processed } : {})
+  };
 }
 
 /**
@@ -396,6 +446,16 @@ export type ForEachDecision =
  * nothing is left. Cards that fail keep their place in the list, which is why
  * they are retried on later passes and why a pass with zero successes ends
  * the loop instead of spinning on the same stuck head.
+ *
+ * Not every list drops updated rows, though: Clever's "This week" tab keeps
+ * a deal listed after its update (the follow-up lands 7 days out, still due
+ * this week), and on 2026-12-17 six passes posted 36 updates against the
+ * same 10 deals. So the render service also reports the identity hash of
+ * every row it processed, the progress carries them across the defer, and
+ * the next pass sends them back as a skip list; `items` then counts only
+ * rows still owed, and this arithmetic is unchanged. A pass that finds
+ * nothing owed but skipped already-processed rows is drained, not a lost
+ * list: the list is right there, everything on it is done.
  */
 export function decideForEach(
   fe: ForEachSummary,
@@ -417,6 +477,9 @@ export function decideForEach(
     // "all done" on the numbers alone (observed live 2026-08-19). Reporting the
     // previous pass's leftover keeps the owner alert truthful instead of
     // closing a half-finished sweep as clean.
+    if ((fe.skipped ?? 0) > 0) {
+      return { kind: "done", passes, updated, left: 0, terminal: "list_drained" };
+    }
     if (prior && prior.lastLeft > 0) {
       return { kind: "done", passes, updated, left: prior.lastLeft, terminal: "lost_list" };
     }
@@ -436,8 +499,16 @@ export function decideForEach(
   if (passes >= maxPasses) {
     return { kind: "done", passes, updated, left, terminal: "pass_cap" };
   }
+  const processed = [
+    ...new Set([...(prior?.processed ?? []), ...(fe.processedIdentities ?? [])])
+  ].slice(0, 200);
   return {
     kind: "continue",
-    progress: { passes, updated, lastLeft: left }
+    progress: {
+      passes,
+      updated,
+      lastLeft: left,
+      ...(processed.length ? { processed } : {})
+    }
   };
 }

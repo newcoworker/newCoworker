@@ -338,6 +338,33 @@ describe("parseActionResponse", () => {
     });
   });
 
+  it("passes skipped and processed identity hashes through, dropping malformed ones", () => {
+    expect(
+      parseActionResponse(
+        {
+          actionsCompleted: 4,
+          forEach: {
+            items: 2,
+            succeeded: 2,
+            failed: 0,
+            errors: [],
+            skipped: 6,
+            processedIdentities: ["A".repeat(32), "not-a-hash", 42, "b".repeat(32)]
+          }
+        },
+        "u"
+      )?.forEach
+    ).toEqual({
+      items: 2,
+      succeeded: 2,
+      failed: 0,
+      remaining: 0,
+      errors: [],
+      skipped: 6,
+      processedIdentities: ["a".repeat(32), "b".repeat(32)]
+    });
+  });
+
   it("filters non-string entries out of forEach errors", () => {
     expect(
       parseActionResponse(
@@ -713,6 +740,48 @@ describe("decideForEach", () => {
     });
   });
 
+  it("carries processed identity hashes into the next pass's skip list", () => {
+    // Dec 17, 2026: updated deals stayed on Clever's "This week" tab, so
+    // each chained pass re-posted the same head. The hashes are the memory
+    // that survives the defer; they accumulate and dedupe across passes.
+    const h = (c: string) => c.repeat(32);
+    expect(
+      decideForEach(
+        fe({
+          items: 10,
+          succeeded: 6,
+          failed: 4,
+          remaining: 4,
+          processedIdentities: [h("a"), h("b")]
+        }),
+        { passes: 1, updated: 6, lastLeft: 10, processed: [h("a"), h("c")] },
+        20
+      )
+    ).toEqual({
+      kind: "continue",
+      progress: { passes: 2, updated: 12, lastLeft: 4, processed: [h("a"), h("c"), h("b")] }
+    });
+  });
+
+  it("a pass that only skipped already-processed rows is drained, not a lost list", () => {
+    // Everything still listed was done earlier in this run: items is 0 owed
+    // but the list was seen (skipped > 0), which must not read as the
+    // expired-magic-link contradiction even though work was owed before.
+    expect(
+      decideForEach(
+        fe({ items: 0, succeeded: 0, skipped: 10 }),
+        { passes: 2, updated: 10, lastLeft: 4, processed: ["a".repeat(32)] },
+        20
+      )
+    ).toEqual({
+      kind: "done",
+      passes: 3,
+      updated: 10,
+      left: 0,
+      terminal: "list_drained"
+    });
+  });
+
   it("does not chain against an older render service that never reports remaining", () => {
     // failed includes what the old service capped, but remaining is 0, so the
     // decision is a single-pass finish with the miss counted in left.
@@ -730,6 +799,35 @@ describe("forEach progress var", () => {
   it("round-trips through the context var encoding", () => {
     const p = { passes: 3, updated: 17, lastLeft: 9 };
     expect(parseForEachProgress(encodeForEachProgress(p))).toEqual(p);
+  });
+
+  it("round-trips processed identity hashes and drops malformed entries", () => {
+    const p = {
+      passes: 2,
+      updated: 12,
+      lastLeft: 4,
+      processed: ["a".repeat(32), "B".repeat(32)]
+    };
+    expect(parseForEachProgress(encodeForEachProgress(p))).toEqual({
+      ...p,
+      processed: ["a".repeat(32), "b".repeat(32)]
+    });
+    expect(
+      parseForEachProgress(
+        JSON.stringify({
+          passes: 1,
+          updated: 6,
+          lastLeft: 4,
+          processed: ["not-a-hash", 42, "c".repeat(32)]
+        })
+      )
+    ).toEqual({ passes: 1, updated: 6, lastLeft: 4, processed: ["c".repeat(32)] });
+    // Progress written before the field existed still decodes.
+    expect(parseForEachProgress('{"passes":1,"updated":6,"lastLeft":4}')).toEqual({
+      passes: 1,
+      updated: 6,
+      lastLeft: 4
+    });
   });
 
   it("names the var by step id, __-prefixed like other engine bookkeeping", () => {

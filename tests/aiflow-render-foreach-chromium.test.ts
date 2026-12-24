@@ -607,3 +607,184 @@ describeChromium("forEachLink href rows still navigate after the move", () => {
     60_000
   );
 });
+
+/**
+ * Already-processed skip across passes and reloads (2026-12-17 incident),
+ * plus the marker filter that lets a sweep work a mixed-state list.
+ *
+ * The fixture is the Clever hub shape from the brief: list items whose
+ * button label is the deal name, with address and status badge beside it in
+ * the item. Saving an update does NOT remove the row; it only changes the
+ * badge to a follow-up due date, exactly why chained passes used to re-post
+ * the same head of the list. Pass 2 runs against a freshly set page (the
+ * reload a chained pass performs: stamps and marks gone, badge text
+ * changed) carrying only pass 1's processedIdentities, and must spend its
+ * slots on the rows still owed.
+ */
+const DEAL_ROW_SEL = '#hub-tabpanel li[data-perf="today-row"] button.text-left';
+const SAVE_ONLY = () =>
+  parseActions([{ kind: "click_text", target: "Save update", value: "" }])!;
+
+type DealFixtureRow = { name: string; addr: string; badge: string };
+
+function dealListPage(rows: DealFixtureRow[]): string {
+  const items = rows
+    .map(
+      (r) => `
+    <li data-perf="today-row" data-addr="${r.addr}">
+      <button type="button" class="text-left">${r.name}</button>
+      <span class="addr">${r.addr}</span>
+      <span class="badge">${r.badge}</span>
+    </li>`
+    )
+    .join("");
+  return `<!doctype html><html><body>
+    <div id="hub-tabpanel"><ol>${items}</ol></div>
+    <div id="drawer" role="dialog" style="display:none">
+      <h2>Log update</h2>
+      <button type="button" id="save-update">Save update</button>
+    </div>
+    <script>
+      window.__saved = [];
+      window.__drawerAddr = null;
+      for (const btn of document.querySelectorAll("button.text-left")) {
+        btn.addEventListener("click", () => {
+          window.__drawerAddr = btn.closest("li").dataset.addr;
+          document.getElementById("drawer").style.display = "";
+        });
+      }
+      document.getElementById("save-update").addEventListener("click", () => {
+        window.__saved.push(window.__drawerAddr);
+        const li = document.querySelector('li[data-addr="' + window.__drawerAddr + '"]');
+        if (li) li.querySelector(".badge").textContent = "Due in 7 days";
+        document.getElementById("drawer").style.display = "none";
+      });
+    </script>
+  </body></html>`;
+}
+
+async function dealSaved(page: ChromiumPageLike): Promise<string[]> {
+  return page.evaluate(() => {
+    const w = window as unknown as { __saved: string[] };
+    return w.__saved;
+  });
+}
+
+describeChromium("forEachLink already-processed skip and marker filter", () => {
+  it(
+    "a later pass after a reload skips rows that stayed listed and finishes the rest",
+    async () => {
+      const page = await browser!.newPage();
+      try {
+        const deals: DealFixtureRow[] = Array.from({ length: 8 }, (_, i) => ({
+          name: `Deal ${i + 1}`,
+          addr: `${i + 1} Oak St`,
+          badge: "Awaiting update, due in 3 days"
+        }));
+        await page.setContent(dealListPage(deals));
+        const pass1 = await performForEach(page as never, DEAL_ROW_SEL, SAVE_ONLY(), null, null);
+        expect(pass1).toMatchObject({ items: 8, succeeded: 6, remaining: 2, skipped: 0 });
+        expect(pass1.processedIdentities).toHaveLength(6);
+        expect(await dealSaved(page)).toEqual([
+          "1 Oak St",
+          "2 Oak St",
+          "3 Oak St",
+          "4 Oak St",
+          "5 Oak St",
+          "6 Oak St"
+        ]);
+
+        // The chained pass reloads the list: updated rows are still there,
+        // badge now a follow-up due date, page-local marks gone. Only the
+        // identity hashes carry over.
+        const reloaded = deals.map((d, i) =>
+          i < 6 ? { ...d, badge: "Due in 7 days" } : d
+        );
+        await page.setContent(dealListPage(reloaded));
+        const pass2 = await performForEach(page as never, DEAL_ROW_SEL, SAVE_ONLY(), null, null, {
+          skipIdentities: pass1.processedIdentities
+        });
+        expect(pass2).toMatchObject({ items: 2, succeeded: 2, remaining: 0, skipped: 6 });
+        expect(await dealSaved(page)).toEqual(["7 Oak St", "8 Oak St"]);
+
+        // A third pass with everything processed finds nothing owed, and
+        // says so via skipped instead of looking like an empty/lost list.
+        await page.setContent(
+          dealListPage(deals.map((d) => ({ ...d, badge: "Due in 7 days" })))
+        );
+        const pass3 = await performForEach(page as never, DEAL_ROW_SEL, SAVE_ONLY(), null, null, {
+          skipIdentities: [
+            ...pass1.processedIdentities,
+            ...pass2.processedIdentities
+          ]
+        });
+        expect(pass3).toMatchObject({ items: 0, succeeded: 0, skipped: 8 });
+        expect(pass3.errors).toEqual([]);
+        expect(await dealSaved(page)).toEqual([]);
+      } finally {
+        await page.close();
+      }
+    },
+    60_000
+  );
+
+  it(
+    "the marker filter acts only on awaiting rows in a mixed list, any due date",
+    async () => {
+      const page = await browser!.newPage();
+      try {
+        await page.setContent(
+          dealListPage([
+            { name: "Due Soon", addr: "1 Oak St", badge: "Awaiting update, due tomorrow" },
+            { name: "Due Far", addr: "2 Oak St", badge: "Awaiting update, due in 12 days" },
+            { name: "First Timer", addr: "3 Oak St", badge: "First update" },
+            { name: "All Set", addr: "4 Oak St", badge: "Due in 5 days" }
+          ])
+        );
+        const out = await performForEach(page as never, DEAL_ROW_SEL, SAVE_ONLY(), null, null, {
+          matchText: ["awaiting update"]
+        });
+        expect(out).toMatchObject({ items: 2, succeeded: 2, remaining: 0 });
+        expect(await dealSaved(page)).toEqual(["1 Oak St", "2 Oak St"]);
+
+        // Present-but-empty marker list matches nothing, never everything.
+        await page.setContent(
+          dealListPage([
+            { name: "Due Soon", addr: "1 Oak St", badge: "Awaiting update" }
+          ])
+        );
+        const none = await performForEach(page as never, DEAL_ROW_SEL, SAVE_ONLY(), null, null, {
+          matchText: []
+        });
+        expect(none).toMatchObject({ items: 0, succeeded: 0 });
+        expect(await dealSaved(page)).toEqual([]);
+      } finally {
+        await page.close();
+      }
+    },
+    60_000
+  );
+
+  it(
+    "same-label rows are told apart by container and both update exactly once",
+    async () => {
+      const page = await browser!.newPage();
+      try {
+        const rows: DealFixtureRow[] = [
+          { name: "Jane Doe", addr: "12 Oak St", badge: "Awaiting update" },
+          { name: "Jane Doe", addr: "99 Pine Ave", badge: "Awaiting update" },
+          // The same deal rendered a second time (both hub panels in the
+          // DOM): exact duplicate identity, must not double-post.
+          { name: "Jane Doe", addr: "12 Oak St", badge: "Awaiting update" }
+        ];
+        await page.setContent(dealListPage(rows));
+        const out = await performForEach(page as never, DEAL_ROW_SEL, SAVE_ONLY(), null, null);
+        expect(out).toMatchObject({ items: 2, succeeded: 2, remaining: 0 });
+        expect(await dealSaved(page)).toEqual(["12 Oak St", "99 Pine Ave"]);
+      } finally {
+        await page.close();
+      }
+    },
+    60_000
+  );
+});

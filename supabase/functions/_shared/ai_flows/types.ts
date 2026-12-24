@@ -1400,6 +1400,14 @@ export type FlowStep =
        */
       forEachLinkMatchVar?: string;
       /**
+       * Restrict a `forEachLink` loop to rows whose row/container text
+       * contains one of these static marker phrases (any one match counts,
+       * case-insensitive). For mixed-state lists (every active deal, only
+       * some awaiting an update) where no due-date tab shows the whole
+       * backlog. Only meaningful with `forEachLink`.
+       */
+      forEachLinkMatchText?: string[];
+      /**
        * Pre-loop actions for a `forEachLink` sweep: run once on the landing
        * page after it settles and before the list is collected (e.g. open the
        * tab holding the rows). Only meaningful with `forEachLink`.
