@@ -2,7 +2,7 @@
  * Amy Laidlaw Real Estate (Amy, 2026-12-08): every New Coworker alert text
  * to Amy or her team about a NEW lead opens with
  *
- *   NEW LEAD
+ *   NEW LEAD!!
  *   ***
  *
  * and every follow-up alert (reminder ladder, still-unclaimed and
@@ -36,7 +36,9 @@ export const LEAD_ALERT_HEADER_BUSINESS_IDS: ReadonlySet<string> = new Set([
 
 export type LeadAlertHeaderKind = "new_lead" | "follow_up";
 
-export const NEW_LEAD_HEADER_LABEL = "NEW LEAD";
+export const NEW_LEAD_HEADER_LABEL = "NEW LEAD!!";
+/** Pre-2026-12-24 label, recognized so a re-sent body is not re-headered. */
+const LEGACY_NEW_LEAD_HEADER_LABEL = "NEW LEAD";
 export const FOLLOW_UP_HEADER_LABEL = "FOLLOW-UP";
 export const LEAD_ALERT_HEADER_RULE = "***";
 
@@ -45,11 +47,15 @@ export function leadAlertHeaderBlock(kind: LeadAlertHeaderKind): string {
   return `${label}\n${LEAD_ALERT_HEADER_RULE}`;
 }
 
-/** True when the body already opens with one of the two header blocks. */
+/**
+ * True when the body already opens with one of the two header blocks,
+ * including the legacy "NEW LEAD" block rendered before 2026-12-24.
+ */
 export function hasLeadAlertHeader(body: string): boolean {
   const start = body.replace(/^\s+/, "");
   return (
     start.startsWith(`${NEW_LEAD_HEADER_LABEL}\n${LEAD_ALERT_HEADER_RULE}`) ||
+    start.startsWith(`${LEGACY_NEW_LEAD_HEADER_LABEL}\n${LEAD_ALERT_HEADER_RULE}`) ||
     start.startsWith(`${FOLLOW_UP_HEADER_LABEL}\n${LEAD_ALERT_HEADER_RULE}`)
   );
 }
@@ -301,7 +307,7 @@ export function applyLeadAlertCategoryHeader(
 }
 
 /**
- * The Amy-only NEW LEAD / FOLLOW-UP header is added after the intake summary
+ * The Amy-only NEW LEAD!! / FOLLOW-UP header is added after the intake summary
  * has already been trimmed to Telnyx's 10-segment cap, so a summary sitting
  * on the cap could become 11 segments and be rejected (error 40302). When
  * the header pushed it over, drop just enough characters from the end of
@@ -317,7 +323,7 @@ export function fitCategoryHeaderToIntakeCap(original: string, headered: string)
   let body = framed ? original.slice(0, original.length - starClose.length) : original;
   const join = (b: string) => (framed ? `${prefix}${b}${starClose}` : `${prefix}${b}`);
   let out = join(body);
-  // The header is at most 14 characters and one segment holds at least 67,
+  // The header is at most 15 characters and one segment holds at least 67,
   // so this loop runs a handful of times at most.
   while (smsSegmentCount(out) > INTAKE_SMS_SEGMENT_CAP && body.length > 0) {
     body = body.slice(0, body.length - 1).trimEnd();

@@ -218,7 +218,7 @@ describe("Amy lead-alert category header", () => {
       expect(classifyShared(AMY, c.body, hints)).toBe(c.kind);
       expect(classifyBridge(AMY, c.body, hints)).toBe(c.kind);
       const out = shared(AMY, c.body, hints);
-      if (c.kind === "new_lead") expect(out).toBe(`NEW LEAD\n***\n${c.body}`);
+      if (c.kind === "new_lead") expect(out).toBe(`NEW LEAD!!\n***\n${c.body}`);
       else if (c.kind === "follow_up") expect(out).toBe(`FOLLOW-UP\n***\n${c.body}`);
       else expect(out).toBe(c.body);
     });
@@ -237,15 +237,19 @@ describe("Amy lead-alert category header", () => {
     expect(shared(AMY, once)).toBe(once);
     const fu = shared(AMY, "*REMINDER 1 of 2*: x is still unclaimed.");
     expect(shared(AMY, fu, { idempotencyKey: "aiflow-offer:1" })).toBe(fu);
+    // A body rendered before the label gained "!!" must not get a second header.
+    const legacy = "NEW LEAD\n***\nNew seller lead: x";
+    expect(shared(AMY, legacy)).toBe(legacy);
+    expect(bridge(AMY, legacy, { explicit: "new_lead" })).toBe(legacy);
   });
 
   it("honors an explicit kind from the voice bridge", () => {
-    expect(bridge(AMY, "Anything", { explicit: "new_lead" })).toBe("NEW LEAD\n***\nAnything");
+    expect(bridge(AMY, "Anything", { explicit: "new_lead" })).toBe("NEW LEAD!!\n***\nAnything");
     expect(bridge(AMY, "Anything", { explicit: "follow_up" })).toBe("FOLLOW-UP\n***\nAnything");
   });
 
   it("honors an explicit kind in the shared module", () => {
-    expect(shared(AMY, "Anything", { explicit: "new_lead" })).toBe("NEW LEAD\n***\nAnything");
+    expect(shared(AMY, "Anything", { explicit: "new_lead" })).toBe("NEW LEAD!!\n***\nAnything");
     expect(
       shared(AMY, "New seller lead: x", { explicit: "follow_up", idempotencyKey: "aiflow-offer:1" })
     ).toBe("FOLLOW-UP\n***\nNew seller lead: x");
@@ -321,7 +325,7 @@ describe("Amy lead-alert category header", () => {
     const headered = shared(AMY, framed, { explicit: "new_lead" });
     const fitted = fitShared(framed, headered);
     expect(smsSegmentCount(fitted)).toBeLessThanOrEqual(10);
-    expect(fitted.startsWith(`NEW LEAD\n***\n${star}\n`)).toBe(true);
+    expect(fitted.startsWith(`NEW LEAD!!\n***\n${star}\n`)).toBe(true);
     expect(fitted.endsWith(`\n${star}`)).toBe(true);
   });
 
