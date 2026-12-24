@@ -71,6 +71,9 @@
 //                                  marking a job permanently errored)
 //   WORKER_REQUEUE_BACKOFF_MS     (default 10000, pause before a retryable
 //                                  failure is re-queued, × the claim number)
+//   WORKER_STUCK_JOB_MS           (default 120000 = 2min; queued-and-
+//                                  unclaimed age that logs a *_job_stuck
+//                                  warning at the end of drain)
 //   WORKER_VERCEL_BASE_URL        (e.g. https://newcoworker.com, when set
 //                                  AND WORKER_VERCEL_BEARER is set, the
 //                                  worker fires a fire-and-forget POST to
@@ -110,9 +113,18 @@ import {
 import { maybeBuildGraphDb } from "./graph-db-build.mjs";
 import {
   QUEUE_RPC_RETRY_MS,
-  classifyQueueRpcFailure,
-  createQueueRpcFailureTracker
+  createQueueRpcDiagnosticsCapture,
+  createQueueRpcFailureTracker,
+  queueRpcRecoveredEvent,
+  runQueueRpcWithTransientRetry
 } from "./queue-rpc-errors.mjs";
+import {
+  STUCK_JOB_CHECK_INTERVAL_MS,
+  STUCK_JOB_THRESHOLD_MS,
+  createStuckJobWarner,
+  shouldRunWebchatStuckCheck,
+  stuckJobCutoffMs
+} from "./stuck-jobs.mjs";
 
 const SUPABASE_URL = required("SUPABASE_URL");
 const SUPABASE_SERVICE_ROLE_KEY = required("SUPABASE_SERVICE_ROLE_KEY");
@@ -131,6 +143,16 @@ const MAX_ATTEMPTS = intEnv("WORKER_MAX_ATTEMPTS", 3);
 // a blipping Rowboat room to recover instead of burning the whole attempts
 // budget inside the same bad window.
 const REQUEUE_BACKOFF_MS = intEnv("WORKER_REQUEUE_BACKOFF_MS", 10 * 1000);
+// Queued-and-unclaimed age that counts as stuck for the end-of-drain check
+// (stuck-jobs.mjs). The warning is diagnostic only; claiming behavior is
+// unchanged.
+const STUCK_JOB_MS = intEnv("WORKER_STUCK_JOB_MS", STUCK_JOB_THRESHOLD_MS);
+// Per-queue watermark for the stuck check: when each queue's claim RPC was
+// last issued. A queued job only counts as stuck once it predates its own
+// queue's last claim attempt (stuckJobCutoffMs), so a dashboard job that
+// arrives during a long webchat turn -- after the dashboard loop already
+// finished -- does not warn before the dashboard loop's next pass.
+const lastClaimAttemptAtMs = { dashboard: 0, webchat: 0 };
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 // Rowboat agent to enter on owner-dashboard turns. MUST match an agent in
@@ -341,10 +363,35 @@ function describeCauseChain(err) {
   return parts.join(", ");
 }
 
+// Failed queue RPCs also leave their HTTP diagnostics here (status, URL,
+// cf-ray / cf-cache-status / server, elapsed): postgrest-js drops response
+// headers when it flattens a failure into { error, status }, and without
+// them a gateway 502 that never reached Supabase's API logs is untraceable
+// after the fact (2026-12-23 webchat_claim_failed_transient). The RPC
+// helper below take()s the capture for its function and attaches it to the
+// result; queue-rpc-errors.mjs allowlists what reaches the log payload.
+const queueRpcDiagnostics = createQueueRpcDiagnosticsCapture();
+
 async function fetchWithCauseInMessage(...args) {
+  const url = typeof args[0] === "string" ? args[0] : args[0]?.url;
+  const startedAt = Date.now();
   try {
-    return await fetch(...args);
+    const res = await fetch(...args);
+    if (res.status >= 400) {
+      queueRpcDiagnostics.record({
+        url,
+        status: res.status,
+        headers: res.headers,
+        elapsedMs: Date.now() - startedAt
+      });
+    }
+    return res;
   } catch (err) {
+    queueRpcDiagnostics.record({
+      url,
+      status: 0,
+      elapsedMs: Date.now() - startedAt
+    });
     const cause = describeCauseChain(err);
     if (cause && err instanceof Error) {
       const wrapped = new TypeError(`${err.message} (${cause})`, {
@@ -411,24 +458,52 @@ function logQueueRpcFailure(event, result, opts) {
   log(line.level, line.event, line.data);
 }
 
-function clearQueueRpcFailure(event) {
-  queueRpcFailures.clear(event);
+// On success after temporary failures (a recorded streak across polls, a
+// blip absorbed by the inline retry, or both), log one info
+// <event>_recovered line with the failure count and how long it lasted, so
+// a transient row in the feed has a visible end. Steady-state successes
+// (clear() returns null) stay silent.
+function clearQueueRpcFailure(event, res) {
+  const recovery = queueRpcFailures.clear(event, {
+    inlineFailureCount: res?.recoveredFrom?.failureCount || 0,
+    inlineDurationMs: res?.recoveredFrom?.durationMs,
+    diagnostics: res?.recoveredFrom?.diagnostics
+  });
+  if (!recovery) return;
+  const { diagnostics, ...summary } = recovery;
+  log("info", queueRpcRecoveredEvent(event), { ...summary, ...diagnostics });
 }
 
-// Sweep RPCs get one inline retry on a transient failure: most blips are
-// sub-second, so a single spaced retry inside the same sweep absorbs them
-// without waiting a full SWEEP_INTERVAL_MS.
+// One queue RPC attempt with the fetch-layer diagnostics attached on
+// failure. Falls back to the postgrest status + locally measured elapsed
+// when no capture landed (e.g. the failure never went through fetch).
+async function queueRpcAttempt(fn, params) {
+  const startedAt = Date.now();
+  const res = await sb.rpc(fn, params);
+  if (!res.error) return res;
+  const diagnostics = queueRpcDiagnostics.take(fn) || {
+    rpc: fn,
+    ...(typeof res.status === "number" ? { httpStatus: res.status } : {}),
+    elapsedMs: Date.now() - startedAt
+  };
+  return { ...res, diagnostics };
+}
+
+// Queue RPCs (claims + stale-reclaims) get one inline retry on a transient
+// failure: most blips are sub-second, so a single spaced retry inside the
+// same sweep absorbs them without waiting a full SWEEP_INTERVAL_MS. A claim
+// is safe to repeat: it only locks the next waiting job, and a job claimed
+// by a reply that got lost is released by the stale-claim reclaim.
 async function rpcWithTransientRetry(fn, params) {
-  let res = await sb.rpc(fn, params);
-  if (res.error && classifyQueueRpcFailure(res) === "transient") {
-    await sleep(QUEUE_RPC_RETRY_MS);
-    res = await sb.rpc(fn, params);
-  }
-  return res;
+  return runQueueRpcWithTransientRetry(() => queueRpcAttempt(fn, params), {
+    sleep,
+    retryMs: QUEUE_RPC_RETRY_MS
+  });
 }
 
 async function claimNextJob() {
-  const res = await sb.rpc("claim_chat_job", {
+  lastClaimAttemptAtMs.dashboard = Date.now();
+  const res = await rpcWithTransientRetry("claim_chat_job", {
     p_worker_id: WORKER_ID,
     p_business_id: BUSINESS_ID
   });
@@ -437,7 +512,7 @@ async function claimNextJob() {
     logQueueRpcFailure("claim_failed", res);
     return null;
   }
-  clearQueueRpcFailure("claim_failed");
+  clearQueueRpcFailure("claim_failed", res);
   return data && data.length > 0 ? data[0] : null;
 }
 
@@ -1553,7 +1628,8 @@ const WEBCHAT_EMPTY_AFTER_STRIP_REPLY =
   "Sorry, I can't do that from this chat, but I'm happy to answer questions or take your contact details so the team can follow up.";
 
 async function claimNextWebchatJob() {
-  const res = await sb.rpc("claim_webchat_job", {
+  lastClaimAttemptAtMs.webchat = Date.now();
+  const res = await rpcWithTransientRetry("claim_webchat_job", {
     p_worker_id: WORKER_ID,
     p_business_id: BUSINESS_ID
   });
@@ -1567,7 +1643,7 @@ async function claimNextWebchatJob() {
     });
     return null;
   }
-  clearQueueRpcFailure("webchat_claim_failed");
+  clearQueueRpcFailure("webchat_claim_failed", res);
   return data && data.length > 0 ? data[0] : null;
 }
 
@@ -1583,7 +1659,7 @@ async function reclaimStaleWebchat() {
     });
     return 0;
   }
-  clearQueueRpcFailure("webchat_reclaim_failed");
+  clearQueueRpcFailure("webchat_reclaim_failed", res);
   const n = Array.isArray(data) ? data.length : 0;
   if (n > 0) {
     log("warn", "webchat_reclaimed_stale", { count: n, ids: data.map((j) => j.id) });
@@ -1921,12 +1997,114 @@ async function reclaimStale() {
     logQueueRpcFailure("reclaim_failed", res);
     return 0;
   }
-  clearQueueRpcFailure("reclaim_failed");
+  clearQueueRpcFailure("reclaim_failed", res);
   const n = Array.isArray(data) ? data.length : 0;
   if (n > 0) {
     log("warn", "reclaimed_stale", { count: n, ids: data.map((j) => j.id) });
   }
   return n;
+}
+
+// Stuck-queue warning (stuck-jobs.mjs): at the end of drain, a job still
+// 'queued' past STUCK_JOB_MS that also predates its own queue's last claim
+// attempt (lastClaimAttemptAtMs) is one the claim path failed to drain.
+// The watermark matters because the dashboard loop runs before the
+// webchat loop: a dashboard job arriving during a long webchat turn ages
+// past the threshold without ever being claimable, and must not warn
+// until a dashboard claim attempt has actually passed it by. A wedged
+// claim loop keeps attempting every drain, so its cutoff keeps advancing
+// and the warning still fires (this also runs on the drain-error path).
+// One bounded query per queue (count + oldest created_at; both tables
+// carry business_id/status/created_at, so no migration), throttled to
+// once a minute, repeat warnings suppressed by the warner. Diagnostic
+// only: a failed check logs at debug and never blocks the drain.
+const stuckJobWarner = createStuckJobWarner({ thresholdMs: STUCK_JOB_MS });
+let lastStuckCheckAt = 0;
+
+// claim_webchat_job skips tenants on reply_engine='gemini' (answered by
+// the platform engine), so their queued webchat rows are expected to sit
+// and must not warn. Looked up fresh on every check (throttled to once a
+// minute, never cached) so an engine flip takes effect promptly. A
+// lookup error or missing settings row defaults to checking, matching
+// the claim RPC's 'vps' default. Never throws.
+async function webchatStuckCheckApplies() {
+  try {
+    const { data, error } = await sb
+      .from("chat_widget_settings")
+      .select("reply_engine")
+      .eq("business_id", BUSINESS_ID)
+      .maybeSingle();
+    if (error) {
+      log("debug", "stuck_check_failed", {
+        queue: "webchat",
+        error: error.message
+      });
+      return true;
+    }
+    return shouldRunWebchatStuckCheck(data?.reply_engine);
+  } catch (err) {
+    log("debug", "stuck_check_failed", {
+      queue: "webchat",
+      error: err?.message || String(err)
+    });
+    return true;
+  }
+}
+
+async function checkStuckJobs() {
+  const now = Date.now();
+  if (now - lastStuckCheckAt < STUCK_JOB_CHECK_INTERVAL_MS) return;
+  lastStuckCheckAt = now;
+  const queues = [
+    { queue: "webchat", table: "webchat_jobs", event: "webchat_job_stuck" },
+    { queue: "dashboard", table: "dashboard_chat_jobs", event: "dashboard_chat_job_stuck" }
+  ];
+  for (const { queue, table, event } of queues) {
+    try {
+      if (queue === "webchat" && !(await webchatStuckCheckApplies())) continue;
+      const cutoff = new Date(
+        stuckJobCutoffMs(now, STUCK_JOB_MS, lastClaimAttemptAtMs[queue])
+      ).toISOString();
+      const { data, error, count } = await sb
+        .from(table)
+        .select("created_at", { count: "exact" })
+        .eq("business_id", BUSINESS_ID)
+        .eq("status", "queued")
+        .lt("created_at", cutoff)
+        .order("created_at", { ascending: true })
+        .limit(1);
+      if (error) {
+        log("debug", "stuck_check_failed", { queue, error: error.message });
+        continue;
+      }
+      const oldestCreatedAt = data?.[0]?.created_at;
+      const warning = stuckJobWarner.check(
+        queue,
+        {
+          count: count ?? data?.length ?? 0,
+          oldestCreatedAtMs: oldestCreatedAt ? Date.parse(oldestCreatedAt) : null
+        },
+        now
+      );
+      if (warning) {
+        log("warn", event, {
+          reason:
+            `${warning.count} ${queue} job(s) waiting unclaimed, oldest ` +
+            `${Math.round(warning.oldestAgeMs / 1000)}s (threshold ` +
+            `${Math.round(warning.thresholdMs / 1000)}s)`,
+          queue: warning.queue,
+          count: warning.count,
+          oldestAgeMs: warning.oldestAgeMs,
+          thresholdMs: warning.thresholdMs
+        });
+      }
+    } catch (err) {
+      log("debug", "stuck_check_failed", {
+        queue,
+        error: err?.message || String(err)
+      });
+    }
+  }
 }
 
 let processing = false;
@@ -1962,6 +2140,9 @@ async function drain() {
         stack: err?.stack ? String(err.stack).slice(0, 500) : undefined
       });
     }
+    // Runs even when the drain above failed: a wedged claim path is
+    // exactly when the stuck warning matters. Never throws.
+    await checkStuckJobs();
   } finally {
     processing = false;
   }
@@ -1973,6 +2154,7 @@ async function main() {
     rowboatBaseUrl: ROWBOAT_BASE_URL,
     staleClaimMs: STALE_CLAIM_MS,
     sweepIntervalMs: SWEEP_INTERVAL_MS,
+    stuckJobMs: STUCK_JOB_MS,
     rowboatTimeoutMs: ROWBOAT_TIMEOUT_MS,
     maxAttempts: MAX_ATTEMPTS,
     ownerStartAgent: OWNER_START_AGENT || "(workflow default)",
