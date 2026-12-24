@@ -249,7 +249,8 @@ describe("compileVoiceFlow", () => {
       answer_first: true,
       accept_digits: [{ digit: "1", after_seconds: 3 }],
       media_start_seconds: 2,
-      brief_sms_contains: "HomeLight Referral"
+      brief_sms_contains: "HomeLight Referral",
+      partner_live_transfer: true
     });
     // The ring steps survive as the fallback the AI-first path needs.
     expect(plan.context.steps).toEqual([{ to_e164: "+16025245719", ring_secs: 20 }]);
