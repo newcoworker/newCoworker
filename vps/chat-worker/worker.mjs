@@ -121,7 +121,9 @@ import {
 import {
   STUCK_JOB_CHECK_INTERVAL_MS,
   STUCK_JOB_THRESHOLD_MS,
-  createStuckJobWarner
+  createStuckJobWarner,
+  shouldRunWebchatStuckCheck,
+  stuckJobCutoffMs
 } from "./stuck-jobs.mjs";
 
 const SUPABASE_URL = required("SUPABASE_URL");
@@ -145,6 +147,12 @@ const REQUEUE_BACKOFF_MS = intEnv("WORKER_REQUEUE_BACKOFF_MS", 10 * 1000);
 // (stuck-jobs.mjs). The warning is diagnostic only; claiming behavior is
 // unchanged.
 const STUCK_JOB_MS = intEnv("WORKER_STUCK_JOB_MS", STUCK_JOB_THRESHOLD_MS);
+// Per-queue watermark for the stuck check: when each queue's claim RPC was
+// last issued. A queued job only counts as stuck once it predates its own
+// queue's last claim attempt (stuckJobCutoffMs), so a dashboard job that
+// arrives during a long webchat turn -- after the dashboard loop already
+// finished -- does not warn before the dashboard loop's next pass.
+const lastClaimAttemptAtMs = { dashboard: 0, webchat: 0 };
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 // Rowboat agent to enter on owner-dashboard turns. MUST match an agent in
@@ -494,6 +502,7 @@ async function rpcWithTransientRetry(fn, params) {
 }
 
 async function claimNextJob() {
+  lastClaimAttemptAtMs.dashboard = Date.now();
   const res = await rpcWithTransientRetry("claim_chat_job", {
     p_worker_id: WORKER_ID,
     p_business_id: BUSINESS_ID
@@ -1619,6 +1628,7 @@ const WEBCHAT_EMPTY_AFTER_STRIP_REPLY =
   "Sorry, I can't do that from this chat, but I'm happy to answer questions or take your contact details so the team can follow up.";
 
 async function claimNextWebchatJob() {
+  lastClaimAttemptAtMs.webchat = Date.now();
   const res = await rpcWithTransientRetry("claim_webchat_job", {
     p_worker_id: WORKER_ID,
     p_business_id: BUSINESS_ID
@@ -1995,28 +2005,66 @@ async function reclaimStale() {
   return n;
 }
 
-// Stuck-queue warning (stuck-jobs.mjs): at the end of drain, after both
-// claim loops have had their pass, any job still 'queued' past STUCK_JOB_MS
-// is one the claim path failed to drain -- as opposed to one merely queued
-// behind a long turn, which the loop claims before this runs. One bounded
-// query per queue (count + oldest created_at; both tables carry
-// business_id/status/created_at, so no migration), throttled to once a
-// minute, repeat warnings suppressed by the warner. Diagnostic only: a
-// failed check logs at debug and never blocks the drain.
+// Stuck-queue warning (stuck-jobs.mjs): at the end of drain, a job still
+// 'queued' past STUCK_JOB_MS that also predates its own queue's last claim
+// attempt (lastClaimAttemptAtMs) is one the claim path failed to drain.
+// The watermark matters because the dashboard loop runs before the
+// webchat loop: a dashboard job arriving during a long webchat turn ages
+// past the threshold without ever being claimable, and must not warn
+// until a dashboard claim attempt has actually passed it by. A wedged
+// claim loop keeps attempting every drain, so its cutoff keeps advancing
+// and the warning still fires (this also runs on the drain-error path).
+// One bounded query per queue (count + oldest created_at; both tables
+// carry business_id/status/created_at, so no migration), throttled to
+// once a minute, repeat warnings suppressed by the warner. Diagnostic
+// only: a failed check logs at debug and never blocks the drain.
 const stuckJobWarner = createStuckJobWarner({ thresholdMs: STUCK_JOB_MS });
 let lastStuckCheckAt = 0;
+
+// claim_webchat_job skips tenants on reply_engine='gemini' (answered by
+// the platform engine), so their queued webchat rows are expected to sit
+// and must not warn. Looked up fresh on every check (throttled to once a
+// minute, never cached) so an engine flip takes effect promptly. A
+// lookup error or missing settings row defaults to checking, matching
+// the claim RPC's 'vps' default. Never throws.
+async function webchatStuckCheckApplies() {
+  try {
+    const { data, error } = await sb
+      .from("chat_widget_settings")
+      .select("reply_engine")
+      .eq("business_id", BUSINESS_ID)
+      .maybeSingle();
+    if (error) {
+      log("debug", "stuck_check_failed", {
+        queue: "webchat",
+        error: error.message
+      });
+      return true;
+    }
+    return shouldRunWebchatStuckCheck(data?.reply_engine);
+  } catch (err) {
+    log("debug", "stuck_check_failed", {
+      queue: "webchat",
+      error: err?.message || String(err)
+    });
+    return true;
+  }
+}
 
 async function checkStuckJobs() {
   const now = Date.now();
   if (now - lastStuckCheckAt < STUCK_JOB_CHECK_INTERVAL_MS) return;
   lastStuckCheckAt = now;
-  const cutoff = new Date(now - STUCK_JOB_MS).toISOString();
   const queues = [
     { queue: "webchat", table: "webchat_jobs", event: "webchat_job_stuck" },
     { queue: "dashboard", table: "dashboard_chat_jobs", event: "dashboard_chat_job_stuck" }
   ];
   for (const { queue, table, event } of queues) {
     try {
+      if (queue === "webchat" && !(await webchatStuckCheckApplies())) continue;
+      const cutoff = new Date(
+        stuckJobCutoffMs(now, STUCK_JOB_MS, lastClaimAttemptAtMs[queue])
+      ).toISOString();
       const { data, error, count } = await sb
         .from(table)
         .select("created_at", { count: "exact" })

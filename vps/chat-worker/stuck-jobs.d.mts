@@ -9,6 +9,16 @@ export const STUCK_JOB_CHECK_INTERVAL_MS: number;
 
 export const STUCK_JOB_REPEAT_MS: number;
 
+export function stuckJobCutoffMs(
+  nowMs: number,
+  thresholdMs: number,
+  lastClaimAttemptAtMs?: number | null
+): number;
+
+export function shouldRunWebchatStuckCheck(
+  replyEngine?: string | null
+): boolean;
+
 export function createStuckJobWarner(opts?: {
   thresholdMs?: number;
   repeatMs?: number;

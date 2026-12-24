@@ -3,16 +3,20 @@ import {
   STUCK_JOB_CHECK_INTERVAL_MS,
   STUCK_JOB_REPEAT_MS,
   STUCK_JOB_THRESHOLD_MS,
-  createStuckJobWarner
+  createStuckJobWarner,
+  shouldRunWebchatStuckCheck,
+  stuckJobCutoffMs
 } from "../vps/chat-worker/stuck-jobs.mjs";
 
 /**
- * The stuck check runs at the end of drain(), after both claim loops, so a
- * warning means a job stayed 'queued' past the threshold even though the
- * worker had its pass at claiming it. The warner is the pure decision half:
- * warn once per stuck episode, suppress repeats for the same oldest job,
- * warn again when a different job becomes the stuck oldest, and reset when
- * the queue drains.
+ * The stuck check runs at the end of drain(). A warning means a job stayed
+ * 'queued' past the threshold even though its own queue's claim loop had a
+ * pass at it (stuckJobCutoffMs watermark), and -- for webchat -- the tenant
+ * is not on the gemini reply engine that claim_webchat_job deliberately
+ * skips (shouldRunWebchatStuckCheck). The warner is the pure decision
+ * half: warn once per stuck episode, suppress repeats for the same oldest
+ * job, warn again when a different job becomes the stuck oldest, and
+ * reset when the queue drains.
  */
 
 const T0 = 1_800_000_000_000;
@@ -98,11 +102,72 @@ describe("createStuckJobWarner", () => {
     expect(warner.check("dashboard", snapshot, T0 + 60_000)).toBeNull();
   });
 
+  it("does not count a job that arrived after its queue's last claim attempt", () => {
+    // Dashboard loop's last claim attempt at T0, then a long webchat turn:
+    // a dashboard job arriving at T0+10s is 170s old at the end-of-drain
+    // check but was never claimable, so the cutoff excludes it.
+    const cutoff = stuckJobCutoffMs(T0 + 180_000, STUCK_JOB_THRESHOLD_MS, T0);
+    expect(cutoff).toBe(T0);
+    expect(T0 + 10_000).toBeGreaterThan(cutoff);
+    // Once the next dashboard pass attempts a claim and still leaves it
+    // queued, the same job counts: the cutoff advances past its arrival
+    // (bounded by the age threshold).
+    const nextCutoff = stuckJobCutoffMs(
+      T0 + 240_000,
+      STUCK_JOB_THRESHOLD_MS,
+      T0 + 190_000
+    );
+    expect(nextCutoff).toBe(T0 + 120_000);
+    expect(T0 + 10_000).toBeLessThan(nextCutoff);
+  });
+
+  it("still counts jobs when the claim loop keeps attempting and failing", () => {
+    // Wedged claim loop: attempts keep landing every drain (each returning
+    // null / erroring), so the cutoff is the plain age threshold and a job
+    // queued since T0+10s warns once it is past the threshold. This is
+    // also the drain-error path: checkStuckJobs runs after a failed drain,
+    // and the failed attempts have stamped the watermark.
+    const cutoff = stuckJobCutoffMs(
+      T0 + 180_000,
+      STUCK_JOB_THRESHOLD_MS,
+      T0 + 175_000
+    );
+    expect(cutoff).toBe(T0 + 60_000);
+    expect(T0 + 10_000).toBeLessThan(cutoff);
+  });
+
+  it("falls back to the age threshold with no claim attempt recorded", () => {
+    // Worker just started, or drain keeps failing before the loops: no
+    // watermark yet, so age alone decides and a wedged-from-the-start
+    // claim path still warns.
+    for (const attempt of [0, null, undefined]) {
+      expect(stuckJobCutoffMs(T0, STUCK_JOB_THRESHOLD_MS, attempt)).toBe(
+        T0 - STUCK_JOB_THRESHOLD_MS
+      );
+    }
+  });
+
   it("honors custom threshold and repeat windows", () => {
     const warner = createStuckJobWarner({ thresholdMs: 5_000, repeatMs: 20_000 });
     const snapshot = { count: 1, oldestCreatedAtMs: T0 - 6_000 };
     expect(warner.check("webchat", snapshot, T0)).toMatchObject({ thresholdMs: 5_000 });
     expect(warner.check("webchat", snapshot, T0 + 19_999)).toBeNull();
     expect(warner.check("webchat", snapshot, T0 + 20_000)).not.toBeNull();
+  });
+});
+
+describe("shouldRunWebchatStuckCheck", () => {
+  it("skips tenants on the gemini reply engine claim_webchat_job never claims", () => {
+    expect(shouldRunWebchatStuckCheck("gemini")).toBe(false);
+  });
+
+  it("checks vps tenants and defaults to checking on missing settings", () => {
+    expect(shouldRunWebchatStuckCheck("vps")).toBe(true);
+    // No chat_widget_settings row, or the lookup errored: the worker
+    // passes null/undefined and the check still runs, matching the claim
+    // RPC's 'vps' default.
+    expect(shouldRunWebchatStuckCheck(null)).toBe(true);
+    expect(shouldRunWebchatStuckCheck(undefined)).toBe(true);
+    expect(shouldRunWebchatStuckCheck("")).toBe(true);
   });
 });
