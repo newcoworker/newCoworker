@@ -90,6 +90,24 @@ export function capForEachList(hrefs: string[]): {
   remaining: number;
   capNote: string | null;
 };
+/** Raw row parts collected by the forEachLink snapshot. */
+export interface ForEachIdentityRow {
+  text: string;
+  href: string | null;
+  linkHref: string | null;
+  idAttr: string | null;
+  containerText: string;
+}
+/** Lowercase row text and strip volatile due/badge fragments. */
+export function normalizeForEachRowText(text: unknown): string;
+/** Normalize a row href for identity, dropping fragments and token-like params. */
+export function normalizeForEachHref(href: unknown): string;
+/** Hash a row identity into the bounded form carried between passes. */
+export function hashForEachIdentity(identity: unknown): string;
+/** Assign each snapshot row its stable identity string, in input order. */
+export function assignForEachIdentities(
+  rows: readonly ForEachIdentityRow[]
+): string[];
 export const CLICK_TEXT_APPEAR_MS: number;
 export const FOREACH_LINK_APPEAR_MS: number;
 export const FOREACH_LINK_STEADY_MS: number;
@@ -361,6 +379,10 @@ export interface ForEachLoopResult {
   actionsCompleted: number;
   listWait: ForEachListWaitOutcome;
   notes: string[];
+  /** Rows skipped because an earlier pass in this run processed them. */
+  skipped: number;
+  /** Identity hashes of rows this pass succeeded on, for the next pass. */
+  processedIdentities: string[];
   errors: string[];
   /** Debug-max frames from setup and per-row actions. Omitted when empty. */
   captures?: Array<{
@@ -389,6 +411,14 @@ export function performForEach(
   opts?: {
     setupActions?: readonly RenderAction[] | null;
     referralId?: string;
+    /**
+     * Marker phrases matched against row/container text. When present, an
+     * empty array matches no rows. Combined with `matchNames`, both filters
+     * must pass.
+     */
+    matchText?: readonly string[] | null;
+    /** Identity hashes processed by earlier passes in this run. */
+    skipIdentities?: readonly string[] | null;
     capture?: (
       page: RenderPage,
       signal?: AbortSignal
