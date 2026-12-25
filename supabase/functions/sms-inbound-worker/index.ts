@@ -86,6 +86,7 @@ import {
   SMS_SUPPRESSED_BACKSTOP_TASK_TYPE,
   suppressedSmsCallControlIdsFromStepResults,
   suppressedSmsEmailTeamEvidence,
+  suppressedSmsUncontestedStepCallControlIds,
   suppressedSmsVoiceSummaryTeamEvidence,
   sweepSuppressedSmsBackstop,
   VOICE_OWNER_SUMMARY_FAILED_EVENT,
@@ -147,6 +148,7 @@ import {
 } from "../_shared/customer_language_persist.ts";
 import { inboundSmsBody, telnyxSendSms } from "../_shared/telnyx_sms_compliance.ts";
 import { capSmsBody, gsmSafeSmsText, splitTrailingOptOut } from "../_shared/ai_flows/compliance.ts";
+import { waitCallSessionOwnerRunId } from "../_shared/ai_flows/wait_for_call_resume.ts";
 import {
   guardLeadOutboundSms,
   hasUpcomingBookingFromStatus,
@@ -1650,10 +1652,63 @@ async function runSuppressedSmsBackstopSweep(
           .in("run_id", runIds)
           .limit(100);
         if (stepErr) throw new Error(`backstop run step lookup: ${stepErr.message}`);
-        for (const id of suppressedSmsCallControlIdsFromStepResults(
+        // A step-result id only counts when no other run claimed the
+        // same call: two runs racing one unlinked finished partner
+        // call can both record it, and a session flow_run-linked
+        // outside the owning set is another referral's call. A
+        // contested id counts for neither lead, so both alert past
+        // grace instead of one summary silencing the wrong lead.
+        // Lookup errors throw like every other evidence read, which
+        // keeps genuine unhandled leads alerting.
+        const stepCallIds = suppressedSmsCallControlIdsFromStepResults(
           ((stepRows ?? []) as Array<{ result?: unknown }>).map((r) => r.result)
-        )) {
-          callControlIds.add(id);
+        ).slice(0, 20);
+        if (stepCallIds.length > 0) {
+          const stepClaims: Array<{ callControlId: string; runId: string | null }> = [];
+          for (const callControlId of stepCallIds) {
+            const { data: claimRows, error: claimErr } = await supabase
+              .from("ai_flow_run_steps")
+              .select("run_id")
+              .eq("business_id", candidate.businessId)
+              .eq("result->>call_control_id", callControlId)
+              .limit(50);
+            if (claimErr) {
+              throw new Error(`backstop call claim lookup: ${claimErr.message}`);
+            }
+            for (const row of (claimRows ?? []) as Array<{ run_id?: unknown }>) {
+              stepClaims.push({
+                callControlId,
+                runId: typeof row.run_id === "string" ? row.run_id : null
+              });
+            }
+          }
+          const { data: ownerRows, error: ownerErr } = await supabase
+            .from("voice_handoff_sessions")
+            .select("call_control_id, context")
+            .eq("business_id", candidate.businessId)
+            .in("call_control_id", stepCallIds);
+          if (ownerErr) {
+            throw new Error(`backstop call session owner lookup: ${ownerErr.message}`);
+          }
+          const sessionOwners = (
+            (ownerRows ?? []) as Array<{ call_control_id?: unknown; context?: unknown }>
+          )
+            .filter(
+              (row): row is { call_control_id: string; context?: unknown } =>
+                typeof row.call_control_id === "string"
+            )
+            .map((row) => ({
+              callControlId: row.call_control_id,
+              ownerRunId: waitCallSessionOwnerRunId(row.context)
+            }));
+          for (const id of suppressedSmsUncontestedStepCallControlIds({
+            stepCallControlIds: stepCallIds,
+            owningRunIds: runIds,
+            stepClaims,
+            sessionOwners
+          })) {
+            callControlIds.add(id);
+          }
         }
 
         const summaryRows: SuppressedSmsVoiceSummaryEvidenceRow[] = [];

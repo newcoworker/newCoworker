@@ -10,6 +10,7 @@ import {
   suppressedSmsBackstopRecheckAtMs,
   suppressedSmsCallControlIdsFromStepResults,
   suppressedSmsEmailTeamEvidence,
+  suppressedSmsUncontestedStepCallControlIds,
   suppressedSmsVoiceSummaryTeamEvidence,
   sweepSuppressedSmsBackstop,
   VOICE_OWNER_SUMMARY_FAILED_EVENT,
@@ -1128,6 +1129,60 @@ describe("email and voice-summary team evidence", () => {
     expect(decision).toEqual({ action: "alert", reason: "run_terminal" });
   });
 
+  it("drops step-result call ids another run claimed or owns", () => {
+    const OTHER_RUN = "00000000-0000-4000-8000-0000000000cc";
+    const uncontested = (
+      over: Partial<Parameters<typeof suppressedSmsUncontestedStepCallControlIds>[0]> = {}
+    ) =>
+      suppressedSmsUncontestedStepCallControlIds({
+        stepCallControlIds: ["call-1"],
+        owningRunIds: [RUN_ID],
+        stepClaims: [{ callControlId: "call-1", runId: RUN_ID }],
+        sessionOwners: [{ callControlId: "call-1", ownerRunId: null }],
+        ...over
+      });
+    // The unowned finished partner call recorded only by the owning
+    // run still counts, so its summary is handled evidence.
+    expect(uncontested()).toEqual(["call-1"]);
+    expect(
+      suppressedSmsVoiceSummaryTeamEvidence(referral(), uncontested(), [summaryRow()])
+    ).toBe(true);
+    // Two runs racing the same unlinked call both recorded it: the
+    // id is contested and counts for NEITHER lead, so this lead
+    // alerts instead of borrowing the other referral's summary.
+    const raced = uncontested({
+      stepClaims: [
+        { callControlId: "call-1", runId: RUN_ID },
+        { callControlId: "call-1", runId: OTHER_RUN }
+      ]
+    });
+    expect(raced).toEqual([]);
+    expect(suppressedSmsVoiceSummaryTeamEvidence(referral(), raced, [summaryRow()])).toBe(
+      false
+    );
+    // A session flow_run-linked outside the owning set is another
+    // referral's call however the id got recorded here; linked to
+    // an owning run is fine.
+    expect(
+      uncontested({ sessionOwners: [{ callControlId: "call-1", ownerRunId: OTHER_RUN }] })
+    ).toEqual([]);
+    expect(
+      uncontested({ sessionOwners: [{ callControlId: "call-1", ownerRunId: RUN_ID }] })
+    ).toEqual(["call-1"]);
+    // An unattributable claim row contests; claims and owners for
+    // other calls do not. Blanks and duplicates fold.
+    expect(uncontested({ stepClaims: [{ callControlId: "call-1", runId: null }] })).toEqual(
+      []
+    );
+    expect(
+      uncontested({
+        stepCallControlIds: [" call-1 ", "call-1", ""],
+        stepClaims: [{ callControlId: "call-2", runId: OTHER_RUN }],
+        sessionOwners: [{ callControlId: "call-2", ownerRunId: OTHER_RUN }]
+      })
+    ).toEqual(["call-1"]);
+  });
+
   it("worker queries email_log on both residency arms and ties summaries by call", () => {
     const worker = readFileSync(
       new URL("../supabase/functions/sms-inbound-worker/index.ts", import.meta.url),
@@ -1145,6 +1200,13 @@ describe("email and voice-summary team evidence", () => {
     expect(worker).toContain('"payload->>call_control_id"');
     expect(worker).toContain("suppressedSmsEmailTeamEvidence(");
     expect(worker).toContain("suppressedSmsVoiceSummaryTeamEvidence(");
+    // Step-result call ids pass the contested-claim filter, with
+    // claim and session-owner lookups scoped to this business and
+    // errors thrown so genuine unhandled leads still alert.
+    expect(worker).toContain("suppressedSmsUncontestedStepCallControlIds({");
+    expect(worker).toContain('.eq("result->>call_control_id", callControlId)');
+    expect(worker).toContain("backstop call claim lookup");
+    expect(worker).toContain("backstop call session owner lookup");
   });
 });
 

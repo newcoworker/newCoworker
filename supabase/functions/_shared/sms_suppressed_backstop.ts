@@ -257,6 +257,49 @@ export function suppressedSmsCallControlIdsFromStepResults(
 }
 
 /**
+ * Step-result call ids that are safe to count as this candidate's:
+ * only ids no OTHER run has claimed. Two runs racing on the same
+ * unlinked finished partner call can both record its id before either
+ * step result lands, and a session flow_run-linked to a run outside
+ * the owning set is another referral's call however it got recorded
+ * here. A contested id counts for NEITHER candidate, so both leads
+ * alert past grace: a possible second page beats silencing a lead
+ * whose team notice was really about someone else. This is the
+ * backstop-side half of the wait_for_call ownership guard; it needs
+ * no atomic claim because the failure direction is alerting.
+ * Session-sourced ids (flow_run link already equals an owning run)
+ * do not pass through here.
+ */
+export function suppressedSmsUncontestedStepCallControlIds(opts: {
+  stepCallControlIds: readonly string[];
+  owningRunIds: readonly string[];
+  stepClaims: readonly { callControlId: string; runId: string | null }[];
+  sessionOwners: readonly { callControlId: string; ownerRunId: string | null }[];
+}): string[] {
+  const owning = new Set(opts.owningRunIds);
+  const contested = new Set<string>();
+  for (const claim of opts.stepClaims) {
+    // A claim row that cannot be attributed to an owning run (another
+    // run, or a missing run id) contests the call.
+    if (claim.runId === null || !owning.has(claim.runId)) {
+      contested.add(claim.callControlId);
+    }
+  }
+  for (const session of opts.sessionOwners) {
+    if (session.ownerRunId !== null && !owning.has(session.ownerRunId)) {
+      contested.add(session.callControlId);
+    }
+  }
+  const ids: string[] = [];
+  for (const raw of opts.stepCallControlIds) {
+    const id = raw.trim();
+    if (id.length === 0 || contested.has(id) || ids.includes(id)) continue;
+    ids.push(id);
+  }
+  return ids;
+}
+
+/**
  * Whether a voice owner summary already reached the team for a call an
  * owning run placed or waited on. The summary SMS itself is logged with
  * a null run_id, so the tie is the call: callControlIds must come from
