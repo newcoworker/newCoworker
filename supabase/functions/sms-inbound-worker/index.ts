@@ -84,9 +84,16 @@ import { sendCustomerReplyAlert } from "../_shared/customer_reply_alert.ts";
 import {
   SMS_SUPPRESSED_BACKSTOP_GRACE_MS,
   SMS_SUPPRESSED_BACKSTOP_TASK_TYPE,
+  suppressedSmsCallControlIdsFromStepResults,
+  suppressedSmsEmailTeamEvidence,
+  suppressedSmsVoiceSummaryTeamEvidence,
   sweepSuppressedSmsBackstop,
+  VOICE_OWNER_SUMMARY_FAILED_EVENT,
+  VOICE_OWNER_SUMMARY_SENT_EVENT,
   type SuppressedSmsCandidate,
-  type SuppressedSmsEvidence
+  type SuppressedSmsEmailEvidenceRow,
+  type SuppressedSmsEvidence,
+  type SuppressedSmsVoiceSummaryEvidenceRow
 } from "../_shared/sms_suppressed_backstop.ts";
 import {
   applyDoNotContact,
@@ -1481,6 +1488,204 @@ async function runSuppressedSmsBackstopSweep(
         } else {
           teamAlerted = true;
         }
+      }
+
+      // Email and voice-summary evidence, only while nothing above has
+      // already handled the text. The Accept shape that paged falsely:
+      // the owning run parks for follow-up AI calls, the call summaries
+      // text a team member with a null run_id, the run emails the owner
+      // the lead summary, and it never sends an SMS of its own. Both
+      // arms throw on a lookup failure like the SMS arm above, so
+      // unknown evidence still alerts instead of swallowing the text.
+      if (!leadReplied && !teamAlerted) {
+        // Owner plus non-revoked team logins: the recipients that make
+        // an owning run's email a team notice. businesses and
+        // business_members stay central under residency.
+        const [bizRes, memberRes] = await Promise.all([
+          supabase
+            .from("businesses")
+            .select("owner_email")
+            .eq("id", candidate.businessId)
+            .maybeSingle(),
+          supabase
+            .from("business_members")
+            .select("email")
+            .eq("business_id", candidate.businessId)
+            .neq("status", "revoked")
+            .limit(100)
+        ]);
+        if (bizRes.error) {
+          throw new Error(`backstop owner lookup: ${bizRes.error.message}`);
+        }
+        if (memberRes.error) {
+          throw new Error(`backstop team lookup: ${memberRes.error.message}`);
+        }
+        const teamEmails = [
+          (bizRes.data as { owner_email?: unknown } | null)?.owner_email,
+          ...((memberRes.data ?? []) as Array<{ email?: unknown }>).map((r) => r.email)
+        ].filter((email): email is string => typeof email === "string" && email.length > 0);
+
+        // email_log is residency-moved, same box/central split as the
+        // outbound SMS arm. The pure helper re-checks every field, so
+        // the two arms cannot drift on what counts.
+        type EmailRow = {
+          business_id?: unknown;
+          direction?: unknown;
+          to_email?: unknown;
+          cc_email?: unknown;
+          subject?: unknown;
+          body_preview?: unknown;
+          run_id?: unknown;
+          created_at?: unknown;
+          deleted_at?: unknown;
+        };
+        let emailRows: EmailRow[] | null;
+        if (await edgeIsVpsReadMode(supabase, candidate.businessId)) {
+          emailRows = await edgeReadMovedRowsOrNull<EmailRow>(
+            supabase,
+            candidate.businessId,
+            {
+              table: "email_log",
+              columns: [
+                "business_id",
+                "direction",
+                "to_email",
+                "cc_email",
+                "subject",
+                "body_preview",
+                "run_id",
+                "created_at",
+                "deleted_at"
+              ],
+              filters: [
+                { column: "business_id", op: "eq", value: candidate.businessId },
+                { column: "direction", op: "eq", value: "outbound" },
+                { column: "run_id", op: "in", value: runIds },
+                { column: "created_at", op: "gte", value: candidate.createdAt },
+                { column: "deleted_at", op: "is", value: null }
+              ],
+              limit: 50
+            }
+          );
+        } else {
+          const { data, error } = await supabase
+            .from("email_log")
+            .select(
+              "business_id, direction, to_email, cc_email, subject, body_preview, run_id, created_at, deleted_at"
+            )
+            .eq("business_id", candidate.businessId)
+            .eq("direction", "outbound")
+            .in("run_id", runIds)
+            .gte("created_at", candidate.createdAt)
+            .is("deleted_at", null)
+            .limit(50);
+          if (error) throw new Error(`backstop email lookup: ${error.message}`);
+          emailRows = (data ?? []) as EmailRow[];
+        }
+        if (emailRows === null) {
+          throw new Error("backstop email lookup: tenant box unreachable");
+        }
+        const asString = (value: unknown): string | null =>
+          typeof value === "string" ? value : null;
+        teamAlerted = suppressedSmsEmailTeamEvidence(
+          candidate,
+          emailRows.map(
+            (row): SuppressedSmsEmailEvidenceRow => ({
+              businessId: asString(row.business_id),
+              direction: asString(row.direction),
+              toEmail: asString(row.to_email),
+              ccEmail: asString(row.cc_email),
+              subject: asString(row.subject),
+              bodyPreview: asString(row.body_preview),
+              runId: asString(row.run_id),
+              createdAt: asString(row.created_at),
+              deletedAt: asString(row.deleted_at)
+            })
+          ),
+          teamEmails
+        );
+      }
+
+      if (!leadReplied && !teamAlerted) {
+        // Voice owner summaries: the summary text logs a null run_id,
+        // so tie by call. Call ids come from the sessions the owning
+        // runs are linked to (context.flow_run, stamped when a run
+        // places or waits on a call) plus any call_control_id still on
+        // a step result. Sessions and system_logs stay central. The
+        // session window starts a day before the text so a partner
+        // call already live when the referral text landed still ties;
+        // the summary itself must land at or after the text, which the
+        // pure helper enforces.
+        const callControlIds = new Set<string>();
+        const inboundMs = Date.parse(candidate.createdAt);
+        const sessionWindowStart = Number.isFinite(inboundMs)
+          ? new Date(inboundMs - 24 * 60 * 60_000).toISOString()
+          : candidate.createdAt;
+        // place_ai_call / wait_for_call link at context.flow_run; a warm
+        // call's owner leg nests the same link under context.warm_call.
+        for (const runId of runIds.slice(0, 10)) {
+          for (const runPath of [
+            "context->flow_run->>run_id",
+            "context->warm_call->flow_run->>run_id"
+          ]) {
+            const { data, error } = await supabase
+              .from("voice_handoff_sessions")
+              .select("call_control_id")
+              .eq("business_id", candidate.businessId)
+              .eq(runPath, runId)
+              .gte("created_at", sessionWindowStart)
+              .limit(50);
+            if (error) throw new Error(`backstop call session lookup: ${error.message}`);
+            for (const row of (data ?? []) as Array<{ call_control_id?: unknown }>) {
+              if (typeof row.call_control_id === "string" && row.call_control_id.length > 0) {
+                callControlIds.add(row.call_control_id);
+              }
+            }
+          }
+        }
+        const { data: stepRows, error: stepErr } = await supabase
+          .from("ai_flow_run_steps")
+          .select("result")
+          .eq("business_id", candidate.businessId)
+          .in("run_id", runIds)
+          .limit(100);
+        if (stepErr) throw new Error(`backstop run step lookup: ${stepErr.message}`);
+        for (const id of suppressedSmsCallControlIdsFromStepResults(
+          ((stepRows ?? []) as Array<{ result?: unknown }>).map((r) => r.result)
+        )) {
+          callControlIds.add(id);
+        }
+
+        const summaryRows: SuppressedSmsVoiceSummaryEvidenceRow[] = [];
+        for (const callControlId of [...callControlIds].slice(0, 20)) {
+          const { data, error } = await supabase
+            .from("system_logs")
+            .select("business_id, event, payload, created_at")
+            .eq("business_id", candidate.businessId)
+            .in("event", [VOICE_OWNER_SUMMARY_SENT_EVENT, VOICE_OWNER_SUMMARY_FAILED_EVENT])
+            .eq("payload->>call_control_id", callControlId)
+            .gte("created_at", candidate.createdAt)
+            .limit(10);
+          if (error) throw new Error(`backstop voice summary lookup: ${error.message}`);
+          for (const row of (data ?? []) as Array<{
+            business_id?: unknown;
+            event?: unknown;
+            payload?: unknown;
+            created_at?: unknown;
+          }>) {
+            summaryRows.push({
+              businessId: typeof row.business_id === "string" ? row.business_id : null,
+              event: typeof row.event === "string" ? row.event : null,
+              payload: row.payload,
+              createdAt: typeof row.created_at === "string" ? row.created_at : null
+            });
+          }
+        }
+        teamAlerted = suppressedSmsVoiceSummaryTeamEvidence(
+          candidate,
+          [...callControlIds],
+          summaryRows
+        );
       }
     }
 

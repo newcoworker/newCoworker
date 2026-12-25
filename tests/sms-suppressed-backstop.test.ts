@@ -8,10 +8,17 @@ import {
   SMS_SUPPRESSED_BACKSTOP_RECHECK_MS,
   SMS_SUPPRESSED_BACKSTOP_TELEMETRY,
   suppressedSmsBackstopRecheckAtMs,
+  suppressedSmsCallControlIdsFromStepResults,
+  suppressedSmsEmailTeamEvidence,
+  suppressedSmsVoiceSummaryTeamEvidence,
   sweepSuppressedSmsBackstop,
+  VOICE_OWNER_SUMMARY_FAILED_EVENT,
+  VOICE_OWNER_SUMMARY_SENT_EVENT,
   type SuppressedSmsBackstopDeps,
   type SuppressedSmsCandidate,
-  type SuppressedSmsEvidence
+  type SuppressedSmsEmailEvidenceRow,
+  type SuppressedSmsEvidence,
+  type SuppressedSmsVoiceSummaryEvidenceRow
 } from "../supabase/functions/_shared/sms_suppressed_backstop";
 
 /**
@@ -892,6 +899,252 @@ describe("sweepSuppressedSmsBackstop", () => {
     });
     const summary = await sweepSuppressedSmsBackstop(deps);
     expect(summary.alerted).toBe(1);
+  });
+});
+
+describe("email and voice-summary team evidence", () => {
+  // The Dec 24/25 shape, synthetic: a partner referral text suppresses
+  // the default reply, the owning Accept run parks for follow-up AI
+  // calls, finishes the next morning, emails the owner the lead
+  // summary, and the call summaries text a team member with a null
+  // run_id. The run sends no SMS of its own, so SMS-only evidence
+  // paged the owner about a lead that was already worked.
+  const referral = () =>
+    candidate({
+      customerE164: "+13145550100",
+      inboundText: "New referral: Pat Example, call (602) 555-0142 about selling.",
+      createdAt: new Date(NOW - 20 * 60 * 60_000).toISOString(),
+      replyDecisionFinalAt: new Date(NOW - 20 * 60 * 60_000).toISOString()
+    });
+  const teamEmails = ["owner@example.com", "agent@example.com"];
+  const emailRow = (
+    over: Partial<SuppressedSmsEmailEvidenceRow> = {}
+  ): SuppressedSmsEmailEvidenceRow => ({
+    businessId: referral().businessId,
+    direction: "outbound",
+    toEmail: "owner@example.com",
+    ccEmail: null,
+    subject: "Pat Example QT, Partner",
+    bodyPreview: "Lead summary for Pat Example.",
+    runId: RUN_ID,
+    createdAt: new Date(NOW - 60_000).toISOString(),
+    deletedAt: null,
+    ...over
+  });
+  const summaryRow = (
+    over: Partial<SuppressedSmsVoiceSummaryEvidenceRow> = {}
+  ): SuppressedSmsVoiceSummaryEvidenceRow => ({
+    businessId: referral().businessId,
+    event: VOICE_OWNER_SUMMARY_SENT_EVENT,
+    payload: { call_control_id: "call-1", notify_e164: "+16025550199" },
+    createdAt: new Date(NOW - 2 * 60 * 60_000).toISOString(),
+    ...over
+  });
+
+  it("counts the owning run's owner email after the referral text", () => {
+    expect(suppressedSmsEmailTeamEvidence(referral(), [emailRow()], teamEmails)).toBe(true);
+    // Case and cc lists do not matter.
+    expect(
+      suppressedSmsEmailTeamEvidence(
+        referral(),
+        [emailRow({ toEmail: "lead@example.com", ccEmail: "x@example.com, Agent@Example.com" })],
+        teamEmails
+      )
+    ).toBe(true);
+    // And the decision is handled, not run_terminal, once the parked
+    // run has finished.
+    const decision = decideSuppressedSmsBackstop(
+      referral(),
+      evidence({
+        teamAlerted: suppressedSmsEmailTeamEvidence(referral(), [emailRow()], teamEmails),
+        runs: [{ status: "done", earliestClaimAt: null, parkResumeAt: null }]
+      }),
+      NOW
+    );
+    expect(decision).toEqual({ action: "handled", reason: "team_alerted" });
+  });
+
+  it("counts a lead summary emailed outside the roster when it carries the lead's number", () => {
+    expect(
+      suppressedSmsEmailTeamEvidence(
+        referral(),
+        [
+          emailRow({
+            toEmail: "outside-agent@example.net",
+            bodyPreview: "Call Pat at 602.555.0142 today."
+          })
+        ],
+        teamEmails
+      )
+    ).toBe(true);
+    // The sender relay number in the subject ties it too.
+    expect(
+      suppressedSmsEmailTeamEvidence(
+        referral(),
+        [emailRow({ toEmail: "outside-agent@example.net", subject: "Re: +1 314-555-0100" })],
+        []
+      )
+    ).toBe(true);
+  });
+
+  it("ignores unrelated, early, foreign, inbound, and deleted email", () => {
+    const rows = [
+      // Unrelated later work: stranger recipient, no number from the text.
+      emailRow({ toEmail: "stranger@example.net", subject: "Invoice", bodyPreview: "Paid." }),
+      // Before the inbound text.
+      emailRow({ createdAt: new Date(NOW - 21 * 60 * 60_000).toISOString() }),
+      // Another run, another business.
+      emailRow({ runId: "00000000-0000-4000-8000-0000000000cc" }),
+      emailRow({ businessId: "00000000-0000-4000-8000-000000000002" }),
+      // Inbound mail and a deleted send are not a team notice.
+      emailRow({ direction: "inbound" }),
+      emailRow({ deletedAt: new Date(NOW).toISOString() }),
+      // Bare rows never count.
+      emailRow({ runId: null }),
+      emailRow({ createdAt: null }),
+      emailRow({ createdAt: "not-a-date" }),
+      emailRow({ businessId: null, direction: null, toEmail: null, subject: null, bodyPreview: null })
+    ];
+    expect(suppressedSmsEmailTeamEvidence(referral(), rows, teamEmails)).toBe(false);
+    expect(suppressedSmsEmailTeamEvidence(referral(), [], teamEmails)).toBe(false);
+    expect(
+      suppressedSmsEmailTeamEvidence(
+        candidate({ suppressingRunIds: null }),
+        [emailRow()],
+        teamEmails
+      )
+    ).toBe(false);
+    expect(
+      suppressedSmsEmailTeamEvidence(
+        referral(),
+        [emailRow({ toEmail: null, ccEmail: " ; " })],
+        ["", "  "]
+      )
+    ).toBe(false);
+    // No usable phone tie in the text and no team recipient: no count.
+    expect(
+      suppressedSmsEmailTeamEvidence(
+        candidate({ customerE164: null, inboundText: "Please call me back." }),
+        [emailRow({ toEmail: "stranger@example.net" })],
+        teamEmails
+      )
+    ).toBe(false);
+    expect(
+      suppressedSmsEmailTeamEvidence(
+        candidate({ customerE164: "+123", inboundText: "Please call me back." }),
+        [emailRow({ toEmail: "stranger@example.net" })],
+        teamEmails
+      )
+    ).toBe(false);
+    // An unparseable inbound stamp cannot prove the email came after it.
+    expect(
+      suppressedSmsEmailTeamEvidence(
+        candidate({ createdAt: "not-a-date" }),
+        [emailRow()],
+        teamEmails
+      )
+    ).toBe(false);
+    expect(
+      suppressedSmsVoiceSummaryTeamEvidence(candidate({ createdAt: "not-a-date" }), ["call-1"], [
+        summaryRow()
+      ])
+    ).toBe(false);
+    // Null subject and body preview carry no content tie.
+    expect(
+      suppressedSmsEmailTeamEvidence(
+        referral(),
+        [emailRow({ toEmail: "stranger@example.net", subject: null, bodyPreview: null })],
+        teamEmails
+      )
+    ).toBe(false);
+  });
+
+  it("counts a delivered voice summary for a call the owning run placed", () => {
+    expect(
+      suppressedSmsVoiceSummaryTeamEvidence(referral(), ["call-1", "call-2"], [summaryRow()])
+    ).toBe(true);
+    // SMS failed but the email/push fallback delivered: team notified.
+    expect(
+      suppressedSmsVoiceSummaryTeamEvidence(
+        referral(),
+        ["call-1"],
+        [
+          summaryRow({
+            event: VOICE_OWNER_SUMMARY_FAILED_EVENT,
+            payload: { call_control_id: "call-1", fallback: "already_sent" }
+          })
+        ]
+      )
+    ).toBe(true);
+  });
+
+  it("ignores summaries for other calls and undelivered fallbacks", () => {
+    const rows = [
+      summaryRow({ payload: { call_control_id: "someone-elses-call" } }),
+      summaryRow({
+        event: VOICE_OWNER_SUMMARY_FAILED_EVENT,
+        payload: { call_control_id: "call-1", fallback: "post_failed" }
+      }),
+      summaryRow({ event: "voice_something_else" }),
+      summaryRow({ businessId: "00000000-0000-4000-8000-000000000002" }),
+      summaryRow({ createdAt: new Date(NOW - 21 * 60 * 60_000).toISOString() }),
+      summaryRow({ createdAt: null }),
+      summaryRow({ payload: null }),
+      summaryRow({ payload: { call_control_id: 42 } })
+    ];
+    expect(suppressedSmsVoiceSummaryTeamEvidence(referral(), ["call-1"], rows)).toBe(false);
+    expect(suppressedSmsVoiceSummaryTeamEvidence(referral(), [], [summaryRow()])).toBe(false);
+    expect(suppressedSmsVoiceSummaryTeamEvidence(referral(), ["", "  "], [summaryRow()])).toBe(
+      false
+    );
+  });
+
+  it("collects call ids from step results, folding blanks and duplicates", () => {
+    expect(
+      suppressedSmsCallControlIdsFromStepResults([
+        { call_control_id: "call-1" },
+        { call_control_id: " call-2 " },
+        { call_control_id: "call-1" },
+        { call_control_id: "" },
+        { call_control_id: null },
+        { outcome: "answered" },
+        null,
+        "call-3"
+      ])
+    ).toEqual(["call-1", "call-2"]);
+  });
+
+  it("still alerts when a parked run finishes with no email or summary evidence", () => {
+    const decision = decideSuppressedSmsBackstop(
+      referral(),
+      evidence({
+        teamAlerted:
+          suppressedSmsEmailTeamEvidence(referral(), [], teamEmails) ||
+          suppressedSmsVoiceSummaryTeamEvidence(referral(), ["call-1"], []),
+        runs: [{ status: "done", earliestClaimAt: null, parkResumeAt: null }]
+      }),
+      NOW
+    );
+    expect(decision).toEqual({ action: "alert", reason: "run_terminal" });
+  });
+
+  it("worker queries email_log on both residency arms and ties summaries by call", () => {
+    const worker = readFileSync(
+      new URL("../supabase/functions/sms-inbound-worker/index.ts", import.meta.url),
+      "utf8"
+    );
+    // Email evidence: box read for vps tenants, central otherwise, both
+    // scoped to the owning runs at or after the inbound text.
+    expect(worker).toContain('table: "email_log"');
+    expect(worker).toContain('.from("email_log")');
+    expect(worker).toContain('.from("business_members")');
+    // Voice summaries tie through the session flow_run link and the
+    // bridge's durable summary log, never a bare run stamp.
+    expect(worker).toContain('.from("voice_handoff_sessions")');
+    expect(worker).toContain('"context->flow_run->>run_id"');
+    expect(worker).toContain('"payload->>call_control_id"');
+    expect(worker).toContain("suppressedSmsEmailTeamEvidence(");
+    expect(worker).toContain("suppressedSmsVoiceSummaryTeamEvidence(");
   });
 });
 
