@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
   AiFlowValidationError,
@@ -10,7 +11,13 @@ import {
   capturedSpoken,
   capturedVarSuffix
 } from "../supabase/functions/_shared/ai_flows/call_capture";
-import { waitCallOutcomeFromResume } from "../supabase/functions/_shared/ai_flows/wait_for_call_resume";
+import {
+  waitCallFinishedOwnership,
+  waitCallOutcomeFromResume,
+  waitCallSessionOwnerRunId,
+  waitForCallFinishResult
+} from "../supabase/functions/_shared/ai_flows/wait_for_call_resume";
+import { suppressedSmsCallControlIdsFromStepResults } from "../supabase/functions/_shared/sms_suppressed_backstop";
 import type { FlowStep } from "../supabase/functions/_shared/ai_flows/types";
 
 const PARTNER = "+14155550107";
@@ -325,5 +332,156 @@ describe("waitCallOutcomeFromResume", () => {
     expect(
       waitCallOutcomeFromResume({ resumedOutcome: "no_answer", sessionStatus: "ai_intake" })
     ).toEqual({ outcome: "answered", timedOut: true });
+  });
+});
+
+describe("waitForCallFinishResult", () => {
+  it("keeps the call tie when the partner call already finished", () => {
+    // The already-finished path never stamps context.flow_run (the link
+    // RPC only takes a live ai_intake session), so the completed step
+    // result is the owning run's only durable tie to the call. The
+    // suppressed-SMS backstop collects exactly this field from step
+    // results to count a voice owner summary for the call as handled.
+    const result = waitForCallFinishResult({
+      detail: { waited: false },
+      outcome: "answered",
+      captured: ["call_phone"],
+      backfilled: [],
+      callControlId: "call-finished-1"
+    });
+    expect(result).toEqual({
+      waited: false,
+      outcome: "answered",
+      captured: ["call_phone"],
+      backfilled: [],
+      call_control_id: "call-finished-1"
+    });
+    expect(suppressedSmsCallControlIdsFromStepResults([result])).toEqual([
+      "call-finished-1"
+    ]);
+  });
+
+  it("records no call id when there is no session this run may claim", () => {
+    // call_owned_by_another_run and the no-call finishes pass a null
+    // session: another referral's call must never be tied to this run.
+    for (const callControlId of [null, undefined, ""]) {
+      const result = waitForCallFinishResult({
+        detail: { waited: false, reason: "call_owned_by_another_run" },
+        outcome: "no_call",
+        captured: [],
+        backfilled: [],
+        callControlId
+      });
+      expect(result).toEqual({
+        waited: false,
+        reason: "call_owned_by_another_run",
+        outcome: "no_call",
+        captured: [],
+        backfilled: []
+      });
+      expect(suppressedSmsCallControlIdsFromStepResults([result])).toEqual([]);
+    }
+  });
+
+  it("worker finish passes the session call id, and null for another run's call", () => {
+    const worker = readFileSync(
+      new URL("../supabase/functions/ai-flow-worker/index.ts", import.meta.url),
+      "utf8"
+    );
+    expect(worker).toContain(
+      "callControlId: opts?.recordCallId === false ? null : from?.call_control_id ?? null"
+    );
+    // The owned-by-another-run exit hydrates from nothing, so its
+    // finish can never record that call against this run.
+    expect(worker).toContain(
+      'return finish("no_call", { waited: false, reason: "call_owned_by_another_run" }, null);'
+    );
+    // The already-finished exit finishes from the session it found.
+    expect(worker).toContain('return finish("answered", { waited: false }, sess);');
+  });
+});
+
+describe("finished-call ownership", () => {
+  const RUN = "00000000-0000-4000-8000-0000000000aa";
+  const OTHER_RUN = "00000000-0000-4000-8000-0000000000cc";
+
+  it("reads the flow_run owner stamp, treating junk as unlinked", () => {
+    expect(waitCallSessionOwnerRunId({ flow_run: { run_id: RUN } })).toBe(RUN);
+    expect(waitCallSessionOwnerRunId({ flow_run: { run_id: ` ${RUN} ` } })).toBe(RUN);
+    for (const context of [
+      null,
+      undefined,
+      "junk",
+      {},
+      { flow_run: null },
+      { flow_run: "junk" },
+      { flow_run: {} },
+      { flow_run: { run_id: 42 } },
+      { flow_run: { run_id: "  " } }
+    ]) {
+      expect(waitCallSessionOwnerRunId(context)).toBeNull();
+    }
+  });
+
+  it("refuses a finished session linked to another run", () => {
+    // The other referral's call: no hydration, no call id recorded,
+    // whatever the step-claim lookup would have said.
+    for (const otherRunClaim of ["claimed", "unclaimed", "unknown", "not_checked"] as const) {
+      expect(
+        waitCallFinishedOwnership({ ownerRunId: OTHER_RUN, runId: RUN, otherRunClaim })
+      ).toBe("refuse_owned_by_another_run");
+    }
+  });
+
+  it("records the id for a finished session linked to this run", () => {
+    expect(
+      waitCallFinishedOwnership({ ownerRunId: RUN, runId: RUN, otherRunClaim: "not_checked" })
+    ).toBe("finish_record_call_id");
+  });
+
+  it("refuses an unlinked finished call another run already claimed", () => {
+    expect(
+      waitCallFinishedOwnership({ ownerRunId: null, runId: RUN, otherRunClaim: "claimed" })
+    ).toBe("refuse_owned_by_another_run");
+  });
+
+  it("finishes without the id when the claim lookup errored", () => {
+    // Fail closed on the tie only: captured details still hydrate,
+    // but the backstop sees no call id and alerts past grace.
+    expect(
+      waitCallFinishedOwnership({ ownerRunId: null, runId: RUN, otherRunClaim: "unknown" })
+    ).toBe("finish_without_call_id");
+  });
+
+  it("still records an unlinked finished call nobody else claimed", () => {
+    // The already-finished unowned partner call keeps its tie, so
+    // its voice owner summary counts as this lead's team notice.
+    for (const otherRunClaim of ["unclaimed", "not_checked"] as const) {
+      expect(
+        waitCallFinishedOwnership({ ownerRunId: null, runId: RUN, otherRunClaim })
+      ).toBe("finish_record_call_id");
+    }
+  });
+
+  it("worker guards finished and resumed exits before hydrating", () => {
+    const worker = readFileSync(
+      new URL("../supabase/functions/ai-flow-worker/index.ts", import.meta.url),
+      "utf8"
+    );
+    // Resumed: a session flow_run-linked to a different run refuses
+    // before finish can hydrate from it.
+    expect(worker).toContain("const resumedOwnerRunId = waitCallSessionOwnerRunId(sess?.context);");
+    expect(worker).toContain(
+      "if (resumedOwnerRunId !== null && resumedOwnerRunId !== run.id) {"
+    );
+    // Finished unlinked: the step-claim lookup is scoped to this
+    // business and excludes this run, and an error fails closed on
+    // recording the id rather than refusing the finish.
+    expect(worker).toContain('.eq("result->>call_control_id", sess.call_control_id)');
+    expect(worker).toContain('.neq("run_id", run.id)');
+    expect(worker).toContain('otherRunClaim = "unknown";');
+    expect(worker).toContain("recordCallId: false");
+    // No raw session-context write anywhere in the guard.
+    expect(worker).not.toContain('.from("voice_handoff_sessions")\n      .update(');
   });
 });

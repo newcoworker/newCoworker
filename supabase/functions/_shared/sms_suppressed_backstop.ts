@@ -14,6 +14,16 @@
  *   - an sms_outbound_log row from an owning run to the lead (lead replied);
  *   - an sms_outbound_log row from an owning run to anyone else, an agent
  *     offer or owner notify (team routed);
+ *   - an outbound email_log row from an owning run, sent after this text
+ *     arrived, addressed to the owner or a team member, or carrying a
+ *     phone number from this text in its subject or body preview (the
+ *     Accept flow that works a referral by AI calls and emails the owner
+ *     the lead summary sends no SMS of its own, so SMS-only evidence
+ *     paged the owner about a lead that was already worked);
+ *   - a voice owner-summary system_logs row for a call tied to an owning
+ *     run (the session's flow_run link or a step result's
+ *     call_control_id): the summary texts carry a null run_id, so the
+ *     call is the tie, and a summary for some other call never counts;
  *   - a delivered notifications row stamped with this job id (team
  *     alerted, including a prior backstop alert). A notification stamped
  *     only with an owning run id does not count: a reused run can notify
@@ -132,6 +142,202 @@ export type SuppressedSmsEvidence = {
   /** Owning runs that still exist, with their scheduled resumes. */
   runs: readonly SuppressedSmsRunEvidence[];
 };
+
+/** system_logs event the voice bridge writes after a summary SMS lands. */
+export const VOICE_OWNER_SUMMARY_SENT_EVENT = "voice_owner_summary_sent";
+
+/** system_logs event for a summary SMS that failed over to email/push. */
+export const VOICE_OWNER_SUMMARY_FAILED_EVENT = "voice_owner_summary_failed";
+
+/** One email_log row, mapped by the worker; nulls where the row is bare. */
+export type SuppressedSmsEmailEvidenceRow = {
+  businessId: string | null;
+  direction: string | null;
+  toEmail: string | null;
+  ccEmail: string | null;
+  subject: string | null;
+  bodyPreview: string | null;
+  runId: string | null;
+  createdAt: string | null;
+  deletedAt: string | null;
+};
+
+/** One system_logs row that may record a delivered voice owner summary. */
+export type SuppressedSmsVoiceSummaryEvidenceRow = {
+  businessId: string | null;
+  event: string | null;
+  payload: unknown;
+  createdAt: string | null;
+};
+
+/**
+ * Last-10-digit phone keys named by this text: the sender plus every
+ * phone-shaped number in the body (a partner referral text carries the
+ * lead's number while the sender is the partner's relay line). These are
+ * the content tie for email evidence, so an owning run's later email
+ * about unrelated work, with none of these numbers in it and no owner or
+ * team recipient, never counts as this lead being handled.
+ */
+function suppressedSmsLeadPhoneKeys(candidate: SuppressedSmsCandidate): Set<string> {
+  const keys = new Set<string>();
+  const add = (raw: string) => {
+    const digits = raw.replace(/\D/g, "");
+    if (digits.length >= 10) keys.add(digits.slice(-10));
+  };
+  if (candidate.customerE164) add(candidate.customerE164);
+  const phoneLike =
+    /(?<!\d)(?:\+?1[\s().-]*)?(?:\(?\d{3}\)?[\s.-]*)\d{3}[\s.-]*\d{4}(?!\d)/g;
+  for (const match of candidate.inboundText.matchAll(phoneLike)) add(match[0]);
+  return keys;
+}
+
+function emailRecipients(row: SuppressedSmsEmailEvidenceRow): string[] {
+  return [row.toEmail, row.ccEmail]
+    .flatMap((value) => (value ?? "").split(/[,;]/))
+    .map((value) => value.trim().toLowerCase())
+    .filter((value) => value.length > 0);
+}
+
+/**
+ * Whether an owning run already emailed the team about this lead. The
+ * row must be this business's, outbound, stamped with an owning run,
+ * sent at or after the inbound text, and not deleted; and it must reach
+ * the owner or a team member (teamEmails, supplied by the worker from
+ * businesses.owner_email plus non-revoked business_members) or carry
+ * one of this text's phone numbers in subject or body preview, which is
+ * how a lead summary emailed to an agent outside the member roster
+ * still ties to this lead. An email to anyone else with no number from
+ * this text is unrelated work and does not count. The worker filters
+ * the query the same way; this re-check keeps the rule in one tested
+ * place regardless of which residency arm read the rows.
+ */
+export function suppressedSmsEmailTeamEvidence(
+  candidate: SuppressedSmsCandidate,
+  rows: readonly SuppressedSmsEmailEvidenceRow[],
+  teamEmails: readonly string[]
+): boolean {
+  const runIds = new Set(candidate.suppressingRunIds ?? []);
+  if (runIds.size === 0) return false;
+  const team = new Set(
+    teamEmails.map((email) => email.trim().toLowerCase()).filter((email) => email.length > 0)
+  );
+  const phoneKeys = suppressedSmsLeadPhoneKeys(candidate);
+  const inboundMs = Date.parse(candidate.createdAt);
+  return rows.some((row) => {
+    if (row.businessId !== candidate.businessId) return false;
+    if (row.direction !== "outbound") return false;
+    if (!row.runId || !runIds.has(row.runId)) return false;
+    if (row.deletedAt) return false;
+    const sentMs = row.createdAt ? Date.parse(row.createdAt) : Number.NaN;
+    if (!Number.isFinite(sentMs) || !Number.isFinite(inboundMs) || sentMs < inboundMs) {
+      return false;
+    }
+    if (emailRecipients(row).some((recipient) => team.has(recipient))) return true;
+    const contentDigits = `${row.subject ?? ""}\n${row.bodyPreview ?? ""}`.replace(/\D/g, "");
+    return [...phoneKeys].some((key) => contentDigits.includes(key));
+  });
+}
+
+/**
+ * Call control ids an owning run recorded on its step results (the
+ * pause_call pending record). A completed step overwrites its result, so
+ * this is the second source behind the session flow_run link, never the
+ * only one. Blank and non-string values are dropped, duplicates folded.
+ */
+export function suppressedSmsCallControlIdsFromStepResults(
+  results: readonly unknown[]
+): string[] {
+  const ids = new Set<string>();
+  for (const result of results) {
+    if (!result || typeof result !== "object") continue;
+    const id = (result as Record<string, unknown>).call_control_id;
+    if (typeof id === "string" && id.trim().length > 0) ids.add(id.trim());
+  }
+  return [...ids];
+}
+
+/**
+ * Step-result call ids that are safe to count as this candidate's:
+ * only ids no OTHER run has claimed. Two runs racing on the same
+ * unlinked finished partner call can both record its id before either
+ * step result lands, and a session flow_run-linked to a run outside
+ * the owning set is another referral's call however it got recorded
+ * here. A contested id counts for NEITHER candidate, so both leads
+ * alert past grace: a possible second page beats silencing a lead
+ * whose team notice was really about someone else. This is the
+ * backstop-side half of the wait_for_call ownership guard; it needs
+ * no atomic claim because the failure direction is alerting.
+ * Session-sourced ids (flow_run link already equals an owning run)
+ * do not pass through here.
+ */
+export function suppressedSmsUncontestedStepCallControlIds(opts: {
+  stepCallControlIds: readonly string[];
+  owningRunIds: readonly string[];
+  stepClaims: readonly { callControlId: string; runId: string | null }[];
+  sessionOwners: readonly { callControlId: string; ownerRunId: string | null }[];
+}): string[] {
+  const owning = new Set(opts.owningRunIds);
+  const contested = new Set<string>();
+  for (const claim of opts.stepClaims) {
+    // A claim row that cannot be attributed to an owning run (another
+    // run, or a missing run id) contests the call.
+    if (claim.runId === null || !owning.has(claim.runId)) {
+      contested.add(claim.callControlId);
+    }
+  }
+  for (const session of opts.sessionOwners) {
+    if (session.ownerRunId !== null && !owning.has(session.ownerRunId)) {
+      contested.add(session.callControlId);
+    }
+  }
+  const ids: string[] = [];
+  for (const raw of opts.stepCallControlIds) {
+    const id = raw.trim();
+    if (id.length === 0 || contested.has(id) || ids.includes(id)) continue;
+    ids.push(id);
+  }
+  return ids;
+}
+
+/**
+ * Whether a voice owner summary already reached the team for a call an
+ * owning run placed or waited on. The summary SMS itself is logged with
+ * a null run_id, so the tie is the call: callControlIds must come from
+ * the owning runs' session flow_run links or step results, and only a
+ * summary row naming one of those calls, for this business, at or after
+ * the inbound text counts. A sent row counts outright; a failed row
+ * counts only when its email/push fallback was delivered, mirroring the
+ * bridge's own already-handled rule (a failed summary whose fallback
+ * also failed means the team got nothing). A summary for any other
+ * call, however recent, is unrelated work and never counts.
+ */
+export function suppressedSmsVoiceSummaryTeamEvidence(
+  candidate: SuppressedSmsCandidate,
+  callControlIds: readonly string[],
+  rows: readonly SuppressedSmsVoiceSummaryEvidenceRow[]
+): boolean {
+  const calls = new Set(
+    callControlIds.map((id) => id.trim()).filter((id) => id.length > 0)
+  );
+  if (calls.size === 0) return false;
+  const inboundMs = Date.parse(candidate.createdAt);
+  return rows.some((row) => {
+    if (row.businessId !== candidate.businessId) return false;
+    const sentMs = row.createdAt ? Date.parse(row.createdAt) : Number.NaN;
+    if (!Number.isFinite(sentMs) || !Number.isFinite(inboundMs) || sentMs < inboundMs) {
+      return false;
+    }
+    const payload =
+      row.payload && typeof row.payload === "object"
+        ? (row.payload as Record<string, unknown>)
+        : {};
+    const callId = payload.call_control_id;
+    if (typeof callId !== "string" || !calls.has(callId)) return false;
+    if (row.event === VOICE_OWNER_SUMMARY_SENT_EVENT) return true;
+    if (row.event !== VOICE_OWNER_SUMMARY_FAILED_EVENT) return false;
+    return payload.fallback === "sent" || payload.fallback === "already_sent";
+  });
+}
 
 export type SuppressedSmsBackstopDecision = {
   action: "wait" | "handled" | "alert";

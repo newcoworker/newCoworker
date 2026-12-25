@@ -8,6 +8,12 @@ import {
   type RingoutOwnerSmsDb
 } from "../supabase/functions/_shared/voice_ringout_owner_sms";
 import {
+  suppressedSmsCallControlIdsFromStepResults,
+  suppressedSmsVoiceSummaryTeamEvidence,
+  VOICE_OWNER_SUMMARY_SENT_EVENT,
+  type SuppressedSmsCandidate
+} from "../supabase/functions/_shared/sms_suppressed_backstop";
+import {
   callerSpokeOnCall,
   derivePlaceCallOutcome
 } from "../supabase/functions/_shared/ai_flows/call_outcome";
@@ -51,6 +57,8 @@ function harness(over: {
   settings?: QueryResult | "throw";
   contact?: QueryResult | "throw";
   log?: { error: { message: string } | null } | "throw";
+  /** system_logs insert outcome (the durable summary-sent row). */
+  systemLog?: { error: { message: string } | null } | "throw";
   fetchStatus?: number;
   fetchBody?: string;
   fetchThrow?: boolean;
@@ -64,6 +72,7 @@ function harness(over: {
   reserveCappedOn?: number;
 } = {}) {
   const inserts: Record<string, unknown>[] = [];
+  const systemLogInserts: Record<string, unknown>[] = [];
   const contactFilters: string[] = [];
   const rpcs: string[] = [];
   let claimed = over.alreadyClaimed === true;
@@ -142,6 +151,11 @@ function harness(over: {
           );
         },
         async insert(row: Record<string, unknown>) {
+          if (table === "system_logs") {
+            if (over.systemLog === "throw") throw new Error("system log down");
+            systemLogInserts.push(row);
+            return over.systemLog ?? { error: null };
+          }
           if (over.log === "throw") throw new Error("log down");
           inserts.push(row);
           return over.log ?? { error: null };
@@ -150,7 +164,7 @@ function harness(over: {
       return builder;
     }
   };
-  return { supabase, fetchImpl, inserts, contactFilters, rpcs };
+  return { supabase, fetchImpl, inserts, systemLogInserts, contactFilters, rpcs };
 }
 
 function args(over: {
@@ -484,6 +498,118 @@ describe("sendRingoutOwnerSms", () => {
       expect(await send(h)).toEqual({ sent: true, reason: "sent" });
       expect(h.inserts[0]?.telnyx_message_id).toBeNull();
     }
+  });
+
+  it("writes the durable summary-sent row the backstop ties to the owning call", async () => {
+    const h = harness();
+    expect(await send(h)).toEqual({ sent: true, reason: "sent" });
+    // A redelivery is a duplicate and writes no second row.
+    expect(await send(h)).toEqual({ sent: false, reason: "duplicate" });
+    expect(h.systemLogInserts).toEqual([
+      {
+        business_id: BIZ,
+        source: "telnyx-voice-call-end",
+        level: "info",
+        event: VOICE_OWNER_SUMMARY_SENT_EVENT,
+        message: `Owner summary sent for call ${CALL} to ${OWNER}.`,
+        payload: {
+          idempotency_key: `voice_owner_summary:${CALL}:${OWNER}`,
+          call_control_id: CALL,
+          notify_e164: OWNER,
+          ringout: true
+        }
+      }
+    ]);
+    // That row is exactly the evidence the suppressed-SMS backstop
+    // counts for the run that placed this call, and only that call: a
+    // summary naming some other call still leaves the lead unhandled.
+    const candidate: SuppressedSmsCandidate = {
+      id: "job-1",
+      businessId: BIZ,
+      customerE164: LEAD,
+      inboundText: "Partner referral, please call the buyer.",
+      createdAt: new Date(Date.now() - 60_000).toISOString(),
+      replyDecisionFinalAt: new Date(Date.now() - 60_000).toISOString(),
+      suppressingRunIds: ["run-1"],
+      status: "done",
+      lastError: "suppressed_by_ai_flow",
+      suppressReply: true
+    };
+    const row = h.systemLogInserts[0];
+    const evidenceRow = {
+      businessId: row.business_id as string,
+      event: row.event as string,
+      payload: row.payload,
+      createdAt: new Date().toISOString()
+    };
+    expect(suppressedSmsVoiceSummaryTeamEvidence(candidate, [CALL], [evidenceRow])).toBe(true);
+    expect(
+      suppressedSmsVoiceSummaryTeamEvidence(candidate, ["someone-elses-call"], [evidenceRow])
+    ).toBe(false);
+  });
+
+  it("writes a summary-sent row per recipient, owner first", async () => {
+    const h = harness();
+    const result = await send(h, args({ context: sessionContext("and sent text", COPY) }));
+    expect(result).toEqual({ sent: true, reason: "sent" });
+    expect(
+      h.systemLogInserts.map(
+        (row) => (row.payload as { notify_e164?: unknown }).notify_e164
+      )
+    ).toEqual([OWNER, COPY]);
+    expect(
+      h.systemLogInserts.map(
+        (row) => (row.payload as { idempotency_key?: unknown }).idempotency_key
+      )
+    ).toEqual([
+      `voice_owner_summary:${CALL}:${OWNER}`,
+      `voice_owner_summary:${CALL}:${COPY}`
+    ]);
+
+    // A copy failure still leaves the owner's durable row behind.
+    const copyFailed = harness({ fetchThrowOn: 2 });
+    expect(
+      await send(copyFailed, args({ context: sessionContext("and sent text", COPY) }))
+    ).toEqual({ sent: true, reason: "sent_copy_failed" });
+    expect(copyFailed.systemLogInserts).toHaveLength(1);
+  });
+
+  it("keys the summary-sent row like the bridge, normalizing the recipient", async () => {
+    // Same key derivation as ownerSummaryIdempotencyKey in the voice
+    // bridge, so both writers record the same durable row per
+    // (call, recipient) however the number was stored.
+    const cases: Array<[string, string]> = [
+      ["6025550101", "+16025550101"],
+      ["44207123456", "44207123456"],
+      [" +442071234567 ", "+442071234567"]
+    ];
+    for (const [notifyE164, keyNumber] of cases) {
+      const h = harness();
+      const result = await send(
+        h,
+        args({ context: { ai_takeover: { notify_e164: notifyE164 } } })
+      );
+      expect(result).toEqual({ sent: true, reason: "sent" });
+      const payload = h.systemLogInserts[0]?.payload as {
+        idempotency_key?: unknown;
+        notify_e164?: unknown;
+      };
+      expect(payload.idempotency_key).toBe(`voice_owner_summary:${CALL}:${keyNumber}`);
+      expect(payload.notify_e164).toBe(notifyE164.trim());
+    }
+  });
+
+  it("still reports sent when the summary-sent log row fails or throws", async () => {
+    // Logging is best-effort: it must never fail the send or turn the
+    // hangup webhook into a redelivery. The backstop then has no
+    // summary evidence for this call and alerts past grace instead.
+    const logErr = harness({ systemLog: { error: { message: "system log db" } } });
+    expect(await send(logErr)).toEqual({ sent: true, reason: "sent" });
+    expect(logErr.fetchImpl).toHaveBeenCalledTimes(1);
+    const logThrow = harness({ systemLog: "throw" });
+    expect(await send(logThrow)).toEqual({ sent: true, reason: "sent" });
+    expect(logThrow.fetchImpl).toHaveBeenCalledTimes(1);
+    expect(logThrow.rpcs).not.toContain("voice_release_ringout_owner_sms");
   });
 });
 

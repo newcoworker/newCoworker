@@ -290,7 +290,12 @@ import {
   callOutcomeCompanionVars,
   callOutcomeLabel
 } from "../_shared/ai_flows/call_outcome_meta.ts";
-import { waitCallOutcomeFromResume } from "../_shared/ai_flows/wait_for_call_resume.ts";
+import {
+  waitCallFinishedOwnership,
+  waitCallOutcomeFromResume,
+  waitCallSessionOwnerRunId,
+  waitForCallFinishResult
+} from "../_shared/ai_flows/wait_for_call_resume.ts";
 import { callDialGuard } from "../_shared/ai_flows/call_guards.ts";
 import {
   buildPlaceCallOriginatePayload,
@@ -17213,7 +17218,8 @@ async function waitForCallStep(
   const finish = (
     outcome: string,
     detail: Record<string, unknown>,
-    from: CallSessionRow | null
+    from: CallSessionRow | null,
+    opts?: { recordCallId?: boolean }
   ): StepOutcome => {
     // Namespaced by capturePrefix so the AI's values can never overwrite what
     // the partner's own page produced: the flow shows the team both.
@@ -17254,7 +17260,22 @@ async function waitForCallStep(
     if (filled.length > 0) {
       appendActionTaken(scope, `used what the seller said for ${filled.join(", ")}`);
     }
-    return { kind: "ok", result: { ...detail, outcome, captured: names, backfilled: filled } };
+    return {
+      kind: "ok",
+      // call_control_id rides the result whenever `from` is a session
+      // this run may claim, so an already-finished partner call (never
+      // flow_run-linked) keeps its tie to this run; `from` is null for
+      // a call owned by another run, and that finish records no id.
+      // recordCallId false is the claim-lookup-error finish: hydrate
+      // the captured details, but tie no call to this run.
+      result: waitForCallFinishResult({
+        detail,
+        outcome,
+        captured: names,
+        backfilled: filled,
+        callControlId: opts?.recordCallId === false ? null : from?.call_control_id ?? null
+      })
+    };
   };
 
   // The call's captured fields are written by the bridge during teardown, so a
@@ -17276,6 +17297,15 @@ async function waitForCallStep(
 
   // Coming back from the park: hangup, the bridge, or the timeout sweep woke us.
   if (action.resumed) {
+    // Defensive: the session we pinned is flow_run-linked to a
+    // DIFFERENT run (the pin outlived a flow edit, or the newest-in-
+    // window lookup settled on another referral's call before the
+    // park). Hydrating it would hand this run that lead's captured
+    // details and tie that call's owner summary to this lead.
+    const resumedOwnerRunId = waitCallSessionOwnerRunId(sess?.context);
+    if (resumedOwnerRunId !== null && resumedOwnerRunId !== run.id) {
+      return finish("no_call", { waited: false, reason: "call_owned_by_another_run" }, null);
+    }
     const resumedOutcome = typeof scope.vars[action.saveAs] === "string"
       ? (scope.vars[action.saveAs] as string)
       : "";
@@ -17376,9 +17406,51 @@ async function waitForCallStep(
     return finish("no_call", { waited: false, reason: "no_session" }, null);
   }
 
-  // The call is over. Same captured-settle beat as the resume path.
+  // The call is over. The live path's ownership refusal comes from
+  // voice_link_call_run, but a finished session never reaches that
+  // RPC, so re-check ownership before hydrating or recording the
+  // call id: a session linked to another run, or an unlinked one an
+  // earlier run already claimed on its step result, is a different
+  // referral's conversation. No raw context update here; the claim
+  // is read-only and the backstop drops contested ids, so two runs
+  // racing the same unlinked call alert for both leads instead of
+  // silencing either.
+  const ownerRunId = waitCallSessionOwnerRunId(sess.context);
+  let otherRunClaim: "claimed" | "unclaimed" | "unknown" | "not_checked" = "not_checked";
+  if (ownerRunId === null && sess.call_control_id) {
+    const { data: claimRow, error: claimErr } = await supabase
+      .from("ai_flow_run_steps")
+      .select("run_id")
+      .eq("business_id", run.business_id)
+      .eq("result->>call_control_id", sess.call_control_id)
+      .neq("run_id", run.id)
+      .limit(1)
+      .maybeSingle();
+    if (claimErr) {
+      console.error("wait_for_call: finished-call claim lookup", claimErr.message);
+      otherRunClaim = "unknown";
+    } else {
+      otherRunClaim = claimRow ? "claimed" : "unclaimed";
+    }
+  }
+  const ownership = waitCallFinishedOwnership({
+    ownerRunId,
+    runId: run.id,
+    otherRunClaim
+  });
+  if (ownership === "refuse_owned_by_another_run") {
+    return finish("no_call", { waited: false, reason: "call_owned_by_another_run" }, null);
+  }
+  // Same captured-settle beat as the resume path. The ownership
+  // check re-runs on the settle pass, so a claim landing during the
+  // beat still refuses instead of binding.
   const settling = settleCaptured();
   if (settling) return settling;
+  if (ownership === "finish_without_call_id") {
+    return finish("answered", { waited: false, call_claim_unverified: true }, sess, {
+      recordCallId: false
+    });
+  }
   return finish("answered", { waited: false }, sess);
 }
 
