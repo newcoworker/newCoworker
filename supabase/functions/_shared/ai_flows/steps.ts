@@ -984,6 +984,15 @@ export type StepAction =
        */
       forEachMatch?: string[];
       /**
+       * Static marker phrases to restrict a forEachLink loop to (rows whose
+       * row/container text contains one of these). Resolved by the planner
+       * from forEachLinkMatchText; only present when forEachLink is set.
+       * Present-but-empty cannot occur from a valid definition (schema
+       * requires 1-5 non-blank markers); the render service still treats an
+       * empty list as matching nothing.
+       */
+      forEachMatchText?: string[];
+      /**
        * Pre-loop actions for a forEachLink sweep, rendered like `actions`
        * (targets and fill values may template on run vars). Only present when
        * forEachLink is set; the render service runs them once on the landing
@@ -2573,6 +2582,24 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
         }
         forEachMatch = names;
       }
+      // Resolve the static marker filter: trim, drop empties, dedupe
+      // case-insensitively. Only alongside forEachLink; a stale value on a
+      // non-looping step is dropped here so it never reaches the render
+      // service (authoring rejects it, this is the runtime belt).
+      let forEachMatchText: string[] | undefined;
+      if (step.forEachLink && step.forEachLinkMatchText) {
+        const seen = new Set<string>();
+        const markers: string[] = [];
+        for (const raw of step.forEachLinkMatchText) {
+          const marker = raw.trim();
+          const key = marker.toLowerCase();
+          if (marker && !seen.has(key)) {
+            seen.add(key);
+            markers.push(marker);
+          }
+        }
+        forEachMatchText = markers;
+      }
       // Pass the remember-key VAR NAME (not a resolved value): the worker reads
       // and normalizes it AFTER any same-pass extraction, so a phone this step
       // itself extracts can serve as the key.
@@ -2593,6 +2620,7 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
           ...(step.rememberUrlKeyedByVar ? { rememberKeyVar: step.rememberUrlKeyedByVar } : {}),
           ...(step.forEachLink ? { forEachLink: step.forEachLink } : {}),
           ...(forEachMatch !== undefined ? { forEachMatch } : {}),
+          ...(forEachMatchText !== undefined ? { forEachMatchText } : {}),
           ...(forEachSetupActions ? { forEachSetupActions } : {}),
           ...(skipMarker !== undefined ? { skipWhenText: skipMarker } : {}),
           ...(continueMarker !== undefined ? { continueWhenText: continueMarker } : {}),

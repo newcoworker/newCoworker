@@ -716,6 +716,13 @@ function StepBody({ step, coworkerEmail }: { step: FlowStep; coworkerEmail?: str
               mono
             />
           )}
+          {step.forEachLinkMatchText && step.forEachLinkMatchText.length > 0 && (
+            <Row
+              label="Only for rows marked"
+              value={step.forEachLinkMatchText.join(", ")}
+              mono
+            />
+          )}
           {step.rememberUrlKeyedByVar && (
             <Row label="Remembers link keyed by" value={`{{vars.${step.rememberUrlKeyedByVar}}}`} mono />
           )}

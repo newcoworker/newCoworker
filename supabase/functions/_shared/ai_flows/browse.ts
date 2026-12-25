@@ -151,6 +151,32 @@ export type ForEachSummary = {
   notes?: string[];
   /** The render service's structured list-wait outcome, when it reports one. */
   listWait?: ForEachListWait;
+  /**
+   * Rows matched but skipped because an earlier pass of this run already
+   * processed them (they stayed in the list after being updated). `items`
+   * excludes them: it counts only rows still owed work. Absent (0) on an
+   * older render service, which also never reports processedIdentities, so
+   * chaining against it keeps the old assume-rows-leave behavior.
+   */
+  skipped?: number;
+  /**
+   * Identity hashes of the rows this pass successfully processed. The
+   * worker accumulates them in the cross-pass progress and sends them back
+   * as the next pass's skip list, so a row that remains listed after its
+   * update is never updated twice in one run. Hashes only: lead names do
+   * not belong in run context. Absent on an older render service.
+   */
+  processedIdentities?: string[];
+  /**
+   * In-place rows this pass could not open because a re-render dropped
+   * their identity stamp and their label was ambiguous in the live DOM
+   * (counted inside `failed` too). Unlike a plain failure these are
+   * retryable as-is: a fresh pass re-snapshots and re-stamps them, so
+   * decideForEach chains another pass instead of closing the sweep as
+   * drained with owed rows left behind. Absent (0) on an older render
+   * service.
+   */
+  unstamped?: number;
 };
 
 export type ActionRenderResult = {
@@ -245,6 +271,20 @@ function parseForEach(raw: unknown): ForEachSummary | null {
     ? f.notes.filter((e): e is string => typeof e === "string").slice(0, 20)
     : [];
   const listWait = parseForEachListWait(f.listWait);
+  const skipped = num(f.skipped) ?? 0;
+  // Unstamped rows are a subset of `failed`; clamp a malformed body the
+  // same way `remaining` is clamped above.
+  const unstamped = Math.min(num(f.unstamped) ?? 0, failed);
+  // Identity hashes only, bounded: a pass succeeds on at most the render
+  // cap, so anything past a generous ceiling is malformed, not a backlog.
+  const processedIdentities = Array.isArray(f.processedIdentities)
+    ? f.processedIdentities
+        .filter(
+          (h): h is string => typeof h === "string" && /^[a-f0-9]{16,64}$/i.test(h)
+        )
+        .map((h) => h.toLowerCase())
+        .slice(0, 50)
+    : [];
   return {
     items,
     succeeded,
@@ -252,7 +292,10 @@ function parseForEach(raw: unknown): ForEachSummary | null {
     remaining,
     errors,
     ...(notes.length ? { notes } : {}),
-    ...(listWait ? { listWait } : {})
+    ...(listWait ? { listWait } : {}),
+    ...(skipped > 0 ? { skipped } : {}),
+    ...(unstamped > 0 ? { unstamped } : {}),
+    ...(processedIdentities.length ? { processedIdentities } : {})
   };
 }
 
@@ -299,6 +342,22 @@ export type ForEachProgress = {
    * the exact undercount the measured alert exists to stop.
    */
   lastLeft: number;
+  /**
+   * Identity hashes of every row processed so far in this run, sent back to
+   * the render service as the next pass's skip list. Optional so progress
+   * written before this field existed (a run parked across the deploy)
+   * still decodes; it just chains one pass the old way. Bounded by the pass
+   * cap times the per-pass cap.
+   */
+  processed?: string[];
+  /**
+   * The last pass made no progress and was chained ONLY to retry
+   * unstamped rows (dropped identity stamps). Bounds that retry to one
+   * consecutive zero-progress pass: a portal that strips stamps on every
+   * render ends as no_progress instead of burning the whole pass cap.
+   * Absent on progress written before this field existed.
+   */
+  unstampedRetry?: boolean;
 };
 
 /** Context var holding a step's in-flight chained-sweep progress. */
@@ -328,7 +387,21 @@ export function parseForEachProgress(raw: unknown): ForEachProgress | null {
   const updated = num(p.updated);
   const lastLeft = num(p.lastLeft);
   if (passes === null || updated === null || lastLeft === null) return null;
-  return { passes, updated, lastLeft };
+  const processed = Array.isArray(p.processed)
+    ? p.processed
+        .filter(
+          (h): h is string => typeof h === "string" && /^[a-f0-9]{16,64}$/i.test(h)
+        )
+        .map((h) => h.toLowerCase())
+        .slice(0, 200)
+    : [];
+  return {
+    passes,
+    updated,
+    lastLeft,
+    ...(processed.length ? { processed } : {}),
+    ...(p.unstampedRetry === true ? { unstampedRetry: true } : {})
+  };
 }
 
 /**
@@ -371,6 +444,13 @@ export function forEachResultVars(
  *    was still owed. An empty list is normally the finish line, but it cannot
  *    be one step after "24 still waiting", so this is a lost session or a
  *    dead link, not a completed sweep. `left` reports what was still owed.
+ *  - "partial_list": the pass saw only already-processed rows (items 0,
+ *    skipped > 0) while work was still owed, and the snapshot's completeness
+ *    was not proven (the list wait timed out, never stabilized, or an older
+ *    render service reported no wait outcome). A virtualized, paginated, or
+ *    still-hydrating list can show exactly that while owed rows sit outside
+ *    the DOM, so `left` preserves what was owed instead of closing the
+ *    sweep as drained (Bugbot on #2577).
  */
 export type ForEachDecision =
   | { kind: "fail_collect"; error: string }
@@ -381,7 +461,7 @@ export type ForEachDecision =
       passes: number;
       updated: number;
       left: number;
-      terminal: "list_drained" | "no_progress" | "pass_cap" | "lost_list";
+      terminal: "list_drained" | "no_progress" | "pass_cap" | "lost_list" | "partial_list";
     };
 
 /**
@@ -396,6 +476,20 @@ export type ForEachDecision =
  * nothing is left. Cards that fail keep their place in the list, which is why
  * they are retried on later passes and why a pass with zero successes ends
  * the loop instead of spinning on the same stuck head.
+ *
+ * Not every list drops updated rows, though: Clever's "This week" tab keeps
+ * a deal listed after its update (the follow-up lands 7 days out, still due
+ * this week), and on 2026-12-17 six passes posted 36 updates against the
+ * same 10 deals. So the render service also reports the identity hash of
+ * every row it processed, the progress carries them across the defer, and
+ * the next pass sends them back as a skip list; `items` then counts only
+ * rows still owed, and this arithmetic is unchanged. A pass that finds
+ * nothing owed but skipped already-processed rows is drained, not a lost
+ * list: the list is right there, everything on it is done. The one
+ * exception is when the previous pass still owed work and this snapshot
+ * cannot prove it saw the whole list (wait timed out / never stabilized /
+ * no wait outcome reported): owed rows may simply be outside a partial
+ * DOM, so that ends as "partial_list" with the owed count preserved.
  */
 export function decideForEach(
   fe: ForEachSummary,
@@ -417,27 +511,76 @@ export function decideForEach(
     // "all done" on the numbers alone (observed live 2026-08-19). Reporting the
     // previous pass's leftover keeps the owner alert truthful instead of
     // closing a half-finished sweep as clean.
+    if ((fe.skipped ?? 0) > 0) {
+      // Everything VISIBLE was done earlier in this run. That is drained
+      // only if the snapshot can be trusted to have seen the whole list:
+      // a wait that timed out or never stabilized (or an older render
+      // service that reports no wait outcome at all) may have caught a
+      // partial, virtualized, or paginated view holding only processed
+      // rows, with owed rows outside the DOM. When the previous pass
+      // still owed work, preserve that count and say so instead of
+      // silently dropping the owed rows as a clean finish.
+      const lw = fe.listWait;
+      const snapshotComplete = lw !== undefined && lw.stable && !lw.timedOut;
+      if (prior && prior.lastLeft > 0 && !snapshotComplete) {
+        return { kind: "done", passes, updated, left: prior.lastLeft, terminal: "partial_list" };
+      }
+      return { kind: "done", passes, updated, left: 0, terminal: "list_drained" };
+    }
     if (prior && prior.lastLeft > 0) {
       return { kind: "done", passes, updated, left: prior.lastLeft, terminal: "lost_list" };
     }
     return { kind: "done", passes, updated, left: 0, terminal: "list_drained" };
   }
-  if (fe.succeeded === 0 && passes === 1) {
-    // Nothing was applied, so failing the run is retry-safe, and a selector
-    // or portal that broke for EVERY card must stay loud (today's semantics).
+  // Unstamped rows (a re-render dropped their identity stamp and their
+  // label was ambiguous in the live DOM) are still owed and retryable
+  // as-is: a fresh pass re-snapshots and re-stamps them. Without this, a
+  // pass whose owed rows all fit under the cap reports remaining 0 and
+  // the sweep closes as list_drained with those rows silently abandoned
+  // (Bugbot on #2577). The retry is bounded: progress resets it, but a
+  // zero-progress pass chained only for unstamped rows gets one retry,
+  // so a portal that strips stamps on every render stops (drained or
+  // no_progress, left still truthful) instead of burning the pass cap.
+  // This must be decided BEFORE the first-pass failure below: a first
+  // pass where every attempted label was ambiguous is exactly the
+  // retryable case, and failing it there would abort the sweep before
+  // the bounded retry (and before rows beyond the cap are attempted).
+  const retryUnstamped =
+    (fe.unstamped ?? 0) > 0 && (fe.succeeded > 0 || prior?.unstampedRetry !== true);
+  if (fe.succeeded === 0 && !retryUnstamped && (passes === 1 || updated === 0)) {
+    // Nothing was applied in the whole sweep, so failing the run is
+    // retry-safe, and a selector or portal that broke for EVERY card
+    // must stay loud. That covers a plain all-failed first pass
+    // (unstamped 0: broken selectors fail immediately) and the bounded
+    // unstamped retry also applying nothing: deferring the loud failure
+    // for one re-stamp pass must not turn it into a quiet drained or
+    // no_progress finish. Once anything has been updated, a zero pass
+    // instead ends as no_progress below, since the run is no longer
+    // cleanly retryable from scratch.
     return { kind: "fail_first_pass", attempted: fe.items - fe.remaining, error: fe.errors[0] ?? "" };
   }
-  if (fe.remaining === 0) {
+  if (fe.remaining === 0 && !retryUnstamped) {
     return { kind: "done", passes, updated, left, terminal: "list_drained" };
   }
-  if (fe.succeeded === 0) {
+  if (fe.succeeded === 0 && !retryUnstamped) {
     return { kind: "done", passes, updated, left, terminal: "no_progress" };
   }
   if (passes >= maxPasses) {
     return { kind: "done", passes, updated, left, terminal: "pass_cap" };
   }
+  const processed = [
+    ...new Set([...(prior?.processed ?? []), ...(fe.processedIdentities ?? [])])
+  ].slice(0, 200);
   return {
     kind: "continue",
-    progress: { passes, updated, lastLeft: left }
+    progress: {
+      passes,
+      updated,
+      lastLeft: left,
+      ...(processed.length ? { processed } : {}),
+      // A zero-success pass only reaches continue via the unstamped retry
+      // above, so flag it to bound that retry to one consecutive pass.
+      ...(fe.succeeded === 0 ? { unstampedRetry: true } : {})
+    }
   };
 }

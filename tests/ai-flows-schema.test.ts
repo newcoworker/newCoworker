@@ -3587,6 +3587,44 @@ describe("Clever weekly update: browse_action forEachLink", () => {
     );
   });
 
+  it("accepts forEachLinkMatchText markers with forEachLink and keeps them parsed", () => {
+    const def = parseAiFlowDefinition({
+      version: 1,
+      trigger: { channel: "schedule", time: "08:00", timezone: "America/Phoenix" },
+      steps: [
+        {
+          id: "loop",
+          type: "browse_action",
+          url: "https://portal.example/crm",
+          auth: { integrationLabel: "Clever" },
+          forEachLink: "#hub-tabpanel li button.text-left",
+          forEachLinkMatchText: ["awaiting update"],
+          actions: [{ kind: "click_text", target: "No change" }]
+        }
+      ]
+    });
+    expect(validateDefinitionSemantics(def)).toEqual([]);
+    const loop = def.steps[0] as { forEachLinkMatchText?: unknown };
+    expect(loop.forEachLinkMatchText).toEqual(["awaiting update"]);
+  });
+
+  it("rejects forEachLinkMatchText without forEachLink", () => {
+    const def = baseDef();
+    def.steps = [
+      { id: "u", type: "extract_url", saveAs: "portal_url" },
+      {
+        id: "loop",
+        type: "browse_action",
+        urlVar: "portal_url",
+        forEachLinkMatchText: ["awaiting update"],
+        actions: [{ kind: "click_text", target: "Provide Update" }]
+      }
+    ] as AiFlowDefinition["steps"];
+    expect(validateDefinitionSemantics(def)).toContain(
+      'Step "loop" sets forEachLinkMatchText but has no forEachLink to filter.'
+    );
+  });
+
   it("accepts forEachSetupActions with forEachLink and keeps them on the parsed step", () => {
     const def = parseAiFlowDefinition({
       version: 1,

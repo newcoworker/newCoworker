@@ -338,6 +338,33 @@ describe("parseActionResponse", () => {
     });
   });
 
+  it("passes skipped and processed identity hashes through, dropping malformed ones", () => {
+    expect(
+      parseActionResponse(
+        {
+          actionsCompleted: 4,
+          forEach: {
+            items: 2,
+            succeeded: 2,
+            failed: 0,
+            errors: [],
+            skipped: 6,
+            processedIdentities: ["A".repeat(32), "not-a-hash", 42, "b".repeat(32)]
+          }
+        },
+        "u"
+      )?.forEach
+    ).toEqual({
+      items: 2,
+      succeeded: 2,
+      failed: 0,
+      remaining: 0,
+      errors: [],
+      skipped: 6,
+      processedIdentities: ["a".repeat(32), "b".repeat(32)]
+    });
+  });
+
   it("filters non-string entries out of forEach errors", () => {
     expect(
       parseActionResponse(
@@ -464,6 +491,34 @@ describe("parseForEach remaining", () => {
         "u"
       )?.forEach?.remaining
     ).toBe(1);
+  });
+
+  it("parses unstamped and clamps it to failed, since unstamped rows count inside failed", () => {
+    expect(
+      parseActionResponse(
+        {
+          actionsCompleted: 4,
+          forEach: { items: 5, succeeded: 3, failed: 2, remaining: 0, unstamped: 2, errors: [] }
+        },
+        "u"
+      )?.forEach?.unstamped
+    ).toBe(2);
+    expect(
+      parseActionResponse(
+        {
+          actionsCompleted: 4,
+          forEach: { items: 5, succeeded: 4, failed: 1, remaining: 0, unstamped: 9, errors: [] }
+        },
+        "u"
+      )?.forEach?.unstamped
+    ).toBe(1);
+    // Absent on an older render service: no unstamped retry chaining.
+    expect(
+      parseActionResponse(
+        { actionsCompleted: 4, forEach: { items: 2, succeeded: 2, failed: 0 } },
+        "u"
+      )?.forEach?.unstamped
+    ).toBeUndefined();
   });
 
   it("treats a negative or non-numeric remaining as absent", () => {
@@ -631,6 +686,73 @@ describe("decideForEach", () => {
     });
   });
 
+  it("does not fail the first pass when every failure is retryable unstamped", () => {
+    // Bugbot on #2577: fail_first_pass fired before retryUnstamped was
+    // evaluated, so a first pass whose attempted labels were all
+    // ambiguous aborted the sweep and never attempted rows beyond the
+    // cap. Unstamped rows get their one bounded re-stamp retry instead;
+    // the flag in progress is what bounds it.
+    expect(
+      decideForEach(
+        fe({
+          items: 10,
+          succeeded: 0,
+          failed: 6,
+          remaining: 4,
+          unstamped: 6,
+          errors: ["ambiguous label"]
+        }),
+        null,
+        20
+      )
+    ).toEqual({
+      kind: "continue",
+      progress: { passes: 1, updated: 0, lastLeft: 10, unstampedRetry: true }
+    });
+  });
+
+  it("fails loudly when the bounded unstamped retry also applies nothing", () => {
+    // Deferring the first-pass failure for one re-stamp pass must not
+    // soften it into a quiet drained/no_progress finish: with zero
+    // updated across the whole sweep the run is still retry-safe, so
+    // the loud failure is preserved on the retry pass, whether rows
+    // remain beyond the cap or all of them fit under it, and whether
+    // the retry failures are unstamped again or plain failures.
+    const prior = { passes: 1, updated: 0, lastLeft: 10, unstampedRetry: true };
+    expect(
+      decideForEach(
+        fe({
+          items: 10,
+          succeeded: 0,
+          failed: 6,
+          remaining: 4,
+          unstamped: 6,
+          errors: ["ambiguous label"]
+        }),
+        prior,
+        20
+      )
+    ).toEqual({ kind: "fail_first_pass", attempted: 6, error: "ambiguous label" });
+    expect(
+      decideForEach(
+        fe({ items: 4, succeeded: 0, failed: 4, remaining: 0, unstamped: 4, errors: ["ambiguous"] }),
+        { passes: 1, updated: 0, lastLeft: 4, unstampedRetry: true },
+        20
+      )
+    ).toEqual({ kind: "fail_first_pass", attempted: 4, error: "ambiguous" });
+    expect(
+      decideForEach(
+        fe({ items: 4, succeeded: 0, failed: 4, errors: ["Provide Update: no matching control"] }),
+        { passes: 1, updated: 0, lastLeft: 4, unstampedRetry: true },
+        20
+      )
+    ).toEqual({
+      kind: "fail_first_pass",
+      attempted: 4,
+      error: "Provide Update: no matching control"
+    });
+  });
+
   it("continues when the cap truncated the list and the pass made progress", () => {
     expect(decideForEach(fe({ items: 30, succeeded: 6, failed: 24, remaining: 24 }), null, 20)).toEqual({
       kind: "continue",
@@ -681,6 +803,72 @@ describe("decideForEach", () => {
     });
   });
 
+  it("retries unstamped rows on a fresh pass instead of draining with remaining 0", () => {
+    // Bugbot on #2577: saving row 1 re-rendered the list and dropped the
+    // identity stamps, later owed rows failed unstamped, and because all
+    // owed rows fit under the cap (remaining 0) the sweep closed as
+    // list_drained and abandoned them. Unstamped rows are retryable: the
+    // next pass re-snapshots and re-stamps.
+    expect(
+      decideForEach(
+        fe({ items: 4, succeeded: 1, failed: 3, remaining: 0, unstamped: 3 }),
+        { passes: 1, updated: 6, lastLeft: 4 },
+        20
+      )
+    ).toEqual({
+      kind: "continue",
+      progress: { passes: 2, updated: 7, lastLeft: 3 }
+    });
+    // Same on the first pass, as long as it made progress.
+    expect(
+      decideForEach(fe({ items: 4, succeeded: 1, failed: 3, remaining: 0, unstamped: 3 }), null, 20)
+    ).toEqual({
+      kind: "continue",
+      progress: { passes: 1, updated: 1, lastLeft: 3 }
+    });
+  });
+
+  it("gives a zero-progress unstamped pass one retry, then stops", () => {
+    // Every owed row unstamped on a continuation pass: one fresh pass to
+    // re-stamp, flagged in progress so a portal that strips stamps on
+    // every render cannot burn the whole pass cap.
+    expect(
+      decideForEach(
+        fe({ items: 3, succeeded: 0, failed: 3, remaining: 0, unstamped: 3 }),
+        { passes: 2, updated: 6, lastLeft: 3 },
+        20
+      )
+    ).toEqual({
+      kind: "continue",
+      progress: { passes: 3, updated: 6, lastLeft: 3, unstampedRetry: true }
+    });
+    expect(
+      decideForEach(
+        fe({ items: 3, succeeded: 0, failed: 3, remaining: 0, unstamped: 3 }),
+        { passes: 3, updated: 6, lastLeft: 3, unstampedRetry: true },
+        20
+      )
+    ).toEqual({
+      kind: "done",
+      passes: 4,
+      updated: 6,
+      left: 3,
+      terminal: "list_drained"
+    });
+    // Progress on the retry pass clears the flag: a later unstamped batch
+    // earns its own retry.
+    expect(
+      decideForEach(
+        fe({ items: 3, succeeded: 2, failed: 1, remaining: 0, unstamped: 1 }),
+        { passes: 3, updated: 6, lastLeft: 3, unstampedRetry: true },
+        20
+      )
+    ).toEqual({
+      kind: "continue",
+      progress: { passes: 4, updated: 8, lastLeft: 1 }
+    });
+  });
+
   it("stops when a full continuation pass made no progress (a stuck head would loop forever)", () => {
     expect(
       decideForEach(
@@ -713,6 +901,122 @@ describe("decideForEach", () => {
     });
   });
 
+  it("carries processed identity hashes into the next pass's skip list", () => {
+    // Dec 17, 2026: updated deals stayed on Clever's "This week" tab, so
+    // each chained pass re-posted the same head. The hashes are the memory
+    // that survives the defer; they accumulate and dedupe across passes.
+    const h = (c: string) => c.repeat(32);
+    expect(
+      decideForEach(
+        fe({
+          items: 10,
+          succeeded: 6,
+          failed: 4,
+          remaining: 4,
+          processedIdentities: [h("a"), h("b")]
+        }),
+        { passes: 1, updated: 6, lastLeft: 10, processed: [h("a"), h("c")] },
+        20
+      )
+    ).toEqual({
+      kind: "continue",
+      progress: { passes: 2, updated: 12, lastLeft: 4, processed: [h("a"), h("c"), h("b")] }
+    });
+  });
+
+  it("a pass that only skipped already-processed rows is drained, not a lost list", () => {
+    // Everything still listed was done earlier in this run: items is 0 owed
+    // but the list was seen (skipped > 0), which must not read as the
+    // expired-magic-link contradiction even though work was owed before.
+    // The wait stabilized without timing out, so the snapshot is trusted to
+    // have seen the whole list: the owed rows are genuinely gone.
+    expect(
+      decideForEach(
+        fe({
+          items: 0,
+          succeeded: 0,
+          skipped: 10,
+          listWait: { appeared: true, rows: 10, stable: true, timedOut: false, waitedMs: 900 }
+        }),
+        { passes: 2, updated: 10, lastLeft: 4, processed: ["a".repeat(32)] },
+        20
+      )
+    ).toEqual({
+      kind: "done",
+      passes: 3,
+      updated: 10,
+      left: 0,
+      terminal: "list_drained"
+    });
+  });
+
+  it("a skip-only pass on an unproven snapshot preserves owed work as partial_list", () => {
+    // Bugbot on #2577: items 0 with skipped > 0 on a partial, virtualized,
+    // paginated, or timed-out snapshot can mean owed rows sit outside the
+    // DOM. Closing that as list_drained with left 0 silently drops them.
+    const prior = { passes: 2, updated: 10, lastLeft: 4, processed: ["a".repeat(32)] };
+    const partial = {
+      kind: "done",
+      passes: 3,
+      updated: 10,
+      left: 4,
+      terminal: "partial_list"
+    };
+    // Wait timed out while the list was still growing.
+    expect(
+      decideForEach(
+        fe({
+          items: 0,
+          succeeded: 0,
+          skipped: 6,
+          listWait: { appeared: true, rows: 6, stable: true, timedOut: true, waitedMs: 15000 }
+        }),
+        prior,
+        20
+      )
+    ).toEqual(partial);
+    // Wait never stabilized.
+    expect(
+      decideForEach(
+        fe({
+          items: 0,
+          succeeded: 0,
+          skipped: 6,
+          listWait: { appeared: true, rows: 6, stable: false, timedOut: false, waitedMs: 15000 }
+        }),
+        prior,
+        20
+      )
+    ).toEqual(partial);
+    // Older render service: no wait outcome reported at all.
+    expect(decideForEach(fe({ items: 0, succeeded: 0, skipped: 6 }), prior, 20)).toEqual(
+      partial
+    );
+  });
+
+  it("a skip-only pass with nothing owed before is drained even on an unproven snapshot", () => {
+    expect(decideForEach(fe({ items: 0, succeeded: 0, skipped: 6 }), null, 20)).toEqual({
+      kind: "done",
+      passes: 1,
+      updated: 0,
+      left: 0,
+      terminal: "list_drained"
+    });
+    expect(
+      decideForEach(
+        fe({ items: 0, succeeded: 0, skipped: 6 }),
+        { passes: 2, updated: 10, lastLeft: 0, processed: ["a".repeat(32)] },
+        20
+      )
+    ).toEqual({
+      kind: "done",
+      passes: 3,
+      updated: 10,
+      left: 0,
+      terminal: "list_drained"
+    });
+  });
+
   it("does not chain against an older render service that never reports remaining", () => {
     // failed includes what the old service capped, but remaining is 0, so the
     // decision is a single-pass finish with the miss counted in left.
@@ -730,6 +1034,45 @@ describe("forEach progress var", () => {
   it("round-trips through the context var encoding", () => {
     const p = { passes: 3, updated: 17, lastLeft: 9 };
     expect(parseForEachProgress(encodeForEachProgress(p))).toEqual(p);
+  });
+
+  it("round-trips processed identity hashes and drops malformed entries", () => {
+    const p = {
+      passes: 2,
+      updated: 12,
+      lastLeft: 4,
+      processed: ["a".repeat(32), "B".repeat(32)]
+    };
+    expect(parseForEachProgress(encodeForEachProgress(p))).toEqual({
+      ...p,
+      processed: ["a".repeat(32), "b".repeat(32)]
+    });
+    expect(
+      parseForEachProgress(
+        JSON.stringify({
+          passes: 1,
+          updated: 6,
+          lastLeft: 4,
+          processed: ["not-a-hash", 42, "c".repeat(32)]
+        })
+      )
+    ).toEqual({ passes: 1, updated: 6, lastLeft: 4, processed: ["c".repeat(32)] });
+    // Progress written before the field existed still decodes.
+    expect(parseForEachProgress('{"passes":1,"updated":6,"lastLeft":4}')).toEqual({
+      passes: 1,
+      updated: 6,
+      lastLeft: 4
+    });
+  });
+
+  it("round-trips the unstamped-retry flag and drops non-boolean values", () => {
+    const p = { passes: 3, updated: 6, lastLeft: 3, unstampedRetry: true };
+    expect(parseForEachProgress(encodeForEachProgress(p))).toEqual(p);
+    expect(
+      parseForEachProgress(
+        JSON.stringify({ passes: 3, updated: 6, lastLeft: 3, unstampedRetry: "yes" })
+      )
+    ).toEqual({ passes: 3, updated: 6, lastLeft: 3 });
   });
 
   it("names the var by step id, __-prefixed like other engine bookkeeping", () => {

@@ -2928,6 +2928,43 @@ describe("planStep: browse_action rememberUrlKeyedByVar", () => {
     const r = planStep(loop, { vars: { lead_url: "https://x", lead_names: "Jane" } });
     expect(r.ok && r.action.kind === "browse_action" && "forEachMatch" in r.action).toBe(false);
   });
+  it("resolves forEachLinkMatchText into a deduped, trimmed forEachMatchText list", () => {
+    const loop: FlowStep = {
+      id: "loop",
+      type: "browse_action",
+      urlVar: "lead_url",
+      forEachLink: "li button.text-left",
+      forEachLinkMatchText: [" awaiting update ", "Awaiting Update", "update due"],
+      actions: [{ kind: "click_text", target: "No change" }]
+    };
+    const r = planStep(loop, { vars: { lead_url: "https://x" } });
+    expect(r.ok && r.action.kind === "browse_action" && r.action.forEachMatchText).toEqual([
+      "awaiting update",
+      "update due"
+    ]);
+  });
+  it("omits forEachMatchText when unset or when the step does not loop", () => {
+    const loop: FlowStep = {
+      id: "loop",
+      type: "browse_action",
+      urlVar: "lead_url",
+      forEachLink: "li button.text-left",
+      actions: [{ kind: "click_text", target: "No change" }]
+    };
+    const r = planStep(loop, { vars: { lead_url: "https://x" } });
+    expect(r.ok && r.action.kind === "browse_action" && "forEachMatchText" in r.action).toBe(
+      false
+    );
+    const stale = {
+      ...loop,
+      forEachLink: undefined,
+      forEachLinkMatchText: ["awaiting update"]
+    } as FlowStep;
+    const r2 = planStep(stale, { vars: { lead_url: "https://x" } });
+    expect(r2.ok && r2.action.kind === "browse_action" && "forEachMatchText" in r2.action).toBe(
+      false
+    );
+  });
   it("forwards forEachSetupActions with templates rendered", () => {
     const loop = {
       id: "loop",

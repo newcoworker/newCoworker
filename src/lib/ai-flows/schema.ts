@@ -2215,6 +2215,18 @@ const nonBranchStepMembers = [
       // in this earlier-produced var (split on commas/newlines/semicolons). Only
       // valid alongside forEachLink (enforced in validateDefinitionSemantics).
       forEachLinkMatchVar: varName.optional(),
+      // Restrict the forEachLink loop to rows whose row/container text
+      // contains one of these static marker phrases (any one match counts).
+      // This is how a sweep points at a mixed-state list (Clever's CRM page
+      // lists every active deal) and acts only on rows marked as awaiting an
+      // update, whatever their due date, instead of a due-date tab that
+      // hides deals due more than a week out. Only valid alongside
+      // forEachLink (enforced in validateDefinitionSemantics).
+      forEachLinkMatchText: z
+        .array(z.string().trim().min(2).max(80))
+        .min(1)
+        .max(5)
+        .optional(),
       // Pre-loop actions for a forEachLink sweep: run once on the landing page,
       // after it settles and before the list is collected (e.g. click_text
       // "This week" to reveal the tab holding the rows). Only valid alongside
@@ -3583,6 +3595,16 @@ export function validateDefinitionSemantics(def: AiFlowDefinition): string[] {
       if (!vars.has(step.forEachLinkMatchVar) && !ENGINE_VARS.has(step.forEachLinkMatchVar)) {
         issues.push(
           `Step "${step.id}" filters its forEachLink by {{vars.${step.forEachLinkMatchVar}}} which no earlier step produces.`
+        );
+      }
+    }
+
+    // forEachLinkMatchText narrows a forEachLink loop to rows carrying one
+    // of the marker phrases. Meaningless without forEachLink.
+    if (step.type === "browse_action" && step.forEachLinkMatchText) {
+      if (!step.forEachLink) {
+        issues.push(
+          `Step "${step.id}" sets forEachLinkMatchText but has no forEachLink to filter.`
         );
       }
     }

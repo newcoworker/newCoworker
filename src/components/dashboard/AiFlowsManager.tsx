@@ -1225,6 +1225,9 @@ function sanitizeStepForSave(step: FlowStep): FlowStep {
       actions: step.actions,
       forEachLink: step.forEachLink,
       ...(step.forEachLinkMatchVar ? { forEachLinkMatchVar: step.forEachLinkMatchVar } : {}),
+      ...(step.forEachLinkMatchText && step.forEachLinkMatchText.length > 0
+        ? { forEachLinkMatchText: step.forEachLinkMatchText }
+        : {}),
       ...(step.forEachSetupActions && step.forEachSetupActions.length > 0
         ? { forEachSetupActions: step.forEachSetupActions }
         : {}),
@@ -1234,12 +1237,17 @@ function sanitizeStepForSave(step: FlowStep): FlowStep {
       ...(step.when ? { when: step.when } : {})
     };
   }
-  // forEachLinkMatchVar and forEachSetupActions are only valid alongside
-  // forEachLink. The editor hides (but keeps) them when the selector is
-  // cleared, so drop stale values here, otherwise parseAiFlowDefinition
-  // rejects the otherwise-valid flow on save.
-  if (step.forEachLinkMatchVar || step.forEachSetupActions) {
-    const { forEachLinkMatchVar: _drop, forEachSetupActions: _dropSetup, ...rest } = step;
+  // forEachLinkMatchVar, forEachLinkMatchText and forEachSetupActions are
+  // only valid alongside forEachLink. The editor hides (but keeps) them when
+  // the selector is cleared, so drop stale values here, otherwise
+  // parseAiFlowDefinition rejects the otherwise-valid flow on save.
+  if (step.forEachLinkMatchVar || step.forEachLinkMatchText || step.forEachSetupActions) {
+    const {
+      forEachLinkMatchVar: _drop,
+      forEachLinkMatchText: _dropText,
+      forEachSetupActions: _dropSetup,
+      ...rest
+    } = step;
     return rest;
   }
   return step;
@@ -6303,6 +6311,12 @@ function StepFields({
               }
               help="A variable from an earlier step holding a list of names (comma/newline/semicolon separated). Only list links whose text contains one of those names are acted on. Leave blank to act on every matching link."
             />
+            <ForEachLinkMatchTextField
+              value={step.forEachLinkMatchText}
+              onChange={(markers) =>
+                patchStep(index, { forEachLinkMatchText: markers })
+              }
+            />
             <label className={labelClass}>
               Actions to run once before the list is collected (optional; e.g. open the tab
               holding the rows)
@@ -9114,6 +9128,51 @@ function BrowseScreenshotNameFields({
         flow going
       </label>
     </>
+  );
+}
+
+/**
+ * Marker-phrase editor (forEachLinkMatchText): comma-separated static
+ * phrases. Keeps the raw text while typing and parses on blur, like
+ * FailWhenBlankField: parsing on every keystroke strips the space inside
+ * "awaiting update" and the trailing comma before a second phrase, so the
+ * phrases could never be typed (lupe low on #2577).
+ */
+function ForEachLinkMatchTextField({
+  value,
+  onChange
+}: {
+  value: string[] | undefined;
+  onChange: (next: string[] | undefined) => void;
+}) {
+  const saved = (value ?? []).join(", ");
+  const [draft, setDraft] = useState<string | null>(null);
+  const commit = (text: string) => {
+    const markers = text
+      .split(",")
+      .map((m) => m.trim())
+      .filter(Boolean)
+      .slice(0, 5);
+    onChange(markers.length > 0 ? markers : undefined);
+    setDraft(null);
+  };
+  return (
+    <div>
+      <label className={labelClass}>
+        Only loop over rows marked with one of these phrases (optional; comma separated)
+      </label>
+      <input
+        className={inputClass}
+        value={draft ?? saved}
+        onChange={(e) => setDraft(e.target.value)}
+        onBlur={(e) => commit(e.target.value)}
+      />
+      <p className="mt-1 text-[11px] text-parchment/40">
+        Static marker phrases, e.g. awaiting update. Only rows whose row text contains one of
+        these are acted on, whatever tab or due date they sit under. Leave blank to act on every
+        matching row.
+      </p>
+    </div>
   );
 }
 
