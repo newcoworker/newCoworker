@@ -240,28 +240,74 @@ export function expectedTransferCueFromRunContext(context: unknown): string {
 export const EXPECTED_TRANSFER_MAX_WINDOW_MINUTES = 120;
 
 /**
- * Created-at bounds for finding the run that armed an expected-transfer
- * window. The window row stores no run id, so the arming run is the
- * newest run of `armed_by_flow_id` created no later than the arm
- * instant: `updated_at` on an unconsumed row is that instant (the
- * arming upsert touches it; only consumption updates the row after,
- * and consumed rows are never read here). The upper bound is what
- * stops a NEWER run of the same flow (a second cue that has not armed
- * yet, or an unrelated trigger) from supplying the wrong announcement
- * and cue sender. The lower bound reaches one max window before the
- * arm instant, covering a run created well before its arm step ran
- * (batch tick, earlier steps) and a call arriving at the very end of
- * a 120-minute window, whose arming run is then ~2 hours old.
- * Missing/unparseable stamps degrade to the expiry, then to now.
+ * How to find the run that armed an expected-transfer window, whose
+ * context carries the partner announcement and the cue SMS sender.
+ *
+ * - `exact`: the window stores `armed_by_run_id` (the ai_flow_runs row
+ *   whose arm step wrote it). Load that run by id. This is the only
+ *   lookup that cannot pick the wrong run: a delayed older run can
+ *   arm while a newer run of the same flow already exists, so
+ *   "newest run before the arm instant" guesses wrong exactly then.
+ * - `bounded`: no run id (the run was pruned and the FK set it null)
+ *   but `armed_at` is stamped, so the newest run of `armed_by_flow_id`
+ *   inside {@link expectedTransferArmingRunBounds} is the best guess.
+ * - `none`: a window armed before the armed_by_run_id/armed_at
+ *   columns existed. No run guess at all (updated_at is NOT the arm
+ *   instant: releasing a failed direct transfer back to unconsumed
+ *   advances it, which would move the bound past post-arm runs). The
+ *   caller falls back to the newest inbound SMS for the announcement,
+ *   and the claim binds on the window's bridge target alone.
+ */
+export type ExpectedTransferArmingRunLookup =
+  | { kind: "exact"; runId: string }
+  | { kind: "bounded"; flowId: string }
+  | { kind: "none" };
+
+export function expectedTransferArmingRunLookup(
+  windowRow:
+    | { armed_by_flow_id?: unknown; armed_by_run_id?: unknown; armed_at?: unknown }
+    | null
+    | undefined
+): ExpectedTransferArmingRunLookup {
+  const runId = windowRow?.armed_by_run_id;
+  if (typeof runId === "string" && runId.trim()) {
+    return { kind: "exact", runId: runId.trim() };
+  }
+  const flowId = windowRow?.armed_by_flow_id;
+  const armedAt = windowRow?.armed_at;
+  if (
+    typeof flowId === "string" &&
+    flowId.trim() &&
+    typeof armedAt === "string" &&
+    Number.isFinite(Date.parse(armedAt))
+  ) {
+    return { kind: "bounded", flowId: flowId.trim() };
+  }
+  return { kind: "none" };
+}
+
+/**
+ * Created-at bounds for the bounded arming-run guess above. The upper
+ * bound is `armed_at`, the instant the arm step wrote the window: it
+ * never moves on consume or on the release that re-opens a failed
+ * direct transfer (updated_at does move then, which is why it is not
+ * read here). The cap stops a NEWER run of the same flow (a second
+ * cue that has not armed yet, or an unrelated trigger) from supplying
+ * the wrong announcement and cue sender. The lower bound reaches one
+ * max window before the arm instant, covering a run created well
+ * before its arm step ran (batch tick, earlier steps) and a call
+ * arriving at the very end of a 120-minute window, whose arming run
+ * is then ~2 hours old. Missing/unparseable stamps degrade to the
+ * expiry, then to now.
  */
 export function expectedTransferArmingRunBounds(
-  windowRow: { expires_at?: unknown; updated_at?: unknown } | null | undefined,
+  windowRow: { expires_at?: unknown; armed_at?: unknown } | null | undefined,
   nowMs: number
 ): { sinceIso: string; untilIso: string } {
   const parse = (value: unknown): number =>
     typeof value === "string" ? Date.parse(value) : NaN;
-  const updatedMs = parse(windowRow?.updated_at);
-  const armedMs = Number.isFinite(updatedMs) ? updatedMs : parse(windowRow?.expires_at);
+  const armedAtMs = parse(windowRow?.armed_at);
+  const armedMs = Number.isFinite(armedAtMs) ? armedAtMs : parse(windowRow?.expires_at);
   const untilMs = Number.isFinite(armedMs) ? armedMs : nowMs;
   return {
     sinceIso: new Date(

@@ -55,6 +55,7 @@ import {
   canClaimArmedExpectedTransfer,
   expectedTransferAlertTextFromRunContext,
   expectedTransferArmingRunBounds,
+  expectedTransferArmingRunLookup,
   expectedTransferCueFromRunContext,
   encodeHandoffClientState,
   isPartnerLiveTransferContext,
@@ -660,7 +661,7 @@ serve(async (req: Request) => {
       const nowIso = new Date().toISOString();
       const { data: windowRow, error: windowErr } = await supabase
         .from("voice_expected_transfers")
-        .select("armed_by_flow_id, expires_at, to_e164, updated_at")
+        .select("armed_by_flow_id, armed_by_run_id, armed_at, expires_at, to_e164")
         .eq("business_id", businessId)
         .is("consumed_at", null)
         .gt("expires_at", nowIso)
@@ -674,32 +675,51 @@ serve(async (req: Request) => {
         console.error("ai-first: expected-transfer brief read failed", windowErr);
         return ctx;
       }
-      const armedByFlowId = (windowRow as { armed_by_flow_id?: unknown } | null)
-        ?.armed_by_flow_id;
       if (!windowRow) return ctx;
       let alertText = "";
       let cueFromE164 = "";
-      if (typeof armedByFlowId === "string" && armedByFlowId) {
-        // Bound to the window's own horizon, NOT the 30-minute needle
-        // lookback: arm windows last up to 120 minutes, so late in a
-        // long window the arming run is far older than cutoffIso, and
-        // the newest run of the flow may be a different cue entirely.
-        // expectedTransferArmingRunBounds caps created_at at the arm
-        // instant (updated_at) and reaches one max window before it.
-        const runBounds = expectedTransferArmingRunBounds(
-          windowRow as { expires_at?: unknown; updated_at?: unknown },
-          Date.now()
-        );
-        const { data: runRow, error: runErr } = await supabase
+      // Load the arming run exactly when the window names it
+      // (armed_by_run_id): "newest run of the flow before the arm
+      // instant" picks the wrong run when a delayed older run armed
+      // while a newer run exists. The bounded guess remains only for
+      // a pruned run (FK set the id null, armed_at still stamped),
+      // bounded on armed_at, never updated_at: releasing a failed
+      // direct transfer re-opens the window and advances updated_at,
+      // which would move the bound past post-arm runs. A window armed
+      // before those columns existed reads no run at all; the SMS
+      // fallback below supplies the announcement and the claim binds
+      // on the bridge target.
+      const runLookup = expectedTransferArmingRunLookup(
+        windowRow as {
+          armed_by_flow_id?: unknown;
+          armed_by_run_id?: unknown;
+          armed_at?: unknown;
+        }
+      );
+      if (runLookup.kind !== "none") {
+        let runQuery = supabase
           .from("ai_flow_runs")
           .select("context")
-          .eq("business_id", businessId)
-          .eq("flow_id", armedByFlowId)
-          .gte("created_at", runBounds.sinceIso)
-          .lte("created_at", runBounds.untilIso)
-          .order("created_at", { ascending: false })
-          .limit(1)
-          .maybeSingle();
+          .eq("business_id", businessId);
+        if (runLookup.kind === "exact") {
+          runQuery = runQuery.eq("id", runLookup.runId);
+        } else {
+          // Bound to the window's own horizon, NOT the 30-minute
+          // needle lookback: arm windows last up to 120 minutes, so
+          // late in a long window the arming run is far older than
+          // cutoffIso, and the newest run of the flow may be a
+          // different cue entirely.
+          const runBounds = expectedTransferArmingRunBounds(
+            windowRow as { expires_at?: unknown; armed_at?: unknown },
+            Date.now()
+          );
+          runQuery = runQuery
+            .eq("flow_id", runLookup.flowId)
+            .gte("created_at", runBounds.sinceIso)
+            .lte("created_at", runBounds.untilIso)
+            .order("created_at", { ascending: false });
+        }
+        const { data: runRow, error: runErr } = await runQuery.limit(1).maybeSingle();
         if (runErr) {
           console.error("ai-first: expected-transfer run read failed", runErr);
         } else {

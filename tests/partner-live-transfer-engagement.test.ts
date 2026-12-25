@@ -28,6 +28,7 @@ import {
   EXPECTED_TRANSFER_MAX_WINDOW_MINUTES,
   expectedTransferAlertTextFromRunContext,
   expectedTransferArmingRunBounds,
+  expectedTransferArmingRunLookup,
   expectedTransferCueFromRunContext
 } from "../supabase/functions/_shared/voice_handoff";
 
@@ -600,36 +601,90 @@ describe("partner announcement details", () => {
     expect(canClaimArmedExpectedTransfer(authored, binding)).toBe(true);
   });
 
-  it("arming-run bounds cover the full window TTL and cap at the arm instant", () => {
+  it("arming-run lookup prefers the exact run id, then armed_at bounds, then none", () => {
+    const armedAt = "2026-12-24T20:00:00.000Z";
+    // Exact: the window names the run whose arm step wrote it. A
+    // delayed older run armed while a newer run of the same flow
+    // exists, so any newest-before-arm guess would read the newer
+    // run's announcement and cue sender; the id cannot.
+    expect(
+      expectedTransferArmingRunLookup({
+        armed_by_run_id: " run-older ",
+        armed_by_flow_id: "flow-1",
+        armed_at: armedAt
+      })
+    ).toEqual({ kind: "exact", runId: "run-older" });
+    // Bounded: run pruned (FK set the id null) but armed_at stamped.
+    expect(
+      expectedTransferArmingRunLookup({
+        armed_by_run_id: null,
+        armed_by_flow_id: " flow-1 ",
+        armed_at: armedAt
+      })
+    ).toEqual({ kind: "bounded", flowId: "flow-1" });
+    // None: armed before the columns existed. No run guess (the SMS
+    // fallback supplies the announcement); an unparseable armed_at or
+    // a missing flow id is likewise no guess, never a throw.
+    expect(
+      expectedTransferArmingRunLookup({ armed_by_flow_id: "flow-1", armed_at: null })
+    ).toEqual({ kind: "none" });
+    expect(
+      expectedTransferArmingRunLookup({ armed_by_flow_id: "flow-1", armed_at: "nope" })
+    ).toEqual({ kind: "none" });
+    expect(expectedTransferArmingRunLookup({ armed_at: armedAt })).toEqual({
+      kind: "none"
+    });
+    expect(
+      expectedTransferArmingRunLookup({ armed_by_run_id: "  ", armed_by_flow_id: 42 })
+    ).toEqual({ kind: "none" });
+    expect(expectedTransferArmingRunLookup(null)).toEqual({ kind: "none" });
+    expect(expectedTransferArmingRunLookup(undefined)).toEqual({ kind: "none" });
+  });
+
+  it("arming-run bounds cover the full window TTL and cap at armed_at, never updated_at", () => {
     expect(EXPECTED_TRANSFER_MAX_WINDOW_MINUTES).toBe(120);
     // Armed 90 minutes ago for the max 120: the arming run (created
     // just before the arm step) is far outside the 30-minute needle
     // lookback, and a newer run of the same flow exists. Bounds must
     // include the arming run and exclude anything created after the
-    // arm instant (updated_at on the unconsumed row).
+    // arm instant.
     const armedAt = "2026-12-24T20:00:00.000Z";
     const bounds = expectedTransferArmingRunBounds(
-      { updated_at: armedAt, expires_at: "2026-12-24T22:00:00.000Z" },
+      { armed_at: armedAt, expires_at: "2026-12-24T22:00:00.000Z" },
       Date.parse("2026-12-24T21:30:00.000Z")
     );
     expect(bounds.untilIso).toBe(armedAt);
     expect(bounds.sinceIso).toBe("2026-12-24T18:00:00.000Z");
     expect(bounds.sinceIso <= "2026-12-24T19:59:00.000Z").toBe(true);
     expect(bounds.untilIso < "2026-12-24T21:00:00.000Z").toBe(true);
-    // Missing/unparseable updated_at degrades to the expiry; no
-    // usable stamp at all degrades to now. Never throws.
+    // A failed direct transfer released the window back to unconsumed
+    // at 21:00, advancing updated_at. The bound must stay at the arm
+    // instant: updated_at is not read, so runs created after arming
+    // (21:00) stay excluded even though the window re-opened.
+    const reopened = expectedTransferArmingRunBounds(
+      {
+        armed_at: armedAt,
+        expires_at: "2026-12-24T22:00:00.000Z",
+        // Not part of the helper's input shape; present on the row.
+        ...({ updated_at: "2026-12-24T21:00:00.000Z" } as Record<string, unknown>)
+      },
+      Date.parse("2026-12-24T21:30:00.000Z")
+    );
+    expect(reopened.untilIso).toBe(armedAt);
+    // Missing/unparseable armed_at degrades to the expiry; no usable
+    // stamp at all degrades to now. Never throws.
     expect(
       expectedTransferArmingRunBounds(
-        { updated_at: "nope", expires_at: "2026-12-24T22:00:00.000Z" },
+        { armed_at: "nope", expires_at: "2026-12-24T22:00:00.000Z" },
         0
       )
     ).toEqual({
       sinceIso: "2026-12-24T20:00:00.000Z",
       untilIso: "2026-12-24T22:00:00.000Z"
     });
-    expect(
-      expectedTransferArmingRunBounds({ updated_at: 42 }, Date.parse(armedAt))
-    ).toEqual({ sinceIso: "2026-12-24T18:00:00.000Z", untilIso: armedAt });
+    expect(expectedTransferArmingRunBounds({ armed_at: 42 }, Date.parse(armedAt))).toEqual(
+      { sinceIso: "2026-12-24T18:00:00.000Z", untilIso: armedAt }
+    );
     expect(expectedTransferArmingRunBounds(null, Date.parse(armedAt))).toEqual({
       sinceIso: "2026-12-24T18:00:00.000Z",
       untilIso: armedAt
@@ -668,19 +723,27 @@ describe("partner announcement details", () => {
     expect(brief).toContain("expectedTransferAlertTextFromRunContext(");
     expect(brief).toContain("expectedTransferCueFromRunContext(");
     expect(brief).toContain("buildPreCallBrief(alertText)");
-    // Arming-run read is bound to the window horizon (arm instant
-    // minus max TTL, capped at the arm instant), never the 30-minute
-    // needle cutoff: windows last up to 120 minutes and a newer run
-    // of the same flow must not supply the announcement.
+    // Arming-run read: exact by armed_by_run_id when the window names
+    // its run (a delayed older run armed while a newer run exists;
+    // newest-before-arm would read the wrong announcement). The
+    // bounded guess (pruned run) is bound to the window horizon
+    // (armed_at minus max TTL, capped at armed_at), never the
+    // 30-minute needle cutoff and never updated_at, which a release
+    // of a failed direct transfer advances past post-arm runs.
+    const lookupAt = brief.indexOf("expectedTransferArmingRunLookup(");
+    expect(lookupAt).toBeGreaterThan(windowAt);
+    expect(lookupAt).toBeLessThan(runAt);
     const boundsAt = brief.indexOf("expectedTransferArmingRunBounds(");
-    expect(boundsAt).toBeGreaterThan(windowAt);
-    expect(boundsAt).toBeLessThan(runAt);
-    const runQuery = brief.slice(boundsAt, gateAt);
+    expect(boundsAt).toBeGreaterThan(runAt);
+    expect(boundsAt).toBeLessThan(gateAt);
+    const runQuery = brief.slice(lookupAt, gateAt);
+    expect(runQuery).toContain('.eq("id", runLookup.runId)');
     expect(runQuery).toContain('.gte("created_at", runBounds.sinceIso)');
     expect(runQuery).toContain('.lte("created_at", runBounds.untilIso)');
-    expect(runQuery).not.toContain("cutoffIso");
+    expect(runQuery).not.toContain('.gte("created_at", cutoffIso)');
+    expect(runQuery).not.toContain("updated_at?: unknown");
     expect(brief).toContain(
-      '.select("armed_by_flow_id, expires_at, to_e164, updated_at")'
+      '.select("armed_by_flow_id, armed_by_run_id, armed_at, expires_at, to_e164")'
     );
     // Both chain entry points hand the brief their pre-filter
     // context as the claim identity.

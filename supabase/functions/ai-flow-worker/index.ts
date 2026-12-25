@@ -16873,7 +16873,8 @@ async function armVoiceTransferStep(
     );
     return { kind: "ok", skipped: true, result: { skipped: "unavailable" } };
   }
-  const expiresAt = new Date(Date.now() + action.windowMinutes * 60_000).toISOString();
+  const armedAtMs = Date.now();
+  const expiresAt = new Date(armedAtMs + action.windowMinutes * 60_000).toISOString();
   const { error } = await supabase.from("voice_expected_transfers").upsert(
     {
       business_id: run.business_id,
@@ -16881,6 +16882,13 @@ async function armVoiceTransferStep(
       whisper: action.whisper ?? null,
       expires_at: expiresAt,
       armed_by_flow_id: run.flow_id,
+      // Exact arming run (run.id is the claimed ai_flow_runs row) and
+      // the arm instant, so the pre-call brief reads THIS run's
+      // announcement/cue sender instead of guessing the newest run of
+      // the flow, and armed_at stays put when a failed transfer
+      // releases the window (updated_at moves then).
+      armed_by_run_id: run.id,
+      armed_at: new Date(armedAtMs).toISOString(),
       consumed_at: null,
       consumed_call_control_id: null
     },
