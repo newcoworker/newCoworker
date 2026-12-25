@@ -9,7 +9,14 @@
  *
  * The send uses the same operational path as the bridge summary: Telnyx,
  * `meter_sms_operational_send`, and an `sms_outbound_log` row with source
- * `voice_owner_summary` so the dashboard Texts thread shows it.
+ * `voice_owner_summary` so the dashboard Texts thread shows it. It also
+ * writes the bridge's durable `voice_owner_summary_sent` system_logs row
+ * naming the call: the suppressed-SMS backstop ties a summary to the run
+ * that placed the call through that row, and `sms_outbound_log` has no
+ * call_control_id column to tie by (so ring-out summaries sent before
+ * this row existed cannot be tied to their call and never count as
+ * backstop evidence; matching them by timing or phone would risk
+ * counting an unrelated call's summary).
  *
  * call.hangup and call.ended both reach this branch, and Telnyx redelivers
  * webhooks. `voice_claim_ringout_owner_sms` is the exactly-once guard. The
@@ -18,6 +25,8 @@
  */
 import { sendQuotaReservedSms } from "./sms_operational_meter.ts";
 import { applyLeadAlertCategoryHeader } from "./lead_alert_category_header.ts";
+import { VOICE_OWNER_SUMMARY_SENT_EVENT } from "./sms_suppressed_backstop.ts";
+import { systemLog } from "./system_log.ts";
 import {
   composeRingoutOwnerSms,
   readRingoutOwnerContext,
@@ -135,6 +144,54 @@ async function recordRingoutOwnerSms(
 }
 
 /**
+ * The bridge's per-(call, recipient) summary key, mirrored from
+ * vps/voice-bridge/src/owner-summary.ts (`ownerSummaryIdempotencyKey`) so
+ * a ring-out row and a bridge row for the same call and recipient are the
+ * same durable record, and the bridge's already-handled check would see
+ * this send if its stream ever did close afterwards.
+ */
+function ownerSummaryKey(callControlId: string, notifyE164: string): string {
+  const digits = notifyE164.replace(/[^0-9]/g, "");
+  const normalized =
+    digits.length === 11 && digits.startsWith("1")
+      ? `+${digits}`
+      : digits.length === 10
+        ? `+1${digits}`
+        : notifyE164.trim();
+  return `voice_owner_summary:${callControlId}:${normalized}`;
+}
+
+/**
+ * Record a delivered ring-out summary durably, one row per recipient,
+ * exactly as the bridge does for a streamed call. This row is what lets
+ * the suppressed-SMS backstop count the summary as team evidence for the
+ * run that placed this call (payload.call_control_id is the tie; the
+ * sms_outbound_log row carries neither a run id nor a call id).
+ * Best-effort via systemLog, which never throws: a logging failure must
+ * not fail the send or turn the hangup webhook into a redelivery. The
+ * backstop then simply has no summary evidence for this call and alerts
+ * past grace, the fail-safe direction.
+ */
+async function recordRingoutSummarySent(
+  supabase: RingoutOwnerSmsDb,
+  args: { businessId: string; callControlId: string; notifyE164: string }
+): Promise<void> {
+  await systemLog(supabase, {
+    businessId: args.businessId,
+    source: "telnyx-voice-call-end",
+    level: "info",
+    event: VOICE_OWNER_SUMMARY_SENT_EVENT,
+    message: `Owner summary sent for call ${args.callControlId} to ${args.notifyE164}.`,
+    payload: {
+      idempotency_key: ownerSummaryKey(args.callControlId, args.notifyE164),
+      call_control_id: args.callControlId,
+      notify_e164: args.notifyE164,
+      ringout: true
+    }
+  });
+}
+
+/**
  * Send the ring-out owner text, or skip. Never throws: a failure here must
  * not turn the hangup webhook into a 500 (Telnyx would redeliver it).
  */
@@ -248,6 +305,13 @@ export async function sendRingoutOwnerSms(
     body: alertText,
     telnyxMessageId: telnyxMessageId(send.body)
   });
+  // Durable summary evidence before the copy attempt: the owner has the
+  // summary now, whatever the copy does.
+  await recordRingoutSummarySent(supabase, {
+    businessId: args.businessId,
+    callControlId: args.callControlId,
+    notifyE164: read.notifyE164
+  });
 
   // The assigned-agent copy: a ring-out never opens the media stream, so
   // the bridge's copy never runs either. Same text, its own idempotency
@@ -288,6 +352,11 @@ export async function sendRingoutOwnerSms(
     fromE164,
     body: alertText,
     telnyxMessageId: telnyxMessageId(copySend.body)
+  });
+  await recordRingoutSummarySent(supabase, {
+    businessId: args.businessId,
+    callControlId: args.callControlId,
+    notifyE164: read.copyE164
   });
   return { sent: true, reason: "sent" };
 }

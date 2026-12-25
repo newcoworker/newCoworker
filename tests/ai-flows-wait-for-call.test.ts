@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
   AiFlowValidationError,
@@ -10,7 +11,11 @@ import {
   capturedSpoken,
   capturedVarSuffix
 } from "../supabase/functions/_shared/ai_flows/call_capture";
-import { waitCallOutcomeFromResume } from "../supabase/functions/_shared/ai_flows/wait_for_call_resume";
+import {
+  waitCallOutcomeFromResume,
+  waitForCallFinishResult
+} from "../supabase/functions/_shared/ai_flows/wait_for_call_resume";
+import { suppressedSmsCallControlIdsFromStepResults } from "../supabase/functions/_shared/sms_suppressed_backstop";
 import type { FlowStep } from "../supabase/functions/_shared/ai_flows/types";
 
 const PARTNER = "+14155550107";
@@ -325,5 +330,69 @@ describe("waitCallOutcomeFromResume", () => {
     expect(
       waitCallOutcomeFromResume({ resumedOutcome: "no_answer", sessionStatus: "ai_intake" })
     ).toEqual({ outcome: "answered", timedOut: true });
+  });
+});
+
+describe("waitForCallFinishResult", () => {
+  it("keeps the call tie when the partner call already finished", () => {
+    // The already-finished path never stamps context.flow_run (the link
+    // RPC only takes a live ai_intake session), so the completed step
+    // result is the owning run's only durable tie to the call. The
+    // suppressed-SMS backstop collects exactly this field from step
+    // results to count a voice owner summary for the call as handled.
+    const result = waitForCallFinishResult({
+      detail: { waited: false },
+      outcome: "answered",
+      captured: ["call_phone"],
+      backfilled: [],
+      callControlId: "call-finished-1"
+    });
+    expect(result).toEqual({
+      waited: false,
+      outcome: "answered",
+      captured: ["call_phone"],
+      backfilled: [],
+      call_control_id: "call-finished-1"
+    });
+    expect(suppressedSmsCallControlIdsFromStepResults([result])).toEqual([
+      "call-finished-1"
+    ]);
+  });
+
+  it("records no call id when there is no session this run may claim", () => {
+    // call_owned_by_another_run and the no-call finishes pass a null
+    // session: another referral's call must never be tied to this run.
+    for (const callControlId of [null, undefined, ""]) {
+      const result = waitForCallFinishResult({
+        detail: { waited: false, reason: "call_owned_by_another_run" },
+        outcome: "no_call",
+        captured: [],
+        backfilled: [],
+        callControlId
+      });
+      expect(result).toEqual({
+        waited: false,
+        reason: "call_owned_by_another_run",
+        outcome: "no_call",
+        captured: [],
+        backfilled: []
+      });
+      expect(suppressedSmsCallControlIdsFromStepResults([result])).toEqual([]);
+    }
+  });
+
+  it("worker finish passes the session call id, and null for another run's call", () => {
+    const worker = readFileSync(
+      new URL("../supabase/functions/ai-flow-worker/index.ts", import.meta.url),
+      "utf8"
+    );
+    expect(worker).toContain("callControlId: from?.call_control_id ?? null");
+    // The owned-by-another-run exit hydrates from nothing, so its
+    // finish can never record that call against this run.
+    expect(worker).toContain(
+      'return finish("no_call", { waited: false, reason: "call_owned_by_another_run" }, null);'
+    );
+    // The already-finished exit finishes from the session it found.
+    expect(worker).toContain('return finish("answered", { waited: false }, sess);');
   });
 });

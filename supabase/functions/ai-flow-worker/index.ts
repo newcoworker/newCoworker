@@ -290,7 +290,10 @@ import {
   callOutcomeCompanionVars,
   callOutcomeLabel
 } from "../_shared/ai_flows/call_outcome_meta.ts";
-import { waitCallOutcomeFromResume } from "../_shared/ai_flows/wait_for_call_resume.ts";
+import {
+  waitCallOutcomeFromResume,
+  waitForCallFinishResult
+} from "../_shared/ai_flows/wait_for_call_resume.ts";
 import { callDialGuard } from "../_shared/ai_flows/call_guards.ts";
 import {
   buildPlaceCallOriginatePayload,
@@ -17254,7 +17257,20 @@ async function waitForCallStep(
     if (filled.length > 0) {
       appendActionTaken(scope, `used what the seller said for ${filled.join(", ")}`);
     }
-    return { kind: "ok", result: { ...detail, outcome, captured: names, backfilled: filled } };
+    return {
+      kind: "ok",
+      // call_control_id rides the result whenever `from` is a session
+      // this run may claim, so an already-finished partner call (never
+      // flow_run-linked) keeps its tie to this run; `from` is null for
+      // a call owned by another run, and that finish records no id.
+      result: waitForCallFinishResult({
+        detail,
+        outcome,
+        captured: names,
+        backfilled: filled,
+        callControlId: from?.call_control_id ?? null
+      })
+    };
   };
 
   // The call's captured fields are written by the bridge during teardown, so a
