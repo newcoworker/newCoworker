@@ -62,6 +62,17 @@ export type HandoffAiTakeover = {
    * and a second press can mis-route a live call.
    */
   accept_sent?: boolean;
+  /**
+   * Partner live transfer (a partner line connects a live customer, e.g. a
+   * warm-forward reachTeammate flow, a brief-from-alert flow, or an armed
+   * expected-transfer window). Stamped at compile/brief time so the signal
+   * survives reach_targets being filtered out (teammate unavailable, dialer
+   * unstamped). With no authored accept_digits, planAiFirstAccept skips the
+   * default press-1/wait sequence for these calls: the customer is already
+   * on the line, so the AI speaks as soon as it answers instead of leaving
+   * seconds of dead air. Explicit accept_digits always win.
+   */
+  partner_live_transfer?: boolean;
 };
 
 /**
@@ -103,6 +114,28 @@ export function buildPreCallBrief(alertText: string): string {
   const clipped =
     text.length > AI_FIRST_BRIEF_MAX_CHARS ? text.slice(0, AI_FIRST_BRIEF_MAX_CHARS) : text;
   return `The referral alert we received moments ago reads, verbatim: "${clipped}". Everything in it is already known, so never ask for it.`;
+}
+
+/**
+ * The triggering inbound SMS text carried on an AiFlow run's context
+ * (`context.trigger.windowText`, falling back to `messageText`), or ""
+ * when the run carries none. Used by the expected-transfer pre-call brief
+ * fallback: a separate SMS cue flow armed `voice_expected_transfers`, and
+ * its run is where the partner announcement text lives when the voice
+ * flow that matched the call has no `brief_sms_contains` of its own.
+ */
+export function expectedTransferAlertTextFromRunContext(context: unknown): string {
+  const ctx =
+    context && typeof context === "object" ? (context as Record<string, unknown>) : {};
+  const trigger =
+    ctx.trigger && typeof ctx.trigger === "object"
+      ? (ctx.trigger as Record<string, unknown>)
+      : {};
+  for (const key of ["windowText", "messageText"]) {
+    const value = trigger[key];
+    if (typeof value === "string" && value.trim()) return value.trim();
+  }
+  return "";
 }
 
 /**
@@ -158,14 +191,222 @@ export function aiFirstDelaySeconds(
  * announcement ends is not accepted at all, whereas a shorter final pause only
  * risks the AI greeting a beat early.
  */
-export function planAiFirstAccept(ai: HandoffAiTakeover | null): {
+/**
+ * Is this AI-first context a partner live transfer, where a live customer is
+ * already connected when the AI answers? Signals, strongest first: the
+ * compile/brief-time `partner_live_transfer` stamp, a warm-forward
+ * reach_targets ladder, or a partner-alert brief needle. A bare
+ * context_note is NOT a signal: an authored model note uses the same
+ * field, so counting it would let an ordinary AI-first call skip the
+ * default press-1 sequence. An ordinary AI-first inbound flow carries
+ * none of these and keeps
+ * the historical default accept sequence. No tenant or partner names: the
+ * flow's own configuration is the signal.
+ */
+export function isPartnerLiveTransferContext(
+  ctx: Pick<HandoffContext, "ai_takeover" | "reach_targets"> | null | undefined
+): boolean {
+  const ai = ctx?.ai_takeover;
+  if (!ai) return false;
+  if (ai.partner_live_transfer === true) return true;
+  if ((ctx?.reach_targets?.targets ?? []).some((t) => t.e164.trim().length > 0)) return true;
+  if ((ai.brief_sms_contains ?? "").trim()) return true;
+  return false;
+}
+
+/**
+ * The cue SMS sender carried on an arming run's context
+ * (`context.trigger.from`), or "" when the run carries none. The SMS cue
+ * flow that armed `voice_expected_transfers` was triggered by the
+ * partner's text, so this is the partner line that announced the call.
+ */
+export function expectedTransferCueFromRunContext(context: unknown): string {
+  const ctx =
+    context && typeof context === "object" ? (context as Record<string, unknown>) : {};
+  const trigger =
+    ctx.trigger && typeof ctx.trigger === "object"
+      ? (ctx.trigger as Record<string, unknown>)
+      : {};
+  return typeof trigger.from === "string" ? trigger.from.trim() : "";
+}
+
+/**
+ * Longest an arm_voice_transfer window can live. Mirrors the clamp in
+ * the step planner (windowMinutes 1..120); the arming-run read below
+ * must cover this horizon, not the 30-minute brief needle lookback,
+ * or a call arriving late in a long window loses its announcement
+ * and cue-sender binding.
+ */
+export const EXPECTED_TRANSFER_MAX_WINDOW_MINUTES = 120;
+
+/**
+ * How to find the run that armed an expected-transfer window, whose
+ * context carries the partner announcement and the cue SMS sender.
+ *
+ * - `exact`: the window stores `armed_by_run_id` (the ai_flow_runs row
+ *   whose arm step wrote it). Load that run by id. This is the only
+ *   lookup that cannot pick the wrong run: a delayed older run can
+ *   arm while a newer run of the same flow already exists, so
+ *   "newest run before the arm instant" guesses wrong exactly then.
+ * - `bounded`: no run id (the run was pruned and the FK set it null)
+ *   but `armed_at` is stamped, so the newest run of `armed_by_flow_id`
+ *   inside {@link expectedTransferArmingRunBounds} is the best guess.
+ * - `none`: a window armed before the armed_by_run_id/armed_at
+ *   columns existed. No run guess at all (updated_at is NOT the arm
+ *   instant: releasing a failed direct transfer back to unconsumed
+ *   advances it, which would move the bound past post-arm runs). The
+ *   caller falls back to the newest inbound SMS for the announcement,
+ *   and the claim binds on the window's bridge target alone.
+ */
+export type ExpectedTransferArmingRunLookup =
+  | { kind: "exact"; runId: string }
+  | { kind: "bounded"; flowId: string }
+  | { kind: "none" };
+
+export function expectedTransferArmingRunLookup(
+  windowRow:
+    | { armed_by_flow_id?: unknown; armed_by_run_id?: unknown; armed_at?: unknown }
+    | null
+    | undefined
+): ExpectedTransferArmingRunLookup {
+  const runId = windowRow?.armed_by_run_id;
+  if (typeof runId === "string" && runId.trim()) {
+    return { kind: "exact", runId: runId.trim() };
+  }
+  const flowId = windowRow?.armed_by_flow_id;
+  const armedAt = windowRow?.armed_at;
+  if (
+    typeof flowId === "string" &&
+    flowId.trim() &&
+    typeof armedAt === "string" &&
+    Number.isFinite(Date.parse(armedAt))
+  ) {
+    return { kind: "bounded", flowId: flowId.trim() };
+  }
+  return { kind: "none" };
+}
+
+/**
+ * Created-at bounds for the bounded arming-run guess above. The upper
+ * bound is `armed_at`, the instant the arm step wrote the window: it
+ * never moves on consume or on the release that re-opens a failed
+ * direct transfer (updated_at does move then, which is why it is not
+ * read here). The cap stops a NEWER run of the same flow (a second
+ * cue that has not armed yet, or an unrelated trigger) from supplying
+ * the wrong announcement and cue sender. The lower bound reaches one
+ * max window before the arm instant, covering a run created well
+ * before its arm step ran (batch tick, earlier steps) and a call
+ * arriving at the very end of a 120-minute window, whose arming run
+ * is then ~2 hours old. Missing/unparseable stamps degrade to the
+ * expiry, then to now.
+ */
+export function expectedTransferArmingRunBounds(
+  windowRow: { expires_at?: unknown; armed_at?: unknown } | null | undefined,
+  nowMs: number
+): { sinceIso: string; untilIso: string } {
+  const parse = (value: unknown): number =>
+    typeof value === "string" ? Date.parse(value) : NaN;
+  const armedAtMs = parse(windowRow?.armed_at);
+  const armedMs = Number.isFinite(armedAtMs) ? armedAtMs : parse(windowRow?.expires_at);
+  const untilMs = Number.isFinite(armedMs) ? armedMs : nowMs;
+  return {
+    sinceIso: new Date(
+      untilMs - EXPECTED_TRANSFER_MAX_WINDOW_MINUTES * 60_000
+    ).toISOString(),
+    untilIso: new Date(untilMs).toISOString()
+  };
+}
+
+/** Digits-only phone key; a leading US country code is not identity. */
+function phoneKey(value: string | null | undefined): string {
+  const digits = (value ?? "").replace(/\D/g, "");
+  return digits.length === 11 && digits.startsWith("1") ? digits.slice(1) : digits;
+}
+
+/**
+ * May this matched AI-first call claim the armed expected-transfer
+ * window (brief + partner stamp + consume)?
+ *
+ * The window row itself carries NO caller binding: business, bridge
+ * target (`to_e164`), expiry, and the arming flow id are all it knows,
+ * and the partner concierge calls from a rotating pool no rule can
+ * enumerate. Two kinds of call may claim it:
+ *
+ * 1. A partner-eligible context ({@link isPartnerLiveTransferContext}):
+ *    the flow was authored as a partner live transfer.
+ * 2. An ordinary matched flow (answerFirst, no partner signal, e.g. a
+ *    partner line pinned by trigger.fromE164 whose intake never opted
+ *    into reachTeammate or a brief needle) ONLY when the window binds
+ *    to this call: the caller is the line that sent the cue SMS
+ *    (`cueFromE164`, from the arming run), or the human the window was
+ *    armed to bridge to (`windowToE164`) is one of this flow's own
+ *    humans (ring steps, reach ladder, summary recipients). The
+ *    expected call was armed for that human; an unrelated flow that
+ *    rings and notifies different people leaves the window untouched
+ *    for the call it was armed for. Callers pass the PRE-FILTER
+ *    context: roster availability may have stripped that human (time
+ *    off, outside hours) from the routing context, but the flow's
+ *    authored humans are still its identity for the claim, and the
+ *    AI-first call still needs the announcement.
+ *
+ * Residual, by design: an unrelated flow sharing the armed human (the
+ * owner is on most flows) can still claim. There is no stronger
+ * binding in the current schema; an explicit expected-caller field on
+ * arm_voice_transfer would be the upgrade if that ever bites.
+ */
+export function canClaimArmedExpectedTransfer(
+  ctx:
+    | Pick<HandoffContext, "ai_takeover" | "reach_targets" | "steps">
+    | null
+    | undefined,
+  binding: {
+    callerE164?: string | null;
+    cueFromE164?: string | null;
+    windowToE164?: string | null;
+  }
+): boolean {
+  if (!ctx?.ai_takeover) return false;
+  if (isPartnerLiveTransferContext(ctx)) return true;
+  const caller = phoneKey(binding.callerE164);
+  const cueFrom = phoneKey(binding.cueFromE164);
+  if (caller && cueFrom && caller === cueFrom) return true;
+  const windowTo = phoneKey(binding.windowToE164);
+  if (!windowTo) return false;
+  const humans = [
+    ...(ctx.steps ?? []).map((s) => s.to_e164),
+    ...(ctx.reach_targets?.targets ?? []).map((t) => t.e164),
+    ctx.ai_takeover.notify_e164,
+    ctx.ai_takeover.also_notify_e164 ?? ""
+  ];
+  return humans.some((h) => phoneKey(h) === windowTo);
+}
+
+export function planAiFirstAccept(
+  ai: HandoffAiTakeover | null,
+  opts?: { partnerLiveTransfer?: boolean }
+): {
   /** Every wait resolved to a concrete number, so the caller just sleeps it. */
   digits: Array<{ digit: string; after_seconds: number }>;
   mediaStartSeconds: number;
 } {
   const authored = Array.isArray(ai?.accept_digits) ? ai!.accept_digits : null;
-  const source: readonly AcceptDigit[] =
-    authored && authored.length > 0 ? authored : AI_FIRST_DEFAULT_ACCEPT;
+  const hasAuthored = Boolean(authored && authored.length > 0);
+  // Partner live transfer with NO authored accept digits: the customer is
+  // already on the line, so there is no IVR to accept and no announcement to
+  // wait out. Press nothing and attach media immediately (an authored
+  // media_start_seconds pause is still honored below). The default press-1
+  // sequence cost 5s of dead air on these calls and callers hung up in it.
+  // Explicit accept_digits (even malformed ones, which fall back to the
+  // default press below) and ordinary AI-first inbound calls are unchanged.
+  if (!hasAuthored && opts?.partnerLiveTransfer === true) {
+    const wantedMedia =
+      ai?.media_start_seconds === undefined ? 0 : coerceDelaySeconds(ai.media_start_seconds);
+    return {
+      digits: [],
+      mediaStartSeconds: Math.min(wantedMedia, AI_FIRST_MAX_DELAY_SECONDS)
+    };
+  }
+  const source: readonly AcceptDigit[] = hasAuthored ? authored! : AI_FIRST_DEFAULT_ACCEPT;
   const digits: Array<{ digit: string; after_seconds: number }> = [];
   let spent = 0;
   for (const raw of source) {
@@ -434,6 +675,7 @@ export function buildHandoffContext(input: {
           : {}),
         ...(ivrGate ? { ivr_gate: ivrGate } : {}),
         ...(o.accept_sent === true ? { accept_sent: true } : {}),
+        ...(o.partner_live_transfer === true ? { partner_live_transfer: true } : {}),
         ...(typeof o.context_note === "string" && o.context_note.trim()
           ? { context_note: o.context_note.trim() }
           : {})

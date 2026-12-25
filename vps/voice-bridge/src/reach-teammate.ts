@@ -297,6 +297,34 @@ async function sendLeadVoicemailCorrections(
 }
 
 /**
+ * Stamp `context.reach.status = "caller_gone"` for the attempt the caller
+ * abandoned mid-ring, BEFORE the B leg is hung up. Without it, the
+ * cancelled leg's hangup webhook stamps "no_answer" and a caller hangup
+ * reads as a teammate who rang out for the full window (Dec 23 2026).
+ * Goes through record_reach_outcome so the precedence (never downgrade an
+ * answer, never let the cancelled leg rewrite this stamp) is the same
+ * atomic rule the webhook side uses. Best-effort: a lost stamp only
+ * re-opens the old mislabel for that call.
+ */
+export async function stampReachCallerGone(
+  supabase: SupabaseClient,
+  aLegCallControlId: string,
+  attempt: number,
+  bLeg: string
+): Promise<void> {
+  try {
+    await supabase.rpc("record_reach_outcome", {
+      p_a_leg: aLegCallControlId,
+      p_attempt: attempt,
+      p_status: "caller_gone",
+      p_b_leg: bLeg
+    });
+  } catch {
+    // Best-effort by contract.
+  }
+}
+
+/**
  * Walk the ladder: for each target in order, dial a B leg tagged with the
  * reach client_state, text the pre-alert once the dial actually went out,
  * wait for the webhook-stamped outcome on the A leg's session, and either
@@ -428,7 +456,8 @@ export async function runReachLadder(
       config.ringSeconds,
       pollOpts
     );
-    if (outcome.status === "aborted") {
+    if (outcome.status === "aborted" || outcome.status === "caller_gone") {
+      await stampReachCallerGone(supabase, aLegCallControlId, attempt, expectedBLeg);
       await telnyx.hangup(expectedBLeg);
       return { ok: false, detail: "caller_gone" };
     }
@@ -463,6 +492,7 @@ export async function runReachLadder(
         pollOpts
       );
       if (clearance === "aborted") {
+        await stampReachCallerGone(supabase, aLegCallControlId, attempt, bLeg);
         await telnyx.hangup(bLeg);
         return { ok: false, detail: "caller_gone" };
       }
@@ -489,6 +519,7 @@ export async function runReachLadder(
         continue;
       }
       if (signal?.aborted) {
+        await stampReachCallerGone(supabase, aLegCallControlId, attempt, bLeg);
         await telnyx.hangup(bLeg);
         return { ok: false, detail: "caller_gone" };
       }
@@ -674,11 +705,18 @@ export function readReachOutcomeFromContext(
   ctx: Record<string, unknown> | null,
   attempt: number,
   expectedBLeg?: string
-): { status: "answered" | "no_answer"; bLeg: string } | null {
+): { status: "answered" | "no_answer" | "caller_gone"; bLeg: string } | null {
   const reach = (ctx?.reach ?? null) as Record<string, unknown> | null;
   if (!reach) return null;
   if (typeof reach.attempt !== "number" || reach.attempt !== attempt) return null;
-  const status = reach.status === "answered" ? "answered" : reach.status === "no_answer" ? "no_answer" : null;
+  const status =
+    reach.status === "answered"
+      ? "answered"
+      : reach.status === "no_answer"
+        ? "no_answer"
+        : reach.status === "caller_gone"
+          ? "caller_gone"
+          : null;
   if (!status) return null;
   const stampedBLeg = typeof reach.b_leg === "string" ? reach.b_leg : "";
   // Same-attempt stamp from a different B leg is a concurrent ladder's
@@ -694,7 +732,7 @@ export async function readReachOutcome(
   aLegCallControlId: string,
   attempt: number,
   expectedBLeg?: string
-): Promise<{ status: "answered" | "no_answer"; bLeg: string } | null> {
+): Promise<{ status: "answered" | "no_answer" | "caller_gone"; bLeg: string } | null> {
   return readReachOutcomeFromContext(
     await readALegSessionContext(supabase, aLegCallControlId),
     attempt,
@@ -722,7 +760,10 @@ export async function pollReachOutcome(
     signal?: AbortSignal;
     graceMs?: number;
   } = {}
-): Promise<{ status: "answered" | "no_answer" | "aborted" | "lead_voicemail"; bLeg: string }> {
+): Promise<{
+  status: "answered" | "no_answer" | "aborted" | "lead_voicemail" | "caller_gone";
+  bLeg: string;
+}> {
   const pollMs = opts.pollMs ?? 1000;
   const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const graceMs = opts.graceMs ?? REACH_OUTCOME_GRACE_MS;

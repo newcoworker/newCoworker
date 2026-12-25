@@ -28,7 +28,7 @@ export const TRANSFER_MAX_ATTEMPTS_PER_CALL = 2;
 
 export const TRANSFER_REFUSED_DETAIL: Record<TransferGateDenyReason, string> = {
   in_flight:
-    "already ringing the team; stay with the caller, you will get exactly one result",
+    "already ringing the team; stay with the caller, keep them engaged, and do not call this tool again until you are told nobody answered",
   cooldown:
     "the team was just rung and nobody answered; do not call this tool again on this call. Close out honestly: the team was texted the heads-up and someone will call back",
   max_attempts:

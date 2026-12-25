@@ -52,7 +52,13 @@ import {
   buildHandoffContext,
   stampReachDialer,
   buildPreCallBrief,
+  canClaimArmedExpectedTransfer,
+  expectedTransferAlertTextFromRunContext,
+  expectedTransferArmingRunBounds,
+  expectedTransferArmingRunLookup,
+  expectedTransferCueFromRunContext,
   encodeHandoffClientState,
+  isPartnerLiveTransferContext,
   planAiFirstAccept,
   type HandoffContext
 } from "../_shared/voice_handoff.ts";
@@ -583,41 +589,215 @@ serve(async (req: Request) => {
    * indexed read, and best-effort by contract: an uninformed AI still beats a
    * dropped seller, so any failure returns the context unchanged.
    */
-  const withPreCallBrief = async (ctx: HandoffContext): Promise<HandoffContext> => {
+  // `claimCtx` is the PRE-FILTER context (before roster availability
+  // stripped unavailable teammates / rewrote summary recipients). It
+  // is used ONLY for the armed-window claim predicate: a flow whose
+  // sole link to the window is a human who is currently off must
+  // still claim its announcement. Routing, ringing, and the persisted
+  // session all keep the filtered `ctx`.
+  const withPreCallBrief = async (
+    ctx: HandoffContext,
+    claimCtx: HandoffContext = ctx
+  ): Promise<HandoffContext> => {
     const ai = ctx.ai_takeover;
-    const needle = (ai?.brief_sms_contains ?? "").trim().toLowerCase();
-    if (!ai || !needle) return ctx;
+    if (!ai) return ctx;
+    const needle = (ai.brief_sms_contains ?? "").trim().toLowerCase();
+    const cutoffIso = new Date(
+      Date.now() - AI_FIRST_BRIEF_LOOKBACK_MINUTES * 60_000
+    ).toISOString();
     try {
-      const cutoffIso = new Date(
-        Date.now() - AI_FIRST_BRIEF_LOOKBACK_MINUTES * 60_000
-      ).toISOString();
-      const { data, error } = await supabase
-        .from("sms_inbound_jobs")
-        .select("payload")
+      // Existing path first: the takeover's own brief needle against the
+      // newest matching inbound text.
+      if (needle) {
+        const { data, error } = await supabase
+          .from("sms_inbound_jobs")
+          .select("payload")
+          .eq("business_id", businessId)
+          .gte("created_at", cutoffIso)
+          // A text the tenant deleted must not come back as something the AI
+          // "already knows" and asserts to a live customer, so the same
+          // soft-delete stamp every other inbound reader honors is honored here.
+          .is("deleted_at", null)
+          .order("created_at", { ascending: false })
+          .limit(50);
+        if (error) {
+          console.error("ai-first: pre-call brief read failed", error);
+        } else {
+          for (const row of (data ?? []) as Array<{ payload?: Record<string, unknown> }>) {
+            const env = (row.payload ?? {}) as { data?: { payload?: Record<string, unknown> } };
+            const text = inboundSmsBody(env?.data?.payload ?? {});
+            if (!text || !text.toLowerCase().includes(needle)) continue;
+            const note = buildPreCallBrief(text);
+            if (!note) continue;
+            return { ...ctx, ai_takeover: { ...ai, context_note: note } };
+          }
+          console.warn("ai-first: no matching alert text for the pre-call brief", {
+            businessId,
+            needle
+          });
+        }
+      }
+      // An authored context note already briefs the AI; never overwrite it
+      // with an expected-transfer announcement.
+      if ((ai.context_note ?? "").trim()) return ctx;
+      // Expected-transfer fallback: a separate SMS cue flow replied to the
+      // partner and armed voice_expected_transfers, but this call matched
+      // a fromE164 voice flow first, so the armed window (and the partner
+      // announcement behind it) never reached the AI or the owner alert.
+      // Carry the announcement into the brief and consume the window so a
+      // later unrelated call cannot claim it. The direct-transfer claim
+      // below stays for calls matching no voice flow at all.
+      //
+      // The matched flow is often an ORDINARY answerFirst intake (no
+      // partner stamp, reach ladder, or brief needle), so eligibility
+      // cannot be decided from the context alone: the window row has no
+      // caller binding. Read the window and its arming run first, then
+      // canClaimArmedExpectedTransfer decides: partner-eligible contexts
+      // claim outright, ordinary matched flows only when the window
+      // binds to this call (caller sent the cue SMS, or the window's
+      // bridge target is one of this flow's humans). An unrelated flow
+      // returns the context untouched and leaves the one-shot window
+      // armed for the expected partner call.
+      const nowIso = new Date().toISOString();
+      const { data: windowRow, error: windowErr } = await supabase
+        .from("voice_expected_transfers")
+        .select("armed_by_flow_id, armed_by_run_id, armed_at, expires_at, to_e164")
         .eq("business_id", businessId)
-        .gte("created_at", cutoffIso)
-        // A text the tenant deleted must not come back as something the AI
-        // "already knows" and asserts to a live customer, so the same
-        // soft-delete stamp every other inbound reader honors is honored here.
-        .is("deleted_at", null)
-        .order("created_at", { ascending: false })
-        .limit(50);
-      if (error) {
-        console.error("ai-first: pre-call brief read failed", error);
+        .is("consumed_at", null)
+        .gt("expires_at", nowIso)
+        // business_id is the PK so at most one row can match today, but
+        // order+limit keeps maybeSingle from erroring if that ever changes,
+        // and expires_at identifies the selected window generation below.
+        .order("expires_at", { ascending: true })
+        .limit(1)
+        .maybeSingle();
+      if (windowErr) {
+        console.error("ai-first: expected-transfer brief read failed", windowErr);
         return ctx;
       }
-      for (const row of (data ?? []) as Array<{ payload?: Record<string, unknown> }>) {
-        const env = (row.payload ?? {}) as { data?: { payload?: Record<string, unknown> } };
-        const text = inboundSmsBody(env?.data?.payload ?? {});
-        if (!text || !text.toLowerCase().includes(needle)) continue;
-        const note = buildPreCallBrief(text);
-        if (!note) continue;
-        return { ...ctx, ai_takeover: { ...ai, context_note: note } };
+      if (!windowRow) return ctx;
+      let alertText = "";
+      let cueFromE164 = "";
+      // Load the arming run exactly when the window names it
+      // (armed_by_run_id): "newest run of the flow before the arm
+      // instant" picks the wrong run when a delayed older run armed
+      // while a newer run exists. The bounded guess remains only for
+      // a pruned run (FK set the id null, armed_at still stamped),
+      // bounded on armed_at, never updated_at: releasing a failed
+      // direct transfer re-opens the window and advances updated_at,
+      // which would move the bound past post-arm runs. A window armed
+      // before those columns existed reads no run at all; the SMS
+      // fallback below supplies the announcement and the claim binds
+      // on the bridge target.
+      const runLookup = expectedTransferArmingRunLookup(
+        windowRow as {
+          armed_by_flow_id?: unknown;
+          armed_by_run_id?: unknown;
+          armed_at?: unknown;
+        }
+      );
+      if (runLookup.kind !== "none") {
+        let runQuery = supabase
+          .from("ai_flow_runs")
+          .select("context")
+          .eq("business_id", businessId);
+        if (runLookup.kind === "exact") {
+          runQuery = runQuery.eq("id", runLookup.runId);
+        } else {
+          // Bound to the window's own horizon, NOT the 30-minute
+          // needle lookback: arm windows last up to 120 minutes, so
+          // late in a long window the arming run is far older than
+          // cutoffIso, and the newest run of the flow may be a
+          // different cue entirely.
+          const runBounds = expectedTransferArmingRunBounds(
+            windowRow as { expires_at?: unknown; armed_at?: unknown },
+            Date.now()
+          );
+          runQuery = runQuery
+            .eq("flow_id", runLookup.flowId)
+            .gte("created_at", runBounds.sinceIso)
+            .lte("created_at", runBounds.untilIso)
+            .order("created_at", { ascending: false });
+        }
+        const { data: runRow, error: runErr } = await runQuery.limit(1).maybeSingle();
+        if (runErr) {
+          console.error("ai-first: expected-transfer run read failed", runErr);
+        } else {
+          const runContext = (runRow as { context?: unknown } | null)?.context;
+          alertText = expectedTransferAlertTextFromRunContext(runContext);
+          cueFromE164 = expectedTransferCueFromRunContext(runContext);
+        }
       }
-      console.warn("ai-first: no matching alert text for the pre-call brief", {
-        businessId,
-        needle
-      });
+      // Eligibility before anything is earned: no brief, no partner
+      // stamp, and above all no consume for a call the window does not
+      // bind to. The announcement text read above stays internal until
+      // this passes, and the SMS fallback below never runs for a
+      // non-claimant.
+      const windowToE164 = (windowRow as { to_e164?: unknown } | null)?.to_e164;
+      if (
+        !canClaimArmedExpectedTransfer(claimCtx, {
+          callerE164: fromE164Informational,
+          cueFromE164,
+          windowToE164: typeof windowToE164 === "string" ? windowToE164 : null
+        })
+      ) {
+        return ctx;
+      }
+      if (!alertText) {
+        // The arming run carries no trigger text (or no flow id): the
+        // newest inbound text in the lookback is the announcement the
+        // armed window was created from.
+        const { data, error } = await supabase
+          .from("sms_inbound_jobs")
+          .select("payload")
+          .eq("business_id", businessId)
+          .gte("created_at", cutoffIso)
+          .is("deleted_at", null)
+          .order("created_at", { ascending: false })
+          .limit(50);
+        if (error) {
+          console.error("ai-first: expected-transfer sms read failed", error);
+          return ctx;
+        }
+        for (const row of (data ?? []) as Array<{ payload?: Record<string, unknown> }>) {
+          const env = (row.payload ?? {}) as { data?: { payload?: Record<string, unknown> } };
+          const text = inboundSmsBody(env?.data?.payload ?? {});
+          if (text.trim()) {
+            alertText = text;
+            break;
+          }
+        }
+      }
+      const note = buildPreCallBrief(alertText);
+      // An armed window matched this call even when no announcement text
+      // was found: it is still a partner live transfer, so stamp the
+      // signal (planAiFirstAccept then skips the default press-1 wait).
+      // The window stays unconsumed, as before, when no brief was earned.
+      if (!note) {
+        return { ...ctx, ai_takeover: { ...ai, partner_live_transfer: true } };
+      }
+      // Consume conditionally, scoped to the SELECTED window: business_id
+      // is the PK, and matching its expires_at means a window re-armed
+      // (new expiry) between the read and this update is never consumed
+      // by this call. A lost stamp does not drop the brief already earned.
+      const selectedExpiresAt = (windowRow as { expires_at?: unknown } | null)?.expires_at;
+      let consume = supabase
+        .from("voice_expected_transfers")
+        .update({ consumed_at: nowIso, consumed_call_control_id: callControlId })
+        .eq("business_id", businessId)
+        .is("consumed_at", null)
+        .gt("expires_at", nowIso);
+      if (typeof selectedExpiresAt === "string" && selectedExpiresAt) {
+        consume = consume.eq("expires_at", selectedExpiresAt);
+      }
+      const { error: consumeErr } = await consume;
+      if (consumeErr) {
+        console.error("ai-first: expected-transfer consume failed", consumeErr);
+      }
+      return {
+        ...ctx,
+        ai_takeover: { ...ai, context_note: note, partner_live_transfer: true }
+      };
     } catch (e) {
       console.error("ai-first: pre-call brief lookup threw", e);
     }
@@ -791,7 +971,9 @@ serve(async (req: Request) => {
     // afterwards rather than letting the partner give the lead away).
     const accept = gated
       ? { digits: [] as Array<{ digit: string; after_seconds: number }>, mediaStartSeconds: 0 }
-      : planAiFirstAccept(ai);
+      : planAiFirstAccept(ai, {
+          partnerLiveTransfer: isPartnerLiveTransferContext(ctx)
+        });
     let acceptSent = false;
     for (const press of accept.digits) {
       if (press.after_seconds > 0) await sleepMs(press.after_seconds * 1000);
@@ -900,9 +1082,11 @@ serve(async (req: Request) => {
       event: "voice_ai_first_started",
       message: gated
         ? `AI answered the call from ${fromE164Informational} itself and is listening for the prompt to press ${ai.ivr_gate?.digit}`
-        : `AI answered the call from ${fromE164Informational} itself, pressed ${accept.digits
-            .map((d) => d.digit)
-            .join("")}, and is handling the conversation`,
+        : accept.digits.length > 0
+          ? `AI answered the call from ${fromE164Informational} itself, pressed ${accept.digits
+              .map((d) => d.digit)
+              .join("")}, and is handling the conversation`
+          : `AI answered the call from ${fromE164Informational} itself and is handling the conversation`,
       payload: {
         call_control_id: callControlId,
         from: fromE164Informational,
@@ -920,7 +1104,10 @@ serve(async (req: Request) => {
    * failed) so the caller falls through to the next routing source / the normal
    * AI path.
    */
-  const runHandoffChain = async (ctx: HandoffContext): Promise<Response | null> => {
+  const runHandoffChain = async (
+    ctx: HandoffContext,
+    claimCtx: HandoffContext = ctx
+  ): Promise<Response | null> => {
     const aiFirst = ctx.ai_takeover?.answer_first === true;
     const first = ctx.steps[0];
     if (!first && !aiFirst) {
@@ -943,7 +1130,7 @@ serve(async (req: Request) => {
     // the call and the batch worker has not run a single step yet. An AI-first
     // chain whose humans are all unavailable still starts: the AI answers, and
     // a later fallback hangs up instead of ringing someone on time off.
-    const briefed = aiFirst ? await withPreCallBrief(ctx) : ctx;
+    const briefed = aiFirst ? await withPreCallBrief(ctx, claimCtx) : ctx;
     // Persist the session FIRST, the chain can only advance (call.bridged /
     // call.hangup → telnyx-voice-call-end) if a session row keyed by this A-leg
     // call_control_id exists. If the write fails, fall through rather than ringing
@@ -1211,7 +1398,9 @@ serve(async (req: Request) => {
           flow_id: flowRow.id,
           kind: "handoff"
         });
-        const handled = await runHandoffChain(ctx);
+        // Claim identity is the authored (pre-filter) context; the
+        // filtered ctx still drives routing and the session.
+        const handled = await runHandoffChain(ctx, plan.context);
         if (handled) return handled;
         // Could not start (no steps / session write), fall through to legacy.
       }
@@ -1257,7 +1446,7 @@ serve(async (req: Request) => {
           }
         });
       }
-      const handled = await runHandoffChain(ctx);
+      const handled = await runHandoffChain(ctx, built);
       if (handled) return handled;
     }
   }

@@ -9,6 +9,7 @@ import {
   buildHandoffContext,
   buildPreCallBrief,
   DEFAULT_ACCEPT_WAIT_SECONDS,
+  isPartnerLiveTransferContext,
   planAiFirstAccept,
   type HandoffAiTakeover
 } from "../supabase/functions/_shared/voice_handoff";
@@ -154,6 +155,75 @@ describe("planAiFirstAccept", () => {
     expect(planAiFirstAccept(takeover({ accept_digits: [] })).digits).toEqual([
       ...AI_FIRST_DEFAULT_ACCEPT
     ]);
+  });
+
+  it("partner live transfer with no authored digits presses nothing and speaks at once", () => {
+    // The customer is already connected; the default 3s wait + press 1 + 2s
+    // media pause was dead air callers hung up in.
+    const plan = planAiFirstAccept(takeover({ answer_first: true }), {
+      partnerLiveTransfer: true
+    });
+    expect(plan.digits).toEqual([]);
+    expect(plan.mediaStartSeconds).toBe(0);
+  });
+
+  it("partner live transfer still honors an authored media pause", () => {
+    const plan = planAiFirstAccept(takeover({ media_start_seconds: 2 }), {
+      partnerLiveTransfer: true
+    });
+    expect(plan.digits).toEqual([]);
+    expect(plan.mediaStartSeconds).toBe(2);
+  });
+
+  it("explicit acceptDigits win on a partner live transfer", () => {
+    const plan = planAiFirstAccept(
+      takeover({ accept_digits: [{ digit: "1", after_seconds: 3 }], media_start_seconds: 2 }),
+      { partnerLiveTransfer: true }
+    );
+    expect(plan.digits).toEqual([{ digit: "1", after_seconds: 3 }]);
+    expect(plan.mediaStartSeconds).toBe(2);
+    // Even malformed authored digits keep the default-press fallback: the
+    // author asked for a press, so never silently drop acceptance.
+    expect(
+      planAiFirstAccept(takeover({ accept_digits: [{ digit: "x" }] }), {
+        partnerLiveTransfer: true
+      }).digits
+    ).toEqual([...AI_FIRST_DEFAULT_ACCEPT]);
+  });
+
+  it("ordinary AI-first inbound keeps the default press-1 sequence", () => {
+    for (const opts of [undefined, { partnerLiveTransfer: false }]) {
+      const plan = planAiFirstAccept(takeover({ answer_first: true }), opts);
+      expect(plan.digits).toEqual([{ digit: "1", after_seconds: 3 }]);
+      expect(plan.mediaStartSeconds).toBe(AI_FIRST_DEFAULT_MEDIA_SECONDS);
+    }
+  });
+});
+
+describe("isPartnerLiveTransferContext", () => {
+  const ctx = (ai: Partial<HandoffAiTakeover>, reach?: { targets: Array<{ name: string; e164: string }> }) => ({
+    ai_takeover: takeover(ai),
+    ...(reach ? { reach_targets: reach } : {})
+  });
+
+  it("recognizes each partner signal and rejects ordinary AI-first", () => {
+    expect(isPartnerLiveTransferContext(ctx({ partner_live_transfer: true }))).toBe(true);
+    expect(
+      isPartnerLiveTransferContext(ctx({}, { targets: [{ name: "Sam", e164: "+16025550122" }] }))
+    ).toBe(true);
+    expect(isPartnerLiveTransferContext(ctx({ brief_sms_contains: "Partner Referral" }))).toBe(true);
+    // A bare context_note is not a partner signal: an authored model note
+    // uses the same field, so it must not skip the default press-1 wait.
+    expect(isPartnerLiveTransferContext(ctx({ context_note: "brief" }))).toBe(false);
+    expect(
+      isPartnerLiveTransferContext(ctx({ answer_first: true, context_note: "ask about roof" }))
+    ).toBe(false);
+    // Ordinary AI-first inbound: answerFirst alone is not a partner signal.
+    expect(isPartnerLiveTransferContext(ctx({ answer_first: true }))).toBe(false);
+    expect(isPartnerLiveTransferContext(ctx({}, { targets: [] }))).toBe(false);
+    expect(isPartnerLiveTransferContext({ ai_takeover: null })).toBe(false);
+    expect(isPartnerLiveTransferContext(null)).toBe(false);
+    expect(isPartnerLiveTransferContext(undefined)).toBe(false);
   });
 });
 
@@ -323,6 +393,23 @@ describe("buildHandoffContext: AI-first takeover fields", () => {
       });
       expect(Object.keys(other.ai_takeover ?? {})).not.toContain("accept_sent");
     }
+  });
+
+  it("carries the partner_live_transfer stamp only when literally true", () => {
+    const base = {
+      toE164: "+1",
+      steps: [{ to_e164: "+16025245719", ring_secs: 20 }]
+    };
+    const stamped = buildHandoffContext({
+      ...base,
+      aiTakeover: { notify_e164: "+16025550122", partner_live_transfer: true }
+    });
+    expect(stamped.ai_takeover?.partner_live_transfer).toBe(true);
+    const unstamped = buildHandoffContext({
+      ...base,
+      aiTakeover: { notify_e164: "+16025550122", partner_live_transfer: "yes" }
+    });
+    expect(Object.keys(unstamped.ai_takeover ?? {})).not.toContain("partner_live_transfer");
   });
 
   it("drops null and non-string-digit entries from a JSONB accept sequence", () => {

@@ -12,7 +12,7 @@
  *   3. test-mode simulation (no window row is ever written by a test run);
  * plus the migration's RLS/claim contract.
  */
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
@@ -244,6 +244,40 @@ describe("voice_expected_transfers migration (contract)", () => {
     expect(migration).toMatch(/consumed_at timestamptz/);
     expect(migration).toMatch(/consumed_call_control_id text/);
   });
+
+  it("armed-run migration adds the exact run binding, additive and idempotent", () => {
+    const name = readdirSync(join(repoRoot, "supabase/migrations")).find((f) =>
+      f.endsWith("_voice_expected_transfers_armed_run.sql")
+    );
+    expect(name).toBeTruthy();
+    const sql = readFileSync(join(repoRoot, "supabase/migrations", name as string), "utf8");
+    // Exact arming run: FK to the run row, pruned runs set it null
+    // (the window itself must survive), armed_at never moves on
+    // release the way updated_at does.
+    expect(sql).toMatch(
+      /add column if not exists armed_by_run_id uuid\s+references public\.ai_flow_runs\(id\) on delete set null/
+    );
+    expect(sql).toMatch(/add column if not exists armed_at timestamptz/);
+    // Columns on an existing service-role table: grants marker, and
+    // no new client policy surface.
+    expect(sql).toContain("-- grants: none (voice_expected_transfers)");
+    expect(sql).not.toMatch(/create policy/);
+  });
+
+  it("arm step stamps the exact run id and arm instant on the upsert", () => {
+    const worker = readFileSync(
+      join(repoRoot, "supabase/functions/ai-flow-worker/index.ts"),
+      "utf8"
+    );
+    const armAt = worker.indexOf("async function armVoiceTransferStep");
+    expect(armAt).toBeGreaterThan(-1);
+    const arm = worker.slice(armAt, worker.indexOf("async function voiceBriefStep", armAt));
+    // run.id is the claimed ai_flow_runs row id, so the brief can load
+    // this exact run instead of guessing the newest run of the flow.
+    expect(arm).toContain("armed_by_run_id: run.id");
+    expect(arm).toContain("armed_at: new Date(armedAtMs).toISOString()");
+    expect(arm).toContain("armed_by_flow_id: run.flow_id");
+  });
 });
 
 describe("telnyx-voice-inbound expected-transfer claim (contract)", () => {
@@ -258,11 +292,17 @@ describe("telnyx-voice-inbound expected-transfer claim (contract)", () => {
     expect(handler).toMatch(
       /from\("voice_expected_transfers"\)\s*\.update\(\{ consumed_at: [\s\S]*?\.is\("consumed_at", null\)\s*\.gt\("expires_at", [\s\S]*?\.select\("to_e164, whisper"\)/
     );
-    // Runs AFTER the per-caller routing sources (exact matches win) and
-    // logs + telemetry when it fires.
-    expect(handler.indexOf('from("voice_caller_transfer_rules")')).toBeLessThan(
-      handler.indexOf('from("voice_expected_transfers")')
+    // The ROUTING claim runs AFTER the per-caller routing sources (exact
+    // matches win) and logs + telemetry when it fires. Anchor on the claim
+    // update itself, not the first voice_expected_transfers mention: the
+    // pre-call brief helper (withPreCallBrief) legitimately reads/consumes
+    // the armed window earlier for AI-first calls that already matched a
+    // voice flow, which is a separate path from this routing claim.
+    const claimAt = handler.indexOf(
+      '.update({ consumed_at: new Date().toISOString(), consumed_call_control_id: callControlId })'
     );
+    expect(claimAt).toBeGreaterThan(-1);
+    expect(handler.indexOf('from("voice_caller_transfer_rules")')).toBeLessThan(claimAt);
     expect(handler).toContain("voice_expected_transfer_matched");
   });
 

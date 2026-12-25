@@ -2457,7 +2457,12 @@ async function bootGeminiCall(args: {
             // retrying the tool on this call. Not a live-lead failure, so
             // the bridge must not arm transferFailedLiveLead (Bugbot
             // c7AYyIz).
-            return { ok: false, detail: LEAD_VOICEMAIL_DETAIL, skipLiveLead: true };
+            return {
+              ok: false,
+              detail: LEAD_VOICEMAIL_DETAIL,
+              skipLiveLead: true,
+              speakableDetail: true
+            };
           }
           if (result.detail === "lead_not_live") {
             // The gate refused before any dial: the line is not confirmed
@@ -2465,7 +2470,12 @@ async function bootGeminiCall(args: {
             // may retry when a person answers. Not a live-lead failure,
             // so the bridge must not arm transferFailedLiveLead (Bugbot
             // c7AYyIz).
-            return { ok: false, detail: LEAD_NOT_LIVE_DETAIL, skipLiveLead: true };
+            return {
+              ok: false,
+              detail: LEAD_NOT_LIVE_DETAIL,
+              skipLiveLead: true,
+              speakableDetail: true
+            };
           }
           // A genuine failure with the lead still on the line: the bridge
           // stamps it via onTransferFailedLive when it arms the live-lead
@@ -2480,8 +2490,9 @@ async function bootGeminiCall(args: {
             return {
               ok: false,
               detail: forwardIntake
-              ? inboundForwardFailedDetail("dials_refused", forwardAgent, forwardCanBook)
-              : transferFailedDetail("dials_refused")
+                ? inboundForwardFailedDetail("dials_refused", forwardAgent, forwardCanBook)
+                : transferFailedDetail("dials_refused"),
+              speakableDetail: true
             };
           }
           // The honest failure the persona's script depends on: the
@@ -2494,7 +2505,8 @@ async function bootGeminiCall(args: {
             ok: false,
             detail: forwardIntake
               ? inboundForwardFailedDetail("nobody_answered", forwardAgent, forwardCanBook)
-              : transferFailedDetail("nobody_answered")
+              : transferFailedDetail("nobody_answered"),
+            speakableDetail: true
           };
         }
         console.log("voice-bridge: reach ladder bridged", {
@@ -3622,7 +3634,8 @@ function main(): void {
             voicemailCutShort: false,
             voicemailClaimed: false,
             voicemailBeepDetected: false,
-            transferFailed: false
+            transferFailed: false,
+            transferBridged: false
           };
           let liveLink: FlowRunLink | null = null;
           if (intake) {
@@ -3676,7 +3689,18 @@ function main(): void {
           // set on successful bridge init). If Gemini never started (init
           // failure / disabled / no key) we must NOT text the owner a phantom
           // "lead" with no captured fields and no transcript.
-          if (intake && intakeNotifyE164 && geminiGetLead) {
+          // A bridged inbound warm transfer is not a missed handoff: the
+          // teammate is talking to the caller, so the missed-handoff
+          // summary must not send on AI detach (Dec 21 2026). Captured
+          // fields were already persisted on the session above. Outbound
+          // summaries keep their existing shape.
+          const bridgedInbound = callDirection === "inbound" && alertCtx.transferBridged;
+          if (bridgedInbound) {
+            console.log("voice-bridge: intake SMS skipped (transfer bridged)", {
+              callControlId
+            });
+          }
+          if (intake && intakeNotifyE164 && geminiGetLead && !bridgedInbound) {
             // Direction decides what the remote number means. Inbound: the ANI
             // is the transfer partner's line, "Transferred via" only. Outbound:
             // the platform dialed the LEAD, so that number goes on the Lead

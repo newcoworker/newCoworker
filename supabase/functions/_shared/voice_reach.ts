@@ -158,7 +158,13 @@ export function clampReachRingSeconds(value: unknown): number {
 /** What a reach attempt's outcome looks like on the caller's session row. */
 export type ReachOutcomeStamp = {
   attempt: number;
-  status: "answered" | "no_answer";
+  /**
+   * "caller_gone": the CALLER hung up mid-ring and the bridge cancelled
+   * the B leg. Stamped by the bridge (not a webhook) before it hangs the
+   * B leg up, so the cancelled leg's hangup webhook cannot rewrite a
+   * caller hangup as a teammate "no_answer" (Dec 23 2026).
+   */
+  status: "answered" | "no_answer" | "caller_gone";
   b_leg: string;
 };
 
@@ -187,7 +193,7 @@ export type ReachOutcomeStamp = {
  */
 export function reachOutcomeShouldApply(
   prior: { attempt?: unknown; status?: unknown } | null | undefined,
-  incoming: { attempt: number; status: "answered" | "no_answer" }
+  incoming: { attempt: number; status: "answered" | "no_answer" | "caller_gone" }
 ): boolean {
   if (!prior) return true;
   const priorAttempt = typeof prior.attempt === "number" ? prior.attempt : -1;
@@ -196,5 +202,12 @@ export function reachOutcomeShouldApply(
   // land AFTER the next teammate has answered.
   if (priorAttempt > incoming.attempt) return false;
   if (priorAttempt < incoming.attempt) return true;
-  return !(prior.status === "answered" && incoming.status === "no_answer");
+  // Same attempt: an answer is never downgraded (not by the teammate's
+  // later hangup, not by a caller-gone stamp racing the bridge), and a
+  // caller_gone stamp is never rewritten as a teammate no_answer by the
+  // cancelled B leg's hangup webhook. A caller_gone stamp MAY overwrite a
+  // no_answer that landed first: the caller leaving is why that leg ended.
+  if (prior.status === "answered") return incoming.status === "answered";
+  if (prior.status === "caller_gone") return incoming.status !== "no_answer";
+  return true;
 }

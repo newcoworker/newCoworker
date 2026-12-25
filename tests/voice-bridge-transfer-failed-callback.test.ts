@@ -52,7 +52,12 @@ describe("onTransferFailedLive fires where the live-lead flag is armed", () => {
     // so a throw flows into the same block as an ok:false return.
     const handlerAt = bridge.indexOf('if (name === "transfer_to_owner" && opts.transfer)');
     expect(handlerAt).toBeGreaterThan(-1);
-    const handler = bridge.slice(handlerAt, handlerAt + 3000);
+    // Structural bound, not a char count: the handler block runs until the
+    // live-lead arming check that consumes its result. A fixed slice broke
+    // when the non-blocking partner-transfer path lengthened the handler.
+    const armAt = bridge.indexOf("transferFailedLiveLead = true;", handlerAt);
+    expect(armAt).toBeGreaterThan(handlerAt);
+    const handler = bridge.slice(handlerAt, armAt);
     expect(handler).toContain('console.error("gemini-bridge: transfer execute threw"');
     expect(handler).toContain("ok: false");
     const block = armingBlock();

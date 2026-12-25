@@ -114,6 +114,47 @@ describe("compileVoiceFlow: reach_targets", () => {
     });
   });
 
+  it("stamps partner_live_transfer from reachTeammate even with no resolved targets", () => {
+    // The stamp is what lets planAiFirstAccept skip the default press-1
+    // wait; it must survive the ladder resolving/filtering to nothing.
+    const empty = compileVoiceFlow(
+      def([
+        { id: "r", type: "ring_handoff", toE164: TEAM_A },
+        { ...intakeStep, reachResolved: [] }
+      ]),
+      TO
+    );
+    if (empty?.kind !== "handoff") throw new Error("expected handoff");
+    expect(empty.context.ai_takeover?.partner_live_transfer).toBe(true);
+
+    const briefed = compileVoiceFlow(
+      def([
+        { id: "r", type: "ring_handoff", toE164: TEAM_A },
+        {
+          id: "ai",
+          type: "voice_ai_intake",
+          notifyE164: OWNER,
+          answerFirst: true,
+          briefFromSmsContaining: "Partner Referral"
+        }
+      ]),
+      TO
+    );
+    if (briefed?.kind !== "handoff") throw new Error("expected handoff");
+    expect(briefed.context.ai_takeover?.partner_live_transfer).toBe(true);
+
+    // Ordinary AI-first inbound carries no partner stamp.
+    const ordinary = compileVoiceFlow(
+      def([
+        { id: "r", type: "ring_handoff", toE164: TEAM_A },
+        { id: "ai", type: "voice_ai_intake", notifyE164: OWNER, answerFirst: true }
+      ]),
+      TO
+    );
+    if (ordinary?.kind !== "handoff") throw new Error("expected handoff");
+    expect(ordinary.context.ai_takeover).not.toHaveProperty("partner_live_transfer");
+  });
+
   it("leaves reach_targets off without answerFirst or without resolved targets", () => {
     const noFirst = compileVoiceFlow(
       def([
@@ -208,7 +249,7 @@ describe("telnyx-voice-inbound wiring", () => {
     const src = readFileSync("supabase/functions/telnyx-voice-inbound/index.ts", "utf8");
     const at = src.indexOf("filterHandoffContext(plan.context, availability)");
     const stamp = src.indexOf('stampReachDialer(filtered, String(payload["connection_id"] ?? ""), toE164)');
-    const run = src.indexOf("const handled = await runHandoffChain(ctx);");
+    const run = src.indexOf("const handled = await runHandoffChain(ctx, plan.context);");
     expect(at).toBeGreaterThan(-1);
     expect(stamp).toBeGreaterThan(at);
     expect(run).toBeGreaterThan(stamp);

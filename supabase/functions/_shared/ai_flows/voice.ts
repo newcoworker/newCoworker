@@ -107,6 +107,16 @@ export function compileVoiceFlow(
       ...(Array.isArray(intake.captureFields) ? { capture_fields: intake.captureFields } : {}),
       ...(alsoNotify ? { also_notify_e164: alsoNotify } : {}),
       ...(intake.answerFirst === true ? { answer_first: true } : {}),
+      // Partner live-transfer signal for planAiFirstAccept: a warm-forward
+      // reachTeammate ladder or a partner-alert brief means a live customer
+      // is connected when the AI answers, so with no authored acceptDigits
+      // it must speak immediately instead of running the default press-1
+      // wait. Stamped here (not inferred from reach_targets alone) so it
+      // survives the ladder being filtered out before the answer.
+      ...(intake.answerFirst === true &&
+      (intake.reachTeammate || intake.briefFromSmsContaining?.trim())
+        ? { partner_live_transfer: true }
+        : {}),
       ...(digits.length > 0 ? { accept_digits: digits } : {}),
       ...(typeof intake.mediaStartSeconds === "number"
         ? { media_start_seconds: intake.mediaStartSeconds }
