@@ -48,6 +48,7 @@ import {
   warmCallOfferBody
 } from "./warm_call.ts";
 import type {
+  AttachScreenshots,
   BrowseActionItem,
   BrowseAuth,
   CallWindow,
@@ -424,6 +425,10 @@ export type StepAction =
       extractLinks?: ExtractLink[];
       auth?: BrowseAuth;
       screenshot?: boolean;
+      /** Publish the shot under this name for attachScreenshots. Implies screenshot. */
+      screenshotName?: string;
+      /** Failure records a skip and the run continues. See FlowStep. */
+      continueOnFailure?: boolean;
       /** Backfill only: keep a value an earlier step already established. */
       fillOnlyEmpty?: boolean;
       /**
@@ -570,6 +575,13 @@ export type StepAction =
        */
       attachScreenshot?: boolean;
       /**
+       * Named screenshots to attach instead of only the latest (see
+       * AttachScreenshots). Presence implies attaching and wins over
+       * attachScreenshot. Carried on the no-recipient skip too, for the
+       * reminder phone fallback rewrite.
+       */
+      attachScreenshots?: AttachScreenshots;
+      /**
        * Set when a TEMPLATED recipient resolved to nothing usable (the lead
        * had no phone, or the self-number scrub cleared a bogus extraction).
        * The worker skips the send with an actions_taken note instead of
@@ -690,6 +702,8 @@ export type StepAction =
       subject: string;
       body: string;
       attachScreenshot: boolean;
+      /** Named screenshots to attach instead of only the latest. Wins over attachScreenshot. */
+      attachScreenshots?: AttachScreenshots;
       /**
        * Rendered `business-docs:<documentId>` ref to attach (Resend path
        * only). Absent when the template rendered blank, the send goes out
@@ -797,6 +811,8 @@ export type StepAction =
        * the business-owner fallback. Omitted unless the step asked for it.
        */
       attachScreenshot?: boolean;
+      /** Named screenshots to attach instead of only the latest. Wins over attachScreenshot. */
+      attachScreenshots?: AttachScreenshots;
     }
   // Arm the business's voice_expected_transfers window (see the FlowStep doc).
   // toRef passes through UNRESOLVED, the worker resolves the person's CURRENT
@@ -899,6 +915,10 @@ export type StepAction =
       offerWindow?: RouteOfferWindow;
       /** Attach the stored browse screenshot to each agent offer as MMS. */
       attachScreenshot: boolean;
+      /** Named screenshots per offer instead of only the latest. Wins over attachScreenshot. */
+      attachScreenshots?: AttachScreenshots;
+      /** Opt-in named screenshots for the keep-for-owner text only. Absent = text-only. */
+      ownerDirectAttachScreenshots?: AttachScreenshots;
       /** First to claim (ON when undefined; false disables the bare-"1" yank). */
       firstToClaim?: boolean;
       /** Keep-for-owner rule (see FlowStep): matched on first entry → no team
@@ -941,6 +961,10 @@ export type StepAction =
       /** Same-pass field extraction over the post-action page text, if any. */
       fields?: ExtractField[];
       screenshot: boolean;
+      /** Publish the shot under this name for attachScreenshots. Implies screenshot. */
+      screenshotName?: string;
+      /** Failure records a skip and the run continues. See FlowStep. */
+      continueOnFailure?: boolean;
       /**
        * Var name whose (phone) value the worker normalizes and persists the
        * final URL under, resolved AFTER any same-pass extraction, so a phone
@@ -1314,6 +1338,36 @@ export function emailExtractTransportOutcome(
 }
 
 /**
+ * A browser step (browse_extract / browse_action) failure. When the step
+ * opted in with continueOnFailure, the run records a skip and continues, so
+ * a portal login/layout failure cannot stop the lead text or team offer
+ * behind it (and a named screenshot it would have published is simply
+ * absent from the later attach). Otherwise the failure stands, including
+ * the retry path for transient faults. Diagnostic result fields the failed
+ * step attached (failure screenshot/source paths) ride along on the skip.
+ */
+export function browserStepFailureOutcome(
+  continueOnFailure: boolean,
+  error: string,
+  result?: Record<string, unknown>
+):
+  | { kind: "fail"; error: string; result?: Record<string, unknown> }
+  | {
+      kind: "ok";
+      skipped: true;
+      result: { skipped: "browser_failed"; error: string } & Record<string, unknown>;
+    } {
+  if (!continueOnFailure) {
+    return { kind: "fail", error, ...(result ? { result } : {}) };
+  }
+  return {
+    kind: "ok",
+    skipped: true,
+    result: { ...(result ?? {}), skipped: "browser_failed", error }
+  };
+}
+
+/**
  * Render one browse_action action list against run vars. Shared by the step's
  * main `actions` and its forEachLink `forEachSetupActions`.
  *
@@ -1433,7 +1487,10 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
             ? { extractLinks: step.extractLinks }
             : {}),
           auth: step.auth,
-          screenshot: step.screenshot,
+          screenshot:
+            step.screenshot === true || Boolean(step.screenshotName) ? true : step.screenshot,
+          ...(step.screenshotName ? { screenshotName: step.screenshotName } : {}),
+          ...(step.continueOnFailure === true ? { continueOnFailure: true } : {}),
           ...(step.fillOnlyEmpty === true ? { fillOnlyEmpty: true } : {}),
           ...(skipMarker !== undefined ? { skipWhenText: skipMarker } : {}),
           ...(continueMarker !== undefined ? { continueWhenText: continueMarker } : {}),
@@ -1582,8 +1639,12 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
       // One flag for every real send. The no-recipient skip below
       // carries it too: the reminder phone fallback may rewrite that
       // skip into a send, which must attach exactly like a normal one.
-      const shot =
-        step.attachScreenshot === true ? { attachScreenshot: true as const } : {};
+      const shot = {
+        ...(step.attachScreenshot === true ? { attachScreenshot: true as const } : {}),
+        ...(step.attachScreenshots !== undefined
+          ? { attachScreenshots: step.attachScreenshots }
+          : {})
+      };
       let quiet: SendSmsQuietPlan | undefined;
       if (step.quietHours) {
         const q = step.quietHours;
@@ -2112,6 +2173,9 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
               subject,
               body,
               attachScreenshot: step.attachScreenshot === true,
+              ...(step.attachScreenshots !== undefined
+                ? { attachScreenshots: step.attachScreenshots }
+                : {}),
               skipReason: "no_recipient_email"
             }
           };
@@ -2151,6 +2215,9 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
           subject,
           body,
           attachScreenshot: step.attachScreenshot === true,
+          ...(step.attachScreenshots !== undefined
+            ? { attachScreenshots: step.attachScreenshots }
+            : {}),
           ...(attachDocumentRef ? { attachDocumentRef } : {}),
           ...(replyToEmailLogId ? { replyToEmailLogId } : {}),
           ...(step.replyAll === false ? { replyAll: false } : {}),
@@ -2321,7 +2388,10 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
           ...(name ? { name } : {}),
           ...(step.unownedFallback ? { unownedFallback: step.unownedFallback } : {}),
           ...(teamTag ? { teamTag } : {}),
-          ...(step.attachScreenshot === true ? { attachScreenshot: true as const } : {})
+          ...(step.attachScreenshot === true ? { attachScreenshot: true as const } : {}),
+          ...(step.attachScreenshots !== undefined
+            ? { attachScreenshots: step.attachScreenshots }
+            : {})
         }
       };
     }
@@ -2421,6 +2491,9 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
           ...(routeTeamTag ? { teamTag: routeTeamTag } : {}),
           ...(step.offerWindow ? { offerWindow: step.offerWindow } : {}),
           attachScreenshot: step.attachScreenshot === true,
+          ...(step.attachScreenshots !== undefined
+            ? { attachScreenshots: step.attachScreenshots }
+            : {}),
           // Only an explicit opt-out is carried; undefined means ON.
           ...(step.firstToClaim === false ? { firstToClaim: false } : {}),
           ...(step.preferContactOwner === true ? { preferContactOwner: true } : {}),
@@ -2433,7 +2506,10 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
             ? {
                 ownerDirectWhen: step.ownerDirectWhen,
                 ownerDirectTemplate: step.ownerDirectTemplate!.trim(),
-                ...(step.ownerDirectNudges === true ? { ownerDirectNudges: true } : {})
+                ...(step.ownerDirectNudges === true ? { ownerDirectNudges: true } : {}),
+                ...(step.ownerDirectAttachScreenshots !== undefined
+                  ? { ownerDirectAttachScreenshots: step.ownerDirectAttachScreenshots }
+                  : {})
               }
             : {})
         }
@@ -2511,7 +2587,9 @@ export function planStep(step: FlowStep, scope: StepScope): StepPlan {
           auth: step.auth,
           actions,
           ...(step.fields && step.fields.length > 0 ? { fields: step.fields } : {}),
-          screenshot: step.screenshot === true,
+          screenshot: step.screenshot === true || Boolean(step.screenshotName),
+          ...(step.screenshotName ? { screenshotName: step.screenshotName } : {}),
+          ...(step.continueOnFailure === true ? { continueOnFailure: true } : {}),
           ...(step.rememberUrlKeyedByVar ? { rememberKeyVar: step.rememberUrlKeyedByVar } : {}),
           ...(step.forEachLink ? { forEachLink: step.forEachLink } : {}),
           ...(forEachMatch !== undefined ? { forEachMatch } : {}),

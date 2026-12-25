@@ -82,6 +82,18 @@ function Chip({ children }: { children: React.ReactNode }) {
   );
 }
 
+/** Chip label for a step's screenshot attachment (latest, named list, or all). */
+function screenshotAttachLabel(step: {
+  attachScreenshot?: boolean;
+  attachScreenshots?: string[] | "all";
+}): string | null {
+  if (step.attachScreenshots === "all") return "Attaches all earlier screenshots (max 3)";
+  if (step.attachScreenshots) {
+    return `Attaches screenshots: ${step.attachScreenshots.join(", ")}`;
+  }
+  return step.attachScreenshot ? "Attaches an earlier screenshot" : null;
+}
+
 function conditionLabel(c: TriggerCondition): string {
   switch (c.type) {
     case "has_url":
@@ -340,7 +352,14 @@ function StepBody({ step, coworkerEmail }: { step: FlowStep; coworkerEmail?: str
           {step.auth?.integrationLabel && (
             <Row label="Login integration" value={step.auth.integrationLabel} />
           )}
-          {step.screenshot && <Chip>Captures a screenshot</Chip>}
+          {(step.screenshot || step.screenshotName) && (
+            <Chip>
+              {step.screenshotName
+                ? `Captures screenshot "${step.screenshotName}"`
+                : "Captures a screenshot"}
+            </Chip>
+          )}
+          {step.continueOnFailure && <Chip>Skips this step if the page fails</Chip>}
         </>
       );
     case "extract_text":
@@ -458,7 +477,7 @@ function StepBody({ step, coworkerEmail }: { step: FlowStep; coworkerEmail?: str
               mono
             />
           )}
-          {step.attachScreenshot && <Chip>Attaches an earlier screenshot</Chip>}
+          {screenshotAttachLabel(step) && <Chip>{screenshotAttachLabel(step)}</Chip>}
           {step.quietHours && (
             <div className="rounded-md border border-parchment/10 bg-deep-ink/30 p-3 space-y-2">
               <div className="text-xs font-semibold text-parchment/60">Quiet hours</div>
@@ -537,7 +556,7 @@ function StepBody({ step, coworkerEmail }: { step: FlowStep; coworkerEmail?: str
           />
           <Row label="Subject" value={step.subject} />
           <Row label="Body" value={step.body} />
-          {step.attachScreenshot && <Chip>Attaches an earlier screenshot</Chip>}
+          {screenshotAttachLabel(step) && <Chip>{screenshotAttachLabel(step)}</Chip>}
         </>
       );
     case "email_organize":
@@ -578,7 +597,7 @@ function StepBody({ step, coworkerEmail }: { step: FlowStep; coworkerEmail?: str
         <>
           <Row label="Lead owner message" value={step.message} />
           {step.unownedFallback === "team" && <Chip>Team alert when nobody owns the lead</Chip>}
-          {step.attachScreenshot && <Chip>Attaches an earlier screenshot</Chip>}
+          {screenshotAttachLabel(step) && <Chip>{screenshotAttachLabel(step)}</Chip>}
         </>
       );
     case "http_call":
@@ -632,6 +651,13 @@ function StepBody({ step, coworkerEmail }: { step: FlowStep; coworkerEmail?: str
               </div>
               <Row label="When" value={conditionText(step.ownerDirectWhen)} />
               <Row label="Owner SMS" value={step.ownerDirectTemplate} />
+              {step.ownerDirectAttachScreenshots && (
+                <Chip>
+                  {step.ownerDirectAttachScreenshots === "all"
+                    ? "Owner text attaches all earlier screenshots (max 3)"
+                    : `Owner text attaches screenshots: ${step.ownerDirectAttachScreenshots.join(", ")}`}
+                </Chip>
+              )}
             </div>
           )}
           {step.offerWindow && (
@@ -643,7 +669,7 @@ function StepBody({ step, coworkerEmail }: { step: FlowStep; coworkerEmail?: str
               />
             </div>
           )}
-          {step.attachScreenshot && <Chip>Attaches an earlier screenshot</Chip>}
+          {screenshotAttachLabel(step) && <Chip>{screenshotAttachLabel(step)}</Chip>}
         </>
       );
     case "browse_action":
@@ -672,7 +698,14 @@ function StepBody({ step, coworkerEmail }: { step: FlowStep; coworkerEmail?: str
               ))}
             </ol>
           </div>
-          {step.screenshot && <Chip>Captures a screenshot</Chip>}
+          {(step.screenshot || step.screenshotName) && (
+            <Chip>
+              {step.screenshotName
+                ? `Captures screenshot "${step.screenshotName}"`
+                : "Captures a screenshot"}
+            </Chip>
+          )}
+          {step.continueOnFailure && <Chip>Skips this step if the page fails</Chip>}
           {step.forEachLink && (
             <Row label="Repeats for each list link matching" value={step.forEachLink} mono />
           )}

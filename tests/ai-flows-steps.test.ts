@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   MATH_NOT_A_NUMBER,
   SHARE_URL_TOKEN,
+  browserStepFailureOutcome,
   computeMath,
   emailExtractTransportOutcome,
   planStep,
@@ -4710,5 +4711,235 @@ describe("clinic run location: a sheet-enqueued lead resolves on the clinic cloc
     expect(sleep.ok && sleep.action.kind === "sleep" ? sleep.action.timezone : undefined).toBe(
       "America/New_York"
     );
+  });
+});
+
+
+describe("named screenshots and skippable browser steps (planner)", () => {
+  it("browse_extract: screenshotName implies screenshot and carries continueOnFailure", () => {
+    const plan = planStep(
+      {
+        id: "lead",
+        type: "browse_extract",
+        url: "https://portal.example/lead",
+        fields: [{ name: "lead_name" }],
+        screenshot: false,
+        screenshotName: "lead_info",
+        continueOnFailure: true
+      } as FlowStep,
+      { vars: {} }
+    );
+    expect(plan).toMatchObject({
+      ok: true,
+      action: {
+        kind: "browse",
+        screenshot: true,
+        screenshotName: "lead_info",
+        continueOnFailure: true
+      }
+    });
+  });
+
+  it("browse_extract defaults stay exact when the new fields are absent or off", () => {
+    const absent = planStep(
+      {
+        id: "lead",
+        type: "browse_extract",
+        url: "https://portal.example/lead",
+        fields: [{ name: "lead_name" }]
+      } as FlowStep,
+      { vars: {} }
+    );
+    expect(absent.ok && absent.action.kind === "browse" && absent.action.screenshot).toBeUndefined();
+    expect(absent.ok && "screenshotName" in absent.action).toBe(false);
+    expect(absent.ok && "continueOnFailure" in absent.action).toBe(false);
+
+    const off = planStep(
+      {
+        id: "lead",
+        type: "browse_extract",
+        url: "https://portal.example/lead",
+        fields: [{ name: "lead_name" }],
+        screenshot: false,
+        continueOnFailure: false
+      } as FlowStep,
+      { vars: {} }
+    );
+    expect(off.ok && off.action.kind === "browse" && off.action.screenshot).toBe(false);
+    expect(off.ok && "continueOnFailure" in off.action).toBe(false);
+  });
+
+  it("browse_action: screenshotName implies screenshot and carries continueOnFailure", () => {
+    const plan = planStep(
+      {
+        id: "houses",
+        type: "browse_action",
+        url: "https://portal.example/lead",
+        actions: [{ kind: "click_text", target: "Homes they may like" }],
+        screenshotName: "houses",
+        continueOnFailure: true
+      } as FlowStep,
+      { vars: {} }
+    );
+    expect(plan).toMatchObject({
+      ok: true,
+      action: {
+        kind: "browse_action",
+        screenshot: true,
+        screenshotName: "houses",
+        continueOnFailure: true
+      }
+    });
+
+    const plain = planStep(
+      {
+        id: "houses",
+        type: "browse_action",
+        url: "https://portal.example/lead",
+        actions: [{ kind: "click_text", target: "Homes they may like" }],
+        continueOnFailure: false
+      } as FlowStep,
+      { vars: {} }
+    );
+    expect(plain.ok && plain.action.kind === "browse_action" && plain.action.screenshot).toBe(false);
+    expect(plain.ok && "screenshotName" in plain.action).toBe(false);
+    expect(plain.ok && "continueOnFailure" in plain.action).toBe(false);
+  });
+
+  it("send_sms carries attachScreenshots on a send and on the no-recipient skip", () => {
+    const step = {
+      id: "txt",
+      type: "send_sms",
+      to: "{{vars.lead_phone}}",
+      body: "New buyer lead",
+      attachScreenshots: ["lead_info", "houses"]
+    } as FlowStep;
+    const sent = planStep(step, { vars: { lead_phone: "+15555550123" } });
+    expect(sent).toMatchObject({
+      ok: true,
+      action: { kind: "send_sms", attachScreenshots: ["lead_info", "houses"] }
+    });
+    const skipped = planStep(step, { vars: {} });
+    expect(skipped).toMatchObject({
+      ok: true,
+      action: {
+        kind: "send_sms",
+        skipReason: "no_recipient_phone",
+        attachScreenshots: ["lead_info", "houses"]
+      }
+    });
+  });
+
+  it("send_email carries attachScreenshots on a send and on the no-recipient skip", () => {
+    const step = {
+      id: "mail",
+      type: "send_email",
+      to: "{{vars.lead_email}}",
+      subject: "New buyer lead",
+      body: "Screenshots attached",
+      attachScreenshots: "all"
+    } as FlowStep;
+    expect(planStep(step, { vars: { lead_email: "agent@example.com" } })).toMatchObject({
+      ok: true,
+      action: { kind: "send_email", attachScreenshots: "all" }
+    });
+    expect(planStep(step, { vars: {} })).toMatchObject({
+      ok: true,
+      action: { kind: "send_email", skipReason: "no_recipient_email", attachScreenshots: "all" }
+    });
+  });
+
+  it("notify_lead_owner carries attachScreenshots", () => {
+    const plan = planStep(
+      {
+        id: "own",
+        type: "notify_lead_owner",
+        message: "New buyer lead",
+        attachScreenshots: ["houses"]
+      } as FlowStep,
+      { vars: {} }
+    );
+    expect(plan).toMatchObject({
+      ok: true,
+      action: { kind: "notify_lead_owner", attachScreenshots: ["houses"] }
+    });
+  });
+
+  it("route_to_team carries offer and owner-direct attach lists only with a complete owner rule", () => {
+    const base = {
+      id: "route",
+      type: "route_to_team",
+      offerTemplate: "New buyer lead, reply 1 to claim",
+      ownerFallbackTemplate: "No one claimed the lead",
+      attachScreenshots: ["lead_info", "more_info", "houses"]
+    };
+    const complete = planStep(
+      {
+        ...base,
+        ownerDirectWhen: { var: "price_band", equals: "over_1m" },
+        ownerDirectTemplate: "Kept for you",
+        ownerDirectAttachScreenshots: ["lead_info", "houses"]
+      } as FlowStep,
+      { vars: {} }
+    );
+    expect(complete).toMatchObject({
+      ok: true,
+      action: {
+        kind: "route_to_team",
+        attachScreenshots: ["lead_info", "more_info", "houses"],
+        ownerDirectAttachScreenshots: ["lead_info", "houses"]
+      }
+    });
+
+    for (const extra of [
+      { ownerDirectAttachScreenshots: ["lead_info"] },
+      {
+        ownerDirectWhen: { var: "price_band", equals: "over_1m" },
+        ownerDirectAttachScreenshots: ["lead_info"]
+      },
+      { ownerDirectTemplate: "Kept for you", ownerDirectAttachScreenshots: ["lead_info"] }
+    ]) {
+      const plan = planStep({ ...base, ...extra } as FlowStep, { vars: {} });
+      expect(plan.ok && plan.action.kind === "route_to_team").toBe(true);
+      expect(plan.ok && "ownerDirectAttachScreenshots" in plan.action).toBe(false);
+      expect(plan).toMatchObject({
+        ok: true,
+        action: { attachScreenshots: ["lead_info", "more_info", "houses"] }
+      });
+    }
+  });
+
+  it("browserStepFailureOutcome fails by default and skips only on opt-in", () => {
+    expect(browserStepFailureOutcome(false, "login failed")).toEqual({
+      kind: "fail",
+      error: "login failed"
+    });
+    expect(
+      browserStepFailureOutcome(false, "login failed", { screenshot_path: "biz/run/fail.jpg" })
+    ).toEqual({
+      kind: "fail",
+      error: "login failed",
+      result: { screenshot_path: "biz/run/fail.jpg" }
+    });
+    expect(browserStepFailureOutcome(true, "login failed")).toEqual({
+      kind: "ok",
+      skipped: true,
+      result: { skipped: "browser_failed", error: "login failed" }
+    });
+    expect(
+      browserStepFailureOutcome(true, "login failed", {
+        screenshot_path: "biz/run/fail.jpg",
+        skipped: "stale",
+        error: "stale"
+      })
+    ).toEqual({
+      kind: "ok",
+      skipped: true,
+      result: {
+        screenshot_path: "biz/run/fail.jpg",
+        skipped: "browser_failed",
+        error: "login failed"
+      }
+    });
   });
 });

@@ -524,3 +524,34 @@ describe("flow edit step patch prompt", () => {
     expect(splitFlowEditPatch("x").patch).toBeNull();
   });
 });
+
+
+describe("FLOW_COMPILE_SYSTEM_PROMPT named screenshots", () => {
+  it("teaches named screenshots, attach order, missing-shot behavior, and owner-direct opt-in", () => {
+    expect(FLOW_COMPILE_SYSTEM_PROMPT).toContain('"screenshotName":"lead_info"');
+    expect(FLOW_COMPILE_SYSTEM_PROMPT).toContain('"attachScreenshots":["lead_info","houses"]');
+    expect(FLOW_COMPILE_SYSTEM_PROMPT).toContain('"attachScreenshots":"all"');
+    expect(FLOW_COMPILE_SYSTEM_PROMPT).toContain("capture order, max 3");
+    expect(FLOW_COMPILE_SYSTEM_PROMPT).toContain(
+      "failed is simply absent; the text still goes out"
+    );
+    expect(FLOW_COMPILE_SYSTEM_PROMPT).toContain(
+      "keep-for-owner text stays text-only unless the step also sets"
+    );
+    expect(FLOW_COMPILE_SYSTEM_PROMPT).toContain(
+      '"ownerDirectAttachScreenshots":["lead_info","houses"]'
+    );
+  });
+
+  it("teaches browser continueOnFailure as an opt-in skip before a required send", () => {
+    expect(FLOW_COMPILE_SYSTEM_PROMPT).toContain(
+      'A browse_extract or browse_action may carry "continueOnFailure":true'
+    );
+    expect(FLOW_COMPILE_SYSTEM_PROMPT).toContain(
+      "portal login or page-layout failure records a skip and the run continues"
+    );
+    expect(FLOW_COMPILE_SYSTEM_PROMPT).toContain(
+      "Leave it off when the step's result is required"
+    );
+  });
+});

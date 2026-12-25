@@ -4533,6 +4533,7 @@ function StepFields({
           />
           Capture a screenshot of the page
         </label>
+        <BrowseScreenshotNameFields step={step} index={index} patchStep={patchStep} />
       </div>
     );
   }
@@ -4956,6 +4957,10 @@ function StepFields({
           />
           Attach the screenshot from an earlier browse step (sent as a picture message)
         </label>
+        <AttachScreenshotsField
+          value={step.attachScreenshots}
+          onChange={(v) => patchStep(index, { attachScreenshots: v })}
+        />
         <label className="flex items-center gap-2 text-xs text-parchment/70">
           <input
             type="checkbox"
@@ -5214,6 +5219,10 @@ function StepFields({
           />
           Attach the screenshot from an earlier browse step (AI coworker email only)
         </label>
+        <AttachScreenshotsField
+          value={step.attachScreenshots}
+          onChange={(v) => patchStep(index, { attachScreenshots: v })}
+        />
         <Field
           label="Attach a document (optional)"
           value={step.attachDocumentTemplate ?? ""}
@@ -5787,6 +5796,7 @@ function StepFields({
                     : {
                         ownerDirectWhen: undefined,
                         ownerDirectTemplate: undefined,
+                        ownerDirectAttachScreenshots: undefined,
                         // Nudges are only valid alongside the keep-for-owner
                         // pair; an orphaned flag would fail validation on save.
                         ownerDirectNudges: undefined
@@ -5863,6 +5873,12 @@ function StepFields({
                 value={step.ownerDirectTemplate ?? ""}
                 onChange={(v) => patchStep(index, { ownerDirectTemplate: v })}
                 textarea
+              />
+              <AttachScreenshotsField
+                label="Attach named screenshots to the owner text (optional)"
+                value={step.ownerDirectAttachScreenshots}
+                onChange={(v) => patchStep(index, { ownerDirectAttachScreenshots: v })}
+                help="Names from earlier browse steps' screenshot name, comma-separated in attach order (up to 3), or all for every named screenshot in capture order. Leave empty and the owner text stays text-only, even when agent offers carry screenshots. A screenshot whose browse step failed is simply left off."
               />
               <label className="flex items-center gap-2 text-xs text-parchment/70">
                 <input
@@ -6032,6 +6048,10 @@ function StepFields({
           />
           Attach the screenshot from an earlier browse step to each agent offer (MMS)
         </label>
+        <AttachScreenshotsField
+          value={step.attachScreenshots}
+          onChange={(v) => patchStep(index, { attachScreenshots: v })}
+        />
         <label className="flex items-center gap-2 text-xs text-parchment/70">
           <input
             type="checkbox"
@@ -6439,6 +6459,7 @@ function StepFields({
               />
               Capture a screenshot after the actions (audit trail)
             </label>
+            <BrowseScreenshotNameFields step={step} index={index} patchStep={patchStep} />
             <Field
               label="Remember this link for later runs, keyed by this phone variable (optional)"
               value={step.rememberUrlKeyedByVar ?? ""}
@@ -6538,6 +6559,10 @@ function StepFields({
           />
           Attach the screenshot from an earlier browse step (sent as a picture message)
         </label>
+        <AttachScreenshotsField
+          value={step.attachScreenshots}
+          onChange={(v) => patchStep(index, { attachScreenshots: v })}
+        />
       </div>
     );
   }
@@ -8985,6 +9010,110 @@ function FailWhenBlankField({
         page that loads but shows no details would otherwise send your team an empty lead.
       </p>
     </div>
+  );
+}
+
+/** "lead_info, houses" / "all" text <-> attachScreenshots value. */
+function formatAttachScreenshots(value: string[] | "all" | undefined): string {
+  if (value === "all") return "all";
+  return (value ?? []).join(", ");
+}
+function parseAttachScreenshots(text: string): string[] | "all" | undefined {
+  const trimmed = text.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.toLowerCase() === "all") return "all";
+  const names = trimmed
+    .split(",")
+    .map((n) => n.trim())
+    .filter(Boolean);
+  return names.length > 0 ? names : undefined;
+}
+
+/**
+ * Named-screenshot attach list for a send/offer step. Empty keeps the
+ * legacy behavior (the attachScreenshot checkbox above attaches only the
+ * latest shot); a list attaches those named shots in order, "all" attaches
+ * every published shot in capture order (max 3 either way).
+ */
+function AttachScreenshotsField({
+  value,
+  onChange,
+  label = "Or attach named screenshots (optional)",
+  help
+}: {
+  value: string[] | "all" | undefined;
+  onChange: (v: string[] | "all" | undefined) => void;
+  label?: string;
+  help?: string;
+}) {
+  const formatted = formatAttachScreenshots(value);
+  // Keep the raw text while typing (a trailing comma/space would vanish
+  // through the parse/format round trip), but follow external value
+  // changes such as loading a different step.
+  const [draft, setDraft] = useState({ text: formatted, formatted });
+  if (draft.formatted !== formatted) {
+    setDraft({
+      formatted,
+      text:
+        formatAttachScreenshots(parseAttachScreenshots(draft.text)) === formatted
+          ? draft.text
+          : formatted
+    });
+  }
+  return (
+    <Field
+      label={label}
+      value={draft.text}
+      onChange={(v) => {
+        setDraft({ text: v, formatted });
+        onChange(parseAttachScreenshots(v));
+      }}
+      help={
+        help ??
+        "Names from earlier browse steps' screenshot name, comma-separated in attach order " +
+          "(up to 3), or all for every named screenshot in capture order. Overrides the " +
+          "single-screenshot checkbox above. A screenshot whose browse step failed is " +
+          "simply left off; the message still goes out."
+      }
+    />
+  );
+}
+
+/** Screenshot name + skip-on-failure controls for a browse step. */
+function BrowseScreenshotNameFields({
+  step,
+  index,
+  patchStep
+}: {
+  step: { screenshotName?: string; continueOnFailure?: boolean };
+  index: number;
+  patchStep: (index: number, patch: Record<string, unknown>) => void;
+}) {
+  return (
+    <>
+      <Field
+        label="Screenshot name (optional, to attach several screenshots later)"
+        value={step.screenshotName ?? ""}
+        onChange={(v) =>
+          patchStep(index, { screenshotName: v.trim() ? v.trim() : undefined })
+        }
+        help={
+          "e.g. lead_info. A later text/offer step can then attach this shot by name " +
+          "alongside others. Naming it also captures the screenshot."
+        }
+      />
+      <label className="flex items-center gap-2 text-xs text-parchment/70">
+        <input
+          type="checkbox"
+          checked={step.continueOnFailure ?? false}
+          onChange={(ev) =>
+            patchStep(index, { continueOnFailure: ev.target.checked ? true : undefined })
+          }
+        />
+        If this page fails (login or layout problem), skip this step and keep the
+        flow going
+      </label>
+    </>
   );
 }
 

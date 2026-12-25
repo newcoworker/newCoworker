@@ -822,6 +822,32 @@ const browseUrlSchema = z
 const stepId = z.string().min(1).max(60);
 
 /**
+ * A named screenshot a browse step publishes (`screenshotName`) and a later
+ * send/offer step attaches by name. Snake-case-ish identifier, bounded so it
+ * stays a label, never prose.
+ */
+const screenshotNameSchema = z
+  .string()
+  .regex(/^[A-Za-z][A-Za-z0-9_-]{0,39}$/, "screenshot names are letters, digits, _ or -, starting with a letter");
+
+/**
+ * Which named screenshots a send/offer step attaches: 1 to 3 names in
+ * attach order (unique), or "all" for every published shot in capture
+ * order (worker caps at 3). Absent keeps the legacy latest-only behavior
+ * behind `attachScreenshot: true`.
+ */
+const attachScreenshotsSchema = z.union([
+  z.literal("all"),
+  z
+    .array(screenshotNameSchema)
+    .min(1)
+    .max(3)
+    .refine((names) => new Set(names).size === names.length, {
+      message: "attachScreenshots names must be unique"
+    })
+]);
+
+/**
  * Lead-contact quiet hours on a send_sms step: never text inside
  * [noSendAfter, resumeAt) local time; the run defers to resumeAt and texts
  * then; when the flow extracted a lead email into `emailFallbackVar` the same
@@ -1045,6 +1071,12 @@ const nonBranchStepMembers = [
       extractLinks: z.array(extractLinkSchema).min(1).max(10).optional(),
       auth: browseAuthSchema.optional(),
       screenshot: z.boolean().optional(),
+      // Publish the shot under a name for a later attachScreenshots list.
+      // Implies screenshot. See the FlowStep doc in types.ts.
+      screenshotName: screenshotNameSchema.optional(),
+      // A failure of this browser step records a skip and the run
+      // continues (portal login/layout hiccup must not stop the offer).
+      continueOnFailure: z.boolean().optional(),
       // Backfill only (same semantic as email_extract.fillOnlyEmpty): write a
       // field only when its var is still empty/"none", so an earlier read's
       // values win. Required for RE-READING a page that releases its details
@@ -1248,6 +1280,9 @@ const nonBranchStepMembers = [
      * Distinct from mediaUrlVar, which skips the whole send internationally.
      */
     attachScreenshot: z.boolean().optional(),
+    // Named screenshots (1-3, or "all") instead of only the latest.
+    // Presence implies attaching and wins over attachScreenshot.
+    attachScreenshots: attachScreenshotsSchema.optional(),
     /**
      * Send to a single named roster member (ai_flow_team_members) instead of a
      * templated address; the worker resolves their current phone at run time,
@@ -1332,6 +1367,7 @@ const nonBranchStepMembers = [
     subject: z.string().min(1).max(300),
     body: z.string().min(1).max(8000),
     attachScreenshot: z.boolean().optional(),
+    attachScreenshots: attachScreenshotsSchema.optional(),
     /**
      * Template resolving to a `business-docs:<documentId>` ref to attach to
      * the send, a picked library document, or a run_agent-generated one via
@@ -1595,6 +1631,7 @@ const nonBranchStepMembers = [
      * fallback. International, alpha-sender, and email fallbacks stay text-only.
      */
     attachScreenshot: z.boolean().optional(),
+    attachScreenshots: attachScreenshotsSchema.optional(),
     when: whenSchema.optional()
   }),
   z.object({
@@ -2064,6 +2101,10 @@ const nonBranchStepMembers = [
      */
     locationId: z.string().uuid().optional(),
     attachScreenshot: z.boolean().optional(),
+    // Named screenshots per offer instead of only the latest. The
+    // keep-for-owner text does not inherit this (see
+    // ownerDirectAttachScreenshots).
+    attachScreenshots: attachScreenshotsSchema.optional(),
     // Offer reply digits are universal, not per-flow options: "1" claims (live
     // or late; "1, <eta>" adds a timeframe), "2" passes ("2, <reason>" adds
     // why), "86" retroactively unclaims. The old claimTimeframeOption /
@@ -2088,6 +2129,10 @@ const nonBranchStepMembers = [
     // 30 minutes unless they reply "1" (which acks and stops the nudges).
     // Only meaningful alongside ownerDirectWhen (validateDefinitionSemantics).
     ownerDirectNudges: z.boolean().optional(),
+    // Opt-in named screenshots on the keep-for-owner text only. Absent
+    // keeps it text-only. Only meaningful alongside ownerDirectWhen
+    // (validateDefinitionSemantics).
+    ownerDirectAttachScreenshots: attachScreenshotsSchema.optional(),
     // Owner-first routing for repeat leads: when the lead's contact already
     // has an owning employee, offer them first, then the normal cascade.
     preferContactOwner: z.boolean().optional(),
@@ -2153,6 +2198,11 @@ const nonBranchStepMembers = [
       // credentialed session). Produces {{vars.<field>}} like browse_extract.
       fields: z.array(extractFieldSchema).min(1).max(MAX_EXTRACT_FIELDS).optional(),
       screenshot: z.boolean().optional(),
+      // Publish the shot under a name for a later attachScreenshots list.
+      // Implies screenshot; incompatible with forEachLink like screenshot.
+      screenshotName: screenshotNameSchema.optional(),
+      // A failure of this browser step records a skip and the run continues.
+      continueOnFailure: z.boolean().optional(),
       // Persist this step's final URL keyed by the (normalized) phone in this var,
       // so a later run for the same person can recall it via a recall_url step.
       rememberUrlKeyedByVar: varName.optional(),
@@ -3334,6 +3384,9 @@ export function validateDefinitionSemantics(def: AiFlowDefinition): string[] {
   // True once an earlier browse step (browse_extract or browse_action) has
   // `screenshot: true`; the prerequisite for any later step's attachScreenshot.
   let screenshotCaptured = false;
+  // Names earlier browse steps publish via screenshotName, for validating
+  // attachScreenshots lists (a typo'd name would silently attach nothing).
+  const screenshotNames = new Set<string>();
   // Every step in the tree (trunk + every branch arm + every else), for the
   // definition-wide total cap.
   let totalSteps = 0;
@@ -3468,6 +3521,9 @@ export function validateDefinitionSemantics(def: AiFlowDefinition): string[] {
       }
       if (step.screenshot) {
         issues.push(`Step "${step.id}" can't combine forEachLink with screenshot.`);
+      }
+      if (step.screenshotName) {
+        issues.push(`Step "${step.id}" can't combine forEachLink with screenshotName.`);
       }
       if (step.rememberUrlKeyedByVar) {
         issues.push(`Step "${step.id}" can't combine forEachLink with rememberUrlKeyedByVar.`);
@@ -3945,7 +4001,7 @@ export function validateDefinitionSemantics(def: AiFlowDefinition): string[] {
     // own Resend path.
     if (
       step.type === "send_email" &&
-      (step.attachScreenshot || step.attachDocumentTemplate) &&
+      (step.attachScreenshot || step.attachScreenshots || step.attachDocumentTemplate) &&
       step.fromConnectionId
     ) {
       issues.push(
@@ -4088,17 +4144,48 @@ export function validateDefinitionSemantics(def: AiFlowDefinition): string[] {
 
     // attachScreenshot needs a screenshot: an EARLIER browse step with
     // `screenshot: true` (which is what stores the image the worker attaches).
+    // attachScreenshots needs the named shots: every listed name must be
+    // published by an earlier browse step's screenshotName, and "all" needs
+    // at least one earlier capture. The route keep-for-owner opt-in
+    // (ownerDirectAttachScreenshots) is checked the same way.
     if (
-      (step.type === "send_email" ||
-        step.type === "route_to_team" ||
-        step.type === "send_sms" ||
-        step.type === "notify_lead_owner") &&
-      step.attachScreenshot &&
-      !screenshotCaptured
+      step.type === "send_email" ||
+      step.type === "route_to_team" ||
+      step.type === "send_sms" ||
+      step.type === "notify_lead_owner"
     ) {
-      issues.push(
-        `Step "${step.id}" attaches a screenshot but no earlier browse step captures one.`
-      );
+      const attachLists: Array<[string, string[] | "all" | undefined]> = [
+        ["attachScreenshots", step.attachScreenshots],
+        ...(step.type === "route_to_team"
+          ? [["ownerDirectAttachScreenshots", step.ownerDirectAttachScreenshots] as [
+              string,
+              string[] | "all" | undefined
+            ]]
+          : [])
+      ];
+      if (step.attachScreenshot && !screenshotCaptured) {
+        issues.push(
+          `Step "${step.id}" attaches a screenshot but no earlier browse step captures one.`
+        );
+      }
+      for (const [field, attach] of attachLists) {
+        if (attach === undefined) continue;
+        if (attach === "all") {
+          if (!screenshotCaptured) {
+            issues.push(
+              `Step "${step.id}" attaches all screenshots (${field}) but no earlier browse step captures one.`
+            );
+          }
+        } else {
+          for (const name of attach) {
+            if (!screenshotNames.has(name)) {
+              issues.push(
+                `Step "${step.id}" attaches screenshot "${name}" (${field}) but no earlier browse step publishes it with screenshotName.`
+              );
+            }
+          }
+        }
+      }
     }
 
     // route_to_team pins an offer to ONE roster member: by name (agentName) or by
@@ -4198,6 +4285,12 @@ export function validateDefinitionSemantics(def: AiFlowDefinition): string[] {
           `Step "${step.id}" has an ownerDirectWhen condition on {{vars.${step.ownerDirectWhen.var}}} which no earlier step produces.`
         );
       }
+      // Owner-direct media only exists on the keep-for-owner path.
+      if (step.ownerDirectAttachScreenshots && !step.ownerDirectWhen) {
+        issues.push(
+          `Step "${step.id}" sets ownerDirectAttachScreenshots without ownerDirectWhen (it only applies to the keep-for-owner alert).`
+        );
+      }
       // Nudges only exist on the keep-for-owner path.
       if (step.ownerDirectNudges && !step.ownerDirectWhen) {
         issues.push(
@@ -4224,7 +4317,8 @@ export function validateDefinitionSemantics(def: AiFlowDefinition): string[] {
       for (const rule of step.forceWhenText ?? []) {
         for (const key of Object.keys(rule.set)) vars.add(key);
       }
-      if (step.screenshot) screenshotCaptured = true;
+      if (step.screenshot || step.screenshotName) screenshotCaptured = true;
+      if (step.screenshotName) screenshotNames.add(step.screenshotName);
     } else if (step.type === "extract_text") {
       for (const f of step.fields) vars.add(f.name);
     } else if (step.type === "email_extract") {
@@ -4245,7 +4339,8 @@ export function validateDefinitionSemantics(def: AiFlowDefinition): string[] {
       // a later step can alert on what the sweep actually delivered instead
       // of re-deriving it from assumptions about the cap.
       if (step.forEachLink) for (const v of forEachOutcomeVars(step.id)) vars.add(v);
-      if (step.screenshot) screenshotCaptured = true;
+      if (step.screenshot || step.screenshotName) screenshotCaptured = true;
+      if (step.screenshotName) screenshotNames.add(step.screenshotName);
     } else if (step.type === "http_call" && step.saveAs) {
       vars.add(step.saveAs);
     } else if (step.type === "recall_url") {
@@ -4371,8 +4466,23 @@ function mendStepForIssue(step: Record<string, unknown>, issue: string): boolean
   // A screenshot attachment with no earlier capture (or an unsupported
   // sender): the send itself is still what the owner wants, just without
   // the attachment.
+  const attachField = /\((attachScreenshots|ownerDirectAttachScreenshots)\)/.exec(issue)?.[1];
+  if (attachField && /attaches (?:all screenshots|screenshot ")/.test(issue)) {
+    delete step[attachField];
+    return true;
+  }
   if (/attaches a screenshot/.test(issue)) {
     delete step.attachScreenshot;
+    return true;
+  }
+  // Owner-direct media without the keep-for-owner rule: drop only that
+  // opt-in, keep the route and any offer screenshots.
+  if (/ownerDirectAttachScreenshots without/.test(issue)) {
+    delete step.ownerDirectAttachScreenshots;
+    return true;
+  }
+  if (/can't combine forEachLink with screenshotName/.test(issue)) {
+    delete step.screenshotName;
     return true;
   }
   // sleep mixing wait modes: keep the relative wait when present (it's

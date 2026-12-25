@@ -6,6 +6,7 @@ import {
   collectTemplateRefs,
   MAX_EXTRACT_FIELDS,
   parseAiFlowDefinition,
+  salvageFlowDefinition,
   summarizeDefinition,
   TRIGGER_CONDITION_TYPES,
   validateDefinitionSemantics,
@@ -4902,5 +4903,228 @@ describe("email_organize importanceTemplate", () => {
     expect(() =>
       parseAiFlowDefinition(organize({ importanceTemplate: "{{vars.never_set}}" }))
     ).toThrow();
+  });
+});
+
+
+describe("named screenshots and skippable browser steps (schema)", () => {
+  const namedFlow = () => ({
+    version: 1,
+    trigger: { channel: "sms", conditions: [{ type: "has_url" }] },
+    steps: [
+      { id: "u", type: "extract_url", saveAs: "lead_url" },
+      {
+        id: "lead",
+        type: "browse_extract",
+        urlVar: "lead_url",
+        fields: [{ name: "lead_name" }, { name: "price_band" }],
+        screenshotName: "lead_info",
+        continueOnFailure: true
+      },
+      {
+        id: "more",
+        type: "browse_action",
+        urlVar: "lead_url",
+        actions: [{ kind: "click_text", target: "More information" }],
+        screenshotName: "more_info",
+        continueOnFailure: true
+      },
+      {
+        id: "houses",
+        type: "browse_action",
+        urlVar: "lead_url",
+        actions: [{ kind: "click_text", target: "Homes they may like" }],
+        screenshotName: "houses"
+      },
+      {
+        id: "route",
+        type: "route_to_team",
+        offerTemplate: "New buyer lead {{vars.lead_name}}, reply 1 to claim",
+        ownerFallbackTemplate: "No one claimed {{vars.lead_name}}",
+        attachScreenshots: ["lead_info", "more_info", "houses"],
+        ownerDirectWhen: { var: "price_band", equals: "over_1m" },
+        ownerDirectTemplate: "Kept for you: {{vars.lead_name}}",
+        ownerDirectAttachScreenshots: ["lead_info", "houses"]
+      },
+      {
+        id: "txt",
+        type: "send_sms",
+        to: "+15555550123",
+        body: "Lead {{vars.lead_name}}",
+        attachScreenshots: "all"
+      },
+      {
+        id: "mail",
+        type: "send_email",
+        to: "agent@example.com",
+        subject: "New buyer lead",
+        body: "Lead {{vars.lead_name}}",
+        attachScreenshots: ["houses"]
+      },
+      {
+        id: "own",
+        type: "notify_lead_owner",
+        message: "Lead {{vars.lead_name}}",
+        attachScreenshots: ["lead_info"]
+      }
+    ]
+  });
+  const clone = () =>
+    JSON.parse(JSON.stringify(namedFlow())) as Omit<ReturnType<typeof namedFlow>, "steps"> & {
+      steps: Array<Record<string, unknown>>;
+    };
+  const issuesFor = (flow: unknown) =>
+    validateDefinitionSemantics(aiFlowDefinitionSchema.parse(flow));
+
+  it("accepts named publishers, attach lists, all, owner-direct media, and skippable browse steps", () => {
+    const def = parseAiFlowDefinition(namedFlow());
+    expect(validateDefinitionSemantics(def)).toEqual([]);
+    expect(def.steps.find((step) => step.id === "lead")).toMatchObject({
+      screenshotName: "lead_info",
+      continueOnFailure: true
+    });
+    expect(def.steps.find((step) => step.id === "route")).toMatchObject({
+      attachScreenshots: ["lead_info", "more_info", "houses"],
+      ownerDirectAttachScreenshots: ["lead_info", "houses"]
+    });
+    expect(def.steps.find((step) => step.id === "txt")).toMatchObject({
+      attachScreenshots: "all"
+    });
+  });
+
+  it("screenshotName counts as capture for the legacy single-screenshot attach", () => {
+    const flow = clone();
+    const route = flow.steps.find((step) => step.id === "route")!;
+    delete route.attachScreenshots;
+    delete route.ownerDirectAttachScreenshots;
+    route.attachScreenshot = true;
+    expect(issuesFor(flow)).toEqual([]);
+  });
+
+  it("rejects invalid screenshot names and attach lists at the zod layer", () => {
+    const badName = clone();
+    badName.steps[1].screenshotName = "1bad name";
+    expect(aiFlowDefinitionSchema.safeParse(badName).success).toBe(false);
+
+    for (const attachScreenshots of [
+      [],
+      ["lead_info", "more_info", "houses", "extra"],
+      ["lead_info", "lead_info"],
+      ["bad name"]
+    ]) {
+      const flow = clone();
+      flow.steps.find((step) => step.id === "route")!.attachScreenshots = attachScreenshots;
+      expect(aiFlowDefinitionSchema.safeParse(flow).success).toBe(false);
+    }
+  });
+
+  it("flags unknown names, all without capture, and owner-direct media without its rule", () => {
+    const unknown = clone();
+    unknown.steps.find((step) => step.id === "route")!.attachScreenshots = [
+      "lead_info",
+      "missing"
+    ];
+    expect(
+      issuesFor(unknown).some((issue) =>
+        issue.includes('attaches screenshot "missing" (attachScreenshots)')
+      )
+    ).toBe(true);
+
+    const noCapture = {
+      version: 1,
+      trigger: { channel: "sms", conditions: [{ type: "has_url" }] },
+      steps: [
+        { id: "u", type: "extract_url", saveAs: "lead_url" },
+        {
+          id: "lead",
+          type: "browse_extract",
+          urlVar: "lead_url",
+          fields: [{ name: "lead_name" }]
+        },
+        {
+          id: "txt",
+          type: "send_sms",
+          to: "+15555550123",
+          body: "Lead {{vars.lead_name}}",
+          attachScreenshots: "all"
+        }
+      ]
+    };
+    expect(
+      issuesFor(noCapture).some((issue) =>
+        issue.includes("attaches all screenshots (attachScreenshots)")
+      )
+    ).toBe(true);
+
+    const ownerOnly = clone();
+    const route = ownerOnly.steps.find((step) => step.id === "route")!;
+    delete route.ownerDirectWhen;
+    delete route.ownerDirectTemplate;
+    expect(
+      issuesFor(ownerOnly).some((issue) =>
+        issue.includes("ownerDirectAttachScreenshots without ownerDirectWhen")
+      )
+    ).toBe(true);
+  });
+
+  it("rejects screenshotName with forEachLink and named email attachments from a connected mailbox", () => {
+    const loop = clone();
+    loop.steps.find((step) => step.id === "more")!.forEachLink = "a";
+    expect(
+      issuesFor(loop).some((issue) => issue.includes("can't combine forEachLink with screenshotName"))
+    ).toBe(true);
+
+    const mailbox = clone();
+    mailbox.steps.find((step) => step.id === "mail")!.fromConnectionId =
+      "11111111-1111-4111-8111-111111111111";
+    expect(
+      issuesFor(mailbox).some((issue) =>
+        issue.includes("attaches a file but sends from a connected mailbox")
+      )
+    ).toBe(true);
+  });
+
+  it("salvage drops only the broken attach field and preserves its valid sibling", () => {
+    const badOwner = clone();
+    badOwner.steps.find((step) => step.id === "route")!.ownerDirectAttachScreenshots = ["missing"];
+    const salvagedOwner = salvageFlowDefinition(badOwner);
+    expect(salvagedOwner).not.toBeNull();
+    const ownerRoute = salvagedOwner!.definition.steps.find((step) => step.id === "route");
+    expect(ownerRoute).toMatchObject({
+      attachScreenshots: ["lead_info", "more_info", "houses"]
+    });
+    expect(ownerRoute && "ownerDirectAttachScreenshots" in ownerRoute).toBe(false);
+
+    const badOffer = clone();
+    badOffer.steps.find((step) => step.id === "route")!.attachScreenshots = ["missing"];
+    const salvagedOffer = salvageFlowDefinition(badOffer);
+    expect(salvagedOffer).not.toBeNull();
+    const offerRoute = salvagedOffer!.definition.steps.find((step) => step.id === "route");
+    expect(offerRoute).toMatchObject({
+      ownerDirectAttachScreenshots: ["lead_info", "houses"]
+    });
+    expect(offerRoute && "attachScreenshots" in offerRoute).toBe(false);
+
+    const noRule = clone();
+    const noRuleRoute = noRule.steps.find((step) => step.id === "route")!;
+    delete noRuleRoute.ownerDirectWhen;
+    delete noRuleRoute.ownerDirectTemplate;
+    const salvagedNoRule = salvageFlowDefinition(noRule);
+    expect(salvagedNoRule).not.toBeNull();
+    const keptRoute = salvagedNoRule!.definition.steps.find((step) => step.id === "route");
+    expect(keptRoute).toMatchObject({
+      attachScreenshots: ["lead_info", "more_info", "houses"]
+    });
+    expect(keptRoute && "ownerDirectAttachScreenshots" in keptRoute).toBe(false);
+  });
+
+  it("salvage strips screenshotName from a forEachLink step instead of dropping the step", () => {
+    const loop = clone();
+    loop.steps.find((step) => step.id === "more")!.forEachLink = "a";
+    const salvaged = salvageFlowDefinition(loop);
+    expect(salvaged).not.toBeNull();
+    const more = salvaged!.definition.steps.find((step) => step.id === "more");
+    expect(more?.type).toBe("browse_action");
+    expect(more && "screenshotName" in more).toBe(false);
   });
 });

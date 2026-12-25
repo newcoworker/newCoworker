@@ -573,6 +573,14 @@ export type PlaceCallTransfer = {
   preSmsTemplate?: string;
 };
 
+/**
+ * Which published screenshots a send/offer step attaches: a list of
+ * `screenshotName`s in attach order (max 3, schema-enforced), or "all" for
+ * every named shot in capture order (capped at 3). Absent means the legacy
+ * behavior: `attachScreenshot: true` attaches only the latest shot.
+ */
+export type AttachScreenshots = string[] | "all";
+
 export type FlowStep =
   | { id: string; type: "extract_url"; saveAs: string; when?: StepCondition }
   | {
@@ -604,6 +612,22 @@ export type FlowStep =
        * Requires the render service, a static fetch cannot screenshot.
        */
       screenshot?: boolean;
+      /**
+       * Publish this step's screenshot under a name (e.g. "lead_info") so a
+       * later send/offer step can attach several named shots in order via
+       * `attachScreenshots`. Implies `screenshot: true` (the shot is also
+       * the latest `screenshot_path`, so a plain `attachScreenshot` step
+       * still gets it). A failed capture clears the name.
+       */
+      screenshotName?: string;
+      /**
+       * When true, a failure of this browser step (login, page layout,
+       * render/extraction fault) records a skip and the run continues, so
+       * a portal hiccup cannot stop the lead text or team offer behind it.
+       * Default off: the failure fails/retries the run as today. A skipped
+       * screenshot step simply means later texts go out without that shot.
+       */
+      continueOnFailure?: boolean;
       /**
        * Backfill only (same semantic as email_extract.fillOnlyEmpty): write a
        * field only when its var is still empty/"none". Required for RE-READING a
@@ -824,6 +848,14 @@ export type FlowStep =
        * `mediaUrlVar`, which skips the whole send internationally.
        */
       attachScreenshot?: boolean;
+      /**
+       * Attach several named screenshots (see AttachScreenshots) as MMS
+       * instead of only the latest. Presence implies attaching; when both
+       * this and `attachScreenshot` are set, this list wins. Names whose
+       * browse step failed/skipped are absent, the text still goes out.
+       * International recipients get the text with the images dropped.
+       */
+      attachScreenshots?: AttachScreenshots;
       when?: StepCondition;
     }
   | {
@@ -887,6 +919,13 @@ export type FlowStep =
        * with `fromConnectionId` (the owner-mailbox path is plain text).
        */
       attachScreenshot?: boolean;
+      /**
+       * Attach several named screenshots (see AttachScreenshots) instead of
+       * only the latest. Presence implies attaching; when both this and
+       * `attachScreenshot` are set, this list wins. Platform (Resend) sends
+       * only, like attachScreenshot.
+       */
+      attachScreenshots?: AttachScreenshots;
       /**
        * Template resolving to a `business-docs:<documentId>` ref to attach,
        * a picked library document or a run_agent-generated one via
@@ -1107,6 +1146,12 @@ export type FlowStep =
        * International, alpha-sender, and email fallbacks stay text-only.
        */
       attachScreenshot?: boolean;
+      /**
+       * Attach several named screenshots (see AttachScreenshots) instead of
+       * only the latest, on whichever text goes out. Presence implies
+       * attaching; when both are set, this list wins.
+       */
+      attachScreenshots?: AttachScreenshots;
       when?: StepCondition;
     }
   | {
@@ -1198,6 +1243,14 @@ export type FlowStep =
        */
       attachScreenshot?: boolean;
       /**
+       * Attach several named screenshots (see AttachScreenshots) to each
+       * agent offer as MMS media instead of only the latest. Presence
+       * implies attaching; when both are set, this list wins. The
+       * keep-for-owner (ownerDirect) text does NOT inherit this: it stays
+       * text-only unless `ownerDirectAttachScreenshots` opts in.
+       */
+      attachScreenshots?: AttachScreenshots;
+      /**
        * First to claim (ON when undefined; false opts out): while the offer is
        * live with one teammate, any teammate offered EARLIER can take it with
        * a bare "1". "1, <eta>" never preempts an active countdown.
@@ -1223,6 +1276,15 @@ export type FlowStep =
        * claim. Only meaningful alongside ownerDirectWhen.
        */
       ownerDirectNudges?: boolean;
+      /**
+       * Opt-in media for the keep-for-owner text: attach these named
+       * screenshots (see AttachScreenshots) to the ownerDirect SMS. Absent
+       * keeps that text text-only exactly as today, even when the offers
+       * carry screenshots via `attachScreenshots`. Only meaningful
+       * alongside ownerDirectWhen; recipients are unchanged. The 10/30
+       * minute nudges stay text-only reminders.
+       */
+      ownerDirectAttachScreenshots?: AttachScreenshots;
       /**
        * Owner-first routing for repeat leads: when the lead's contact row
        * (matched by the inbound phone) already has an owning employee
@@ -1299,6 +1361,21 @@ export type FlowStep =
       fields?: ExtractField[];
       /** Capture a screenshot AFTER the actions complete (audit trail). */
       screenshot?: boolean;
+      /**
+       * Publish this step's screenshot under a name (e.g. "houses") so a
+       * later send/offer step can attach several named shots in order via
+       * `attachScreenshots`. Implies `screenshot: true`. Incompatible with
+       * forEachLink, like screenshot. A failed capture clears the name.
+       */
+      screenshotName?: string;
+      /**
+       * When true, a failure of this browser step (login, page layout,
+       * render fault) records a skip and the run continues, so a portal
+       * hiccup cannot stop the lead text or team offer behind it. Default
+       * off. skipWhenText/continueWhenText verdicts still win. A skipped
+       * screenshot step simply means later texts go out without that shot.
+       */
+      continueOnFailure?: boolean;
       /**
        * Persist this step's final URL keyed by the (normalized) phone value held
        * in this var, so a LATER flow run triggered by the same person can recall
