@@ -3137,6 +3137,133 @@ describe("provisionVpsForBusiness", () => {
     expect(phases).toContain("ssh_key_persisted");
   });
 
+  async function runProvisionWithMonarx(installMonarx: ReturnType<typeof vi.fn>) {
+    const client = makeClientStub({
+      getVirtualMachine: vi.fn().mockResolvedValue({
+        id: 42,
+        state: "running",
+        ipv4: [{ id: 1, address: "1.2.3.4" }]
+      }),
+      installMonarx
+    });
+    const dbInsert = vi.fn().mockResolvedValue({
+      id: "row",
+      business_id: "b",
+      hostinger_vps_id: "42",
+      hostinger_public_key_id: 9,
+      public_key: "",
+      private_key_pem: "",
+      fingerprint_sha256: "",
+      ssh_username: "root",
+      created_at: "",
+      rotated_at: null
+    });
+    const phases: string[] = [];
+    const sleep = vi.fn(async (_ms: number) => {});
+    const res = await provisionVpsForBusiness(
+      { businessId: "biz-1", tier: "starter", pollIntervalMs: 1 },
+      {
+        purchaseLock: makeFakePurchaseLock().lock as never,
+        client: client as unknown as HostingerClient,
+        generateKeypair: vi.fn().mockResolvedValue(fakeKeypair),
+        sleep,
+        db: { insertVpsSshKey: dbInsert },
+        onProgress: (phase) => {
+          phases.push(phase);
+        }
+      }
+    );
+    return { res, phases, sleep, client };
+  }
+
+  function monarxLockError() {
+    return new FakeHostingerApiError("/api/vps/v1/virtual-machines/42/monarx", 403, {
+      message: "[VPS:2047] VPS has unfinished actions. Please wait."
+    });
+  }
+
+  it("retries Monarx install after a 403 [VPS:2047] unfinished-actions lock", async () => {
+    const installMonarx = vi
+      .fn()
+      .mockRejectedValueOnce(monarxLockError())
+      .mockResolvedValueOnce({ id: 2, name: "monarx", state: "initiated" });
+    const { res, phases, sleep } = await runProvisionWithMonarx(installMonarx);
+    expect(res.virtualMachineId).toBe(42);
+    expect(installMonarx).toHaveBeenCalledTimes(2);
+    expect(installMonarx).toHaveBeenCalledWith(42);
+    expect(sleep.mock.calls.map((c) => c[0])).toEqual([5_000]);
+    expect(phases).toContain("monarx_installed");
+  });
+
+  it("retries Monarx when only the error message names unfinished actions", async () => {
+    const lock = new FakeHostingerApiError("/api/vps/v1/virtual-machines/42/monarx", 403, null);
+    lock.message = "Hostinger API HTTP 403: VPS has UNFINISHED ACTIONS, please wait";
+    const installMonarx = vi
+      .fn()
+      .mockRejectedValueOnce(lock)
+      .mockResolvedValueOnce({ id: 2, name: "monarx", state: "initiated" });
+    const { phases, sleep } = await runProvisionWithMonarx(installMonarx);
+    expect(installMonarx).toHaveBeenCalledTimes(2);
+    expect(sleep.mock.calls.map((c) => c[0])).toEqual([5_000]);
+    expect(phases).toContain("monarx_installed");
+  });
+
+  it("continues with a warning after exhausting Monarx [VPS:2047] retries", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const installMonarx = vi.fn().mockRejectedValue(monarxLockError());
+      const { res, phases, sleep } = await runProvisionWithMonarx(installMonarx);
+      expect(res.virtualMachineId).toBe(42);
+      expect(installMonarx).toHaveBeenCalledTimes(5);
+      expect(sleep.mock.calls.map((c) => c[0])).toEqual([5_000, 10_000, 20_000, 30_000]);
+      expect(phases).not.toContain("monarx_installed");
+      expect(phases).toContain("ssh_key_persisted");
+      const logged = errorSpy.mock.calls.map((c) => String(c[0])).join("\n");
+      expect(logged).toContain("Monarx install failed; continuing without malware scanner");
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
+  it("does not retry Monarx install on non-2047 errors", async () => {
+    const cases = [
+      new FakeHostingerApiError("/api/vps/v1/virtual-machines/42/monarx", 422, {
+        message: "Validation failed"
+      }),
+      new FakeHostingerApiError("/api/vps/v1/virtual-machines/42/monarx", 500, {
+        message: "[VPS:2047] VPS has unfinished actions. Please wait."
+      }),
+      new FakeHostingerApiError("/api/vps/v1/virtual-machines/42/monarx", 403, {
+        message: "Unauthorized"
+      }),
+      new FakeHostingerApiError("/api/vps/v1/virtual-machines/42/monarx", 403, undefined)
+    ];
+    for (const failure of cases) {
+      const installMonarx = vi.fn().mockRejectedValue(failure);
+      const { res, phases, sleep } = await runProvisionWithMonarx(installMonarx);
+      expect(res.virtualMachineId).toBe(42);
+      expect(installMonarx).toHaveBeenCalledTimes(1);
+      expect(sleep).not.toHaveBeenCalled();
+      expect(phases).not.toContain("monarx_installed");
+    }
+  });
+
+  it("does not retry Monarx when the 403 body cannot be serialized", async () => {
+    const failure = new FakeHostingerApiError(
+      "/api/vps/v1/virtual-machines/42/monarx",
+      403,
+      null
+    );
+    const circular: Record<string, unknown> = { message: "locked" };
+    circular.self = circular;
+    (failure as { body: unknown }).body = circular;
+    const installMonarx = vi.fn().mockRejectedValue(failure);
+    const { phases, sleep } = await runProvisionWithMonarx(installMonarx);
+    expect(installMonarx).toHaveBeenCalledTimes(1);
+    expect(sleep).not.toHaveBeenCalled();
+    expect(phases).not.toContain("monarx_installed");
+  });
+
   it("uses custom templateId/dataCenterId/hostname/itemId overrides", async () => {
     const client = makeClientStub({
       getVirtualMachine: vi.fn().mockResolvedValueOnce({

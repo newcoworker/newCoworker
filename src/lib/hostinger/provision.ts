@@ -45,6 +45,7 @@ import {
   type VpsSetupRequest
 } from "./client";
 import { generateSshKeypair, type SshKeypair } from "./keypair";
+import { installMonarxWithRetry } from "./monarx";
 import {
   acquirePurchaseLockWithWait,
   HostingerPurchaseLockYieldError,
@@ -1034,8 +1035,10 @@ export async function provisionVpsForBusiness(
     // 6. Install Monarx. We don't await the action to SUCCESS because Monarx
     //    install can take up to 60 minutes per Hostinger's docs; the API call
     //    itself is synchronous (returns an Action id), which is all we need.
+    //    installMonarxWithRetry rides out the [VPS:2047] unfinished-actions
+    //    lock Hostinger returns while the create action is still settling.
     try {
-      await client.installMonarx(vm.id);
+      await installMonarxWithRetry(client, vm.id, sleep);
       onProgress?.("monarx_installed", { virtualMachineId: vm.id });
     } catch (err) {
       // Non-fatal: Monarx is defense-in-depth, not a gate. Log and continue,
