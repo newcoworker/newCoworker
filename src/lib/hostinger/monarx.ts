@@ -21,7 +21,7 @@ import type { Action, HostingerClient } from "./client";
  * unfinished actions. 5 total attempts, ~65s worst case, which covers the
  * observed create-action settle window without stalling provisioning.
  */
-export const MONARX_INSTALL_RETRY_BACKOFF_MS = [5_000, 10_000, 20_000, 30_000] as const;
+const MONARX_INSTALL_RETRY_BACKOFF_MS = [5_000, 10_000, 20_000, 30_000] as const;
 
 /**
  * True only for Hostinger's "unfinished actions" lock: a HostingerApiError
@@ -30,7 +30,7 @@ export const MONARX_INSTALL_RETRY_BACKOFF_MS = [5_000, 10_000, 20_000, 30_000] a
  * the `errStatus` discriminator in provision.ts, so test doubles shaped
  * like the real error classify the same way.
  */
-export function isMonarxUnfinishedActionsError(err: unknown): boolean {
+function isMonarxUnfinishedActionsError(err: unknown): boolean {
   if (!(err instanceof Error) || err.name !== "HostingerApiError") return false;
   const e = err as Error & { status?: unknown; body?: unknown };
   if (e.status !== 403) return false;
