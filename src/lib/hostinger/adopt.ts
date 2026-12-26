@@ -45,6 +45,7 @@
 import { logger } from "@/lib/logger";
 import type { HostingerClient, VpsSetupRequest } from "./client";
 import { generateSshKeypair } from "./keypair";
+import { installMonarxWithRetry } from "./monarx";
 import { sshExec } from "./ssh";
 import {
   getActiveVpsSshKey,
@@ -429,9 +430,10 @@ export async function adoptVpsForBusiness(
       await sleep(15_000);
     }
 
-    // 6. Monarx is defense-in-depth, not a gate, mirror provisionVpsForBusiness.
+    // 6. Monarx is defense-in-depth, not a gate, mirror provisionVpsForBusiness
+    //    (including the [VPS:2047] unfinished-actions retry).
     try {
-      await client.installMonarx(vmId);
+      await installMonarxWithRetry(client, vmId, sleep);
     } catch (err) {
       logger.warn("adoptVps: Monarx install failed; continuing", {
         virtualMachineId: vmId,

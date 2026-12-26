@@ -99,6 +99,55 @@ function makeDeps(
   };
 }
 
+/**
+ * Minimal HostingerApiError-shaped stub, duck-typed like the provision
+ * suite's: the Monarx retry classifier matches on name + status + body.
+ */
+class FakeHostingerApiError extends Error {
+  readonly endpoint: string;
+  readonly status: number;
+  readonly body: unknown;
+  constructor(endpoint: string, status: number, body: unknown) {
+    super(`Hostinger API ${endpoint} HTTP ${status}`);
+    this.name = "HostingerApiError";
+    this.endpoint = endpoint;
+    this.status = status;
+    this.body = body;
+  }
+}
+
+function monarxLockError() {
+  return new FakeHostingerApiError("/api/vps/v1/virtual-machines/1800985/monarx", 403, {
+    message: "[VPS:2047] VPS has unfinished actions. Please wait."
+  });
+}
+
+async function runAdoptWithMonarx(installMonarx: ReturnType<typeof vi.fn>) {
+  const client = makeClient({ installMonarx });
+  const sleep = vi.fn(async (_ms: number) => {});
+  const deps = makeDeps(client, {
+    sleep,
+    db: {
+      insertVpsSshKey: vi.fn(),
+      getActiveVpsSshKey: vi.fn().mockResolvedValue(keyRow)
+    }
+  });
+  const res = await adoptVpsForBusiness(
+    {
+      businessId: "biz-1",
+      tier: "standard",
+      vpsSize: "kvm2",
+      virtualMachineId: 1800985,
+      pollIntervalMs: 1
+    },
+    deps
+  );
+  const backoffSleeps = sleep.mock.calls
+    .map((c) => c[0])
+    .filter((ms) => [5_000, 10_000, 20_000, 30_000].includes(ms));
+  return { res, client, sleep, backoffSleeps };
+}
+
 describe("adoptVpsForBusiness", () => {
   it("reuses the VM's active key row and skips recreate when the key already authenticates", async () => {
     const client = makeClient({
@@ -1041,6 +1090,61 @@ describe("adoptVpsForBusiness", () => {
       deps
     );
     expect(res.hostingerBillingSubscriptionId).toBeNull();
+  });
+
+  it("installs Monarx in one call with no retry sleep on first-attempt success", async () => {
+    const installMonarx = vi
+      .fn()
+      .mockResolvedValue({ id: 1, name: "a", state: "initiated" });
+    const { res, backoffSleeps } = await runAdoptWithMonarx(installMonarx);
+    expect(res.publicIp).toBe("1.2.3.4");
+    expect(installMonarx).toHaveBeenCalledTimes(1);
+    expect(installMonarx).toHaveBeenCalledWith(1800985);
+    expect(backoffSleeps).toEqual([]);
+  });
+
+  it("retries Monarx install after a 403 [VPS:2047] unfinished-actions lock", async () => {
+    const installMonarx = vi
+      .fn()
+      .mockRejectedValueOnce(monarxLockError())
+      .mockResolvedValueOnce({ id: 2, name: "monarx", state: "initiated" });
+    const { res, backoffSleeps } = await runAdoptWithMonarx(installMonarx);
+    expect(res.publicIp).toBe("1.2.3.4");
+    expect(installMonarx).toHaveBeenCalledTimes(2);
+    expect(backoffSleeps).toEqual([5_000]);
+  });
+
+  it("continues with a warning after exhausting Monarx [VPS:2047] retries", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const installMonarx = vi.fn().mockRejectedValue(monarxLockError());
+      const { res, backoffSleeps } = await runAdoptWithMonarx(installMonarx);
+      expect(res.publicIp).toBe("1.2.3.4");
+      expect(installMonarx).toHaveBeenCalledTimes(5);
+      expect(backoffSleeps).toEqual([5_000, 10_000, 20_000, 30_000]);
+      const logged = errorSpy.mock.calls.map((c) => String(c[0])).join("\n");
+      expect(logged).toContain("adoptVps: Monarx install failed; continuing");
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
+  it("does not retry Monarx install on non-2047 errors", async () => {
+    const cases = [
+      new FakeHostingerApiError("/api/vps/v1/virtual-machines/1800985/monarx", 422, {
+        message: "Validation failed"
+      }),
+      new FakeHostingerApiError("/api/vps/v1/virtual-machines/1800985/monarx", 500, {
+        message: "Internal error"
+      })
+    ];
+    for (const failure of cases) {
+      const installMonarx = vi.fn().mockRejectedValue(failure);
+      const { res, backoffSleeps } = await runAdoptWithMonarx(installMonarx);
+      expect(res.publicIp).toBe("1.2.3.4");
+      expect(installMonarx).toHaveBeenCalledTimes(1);
+      expect(backoffSleeps).toEqual([]);
+    }
   });
 
   it("falls back to the module-level DB accessors when deps.db omits overrides", async () => {
