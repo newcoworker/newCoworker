@@ -31,7 +31,7 @@ run-name: "${{ github.event_name == 'workflow_dispatch' && format('lupe review f
 # pull_request_target stays chill, thorough false, and the two dollar cap.
 # A second dispatched run cancels the first, and the cancelled job check is
 # a non-success until the new run creates its own lupe check on the head.
-# v0.2.2-nc.10 also fails a single chunk whose actual cost is over that
+# v0.2.2-nc.11 also fails a single chunk whose actual cost is over that
 # cap. The pull_request_target cap stays 2. Dispatch still uses max_cost
 # (default 10).
 # A dispatched run fetches the target PR head SHA from the API for the
@@ -251,7 +251,7 @@ jobs:
           LUPE_PROFILE: ${{ github.event_name == 'workflow_dispatch' && inputs.profile || 'chill' }}
           LUPE_THOROUGH: ${{ (github.event_name == 'workflow_dispatch' && (inputs.thorough == 'true' || inputs.thorough == true)) && 'true' || 'false' }}
           LUPE_MAX_COST: ${{ github.event_name == 'workflow_dispatch' && inputs.max_cost || '2' }}
-          LUPE_SHA: 7546a8a7d12a9df91f86a9b26855b2095c114362
+          LUPE_SHA: ac75b6098a720d5545492f0f67b5549fc57df876
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
         run: |
           set -euo pipefail
@@ -274,7 +274,7 @@ jobs:
 
           dest="$RUNNER_TEMP/lupe"
           rm -rf "$dest"
-          # v0.2.2-nc.10 is a lightweight tag that can be moved, so the pin
+          # v0.2.2-nc.11 is a lightweight tag that can be moved, so the pin
           # is the commit SHA, not the tag. Fetch that exact SHA and fail
           # the step if the checkout is not it.
           git init -q "$dest"
