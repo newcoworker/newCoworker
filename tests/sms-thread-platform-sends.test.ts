@@ -383,8 +383,10 @@ describe("platform SMS the owner and the caller receive land in dashboard histor
     expect(src).toContain('source: "voice_owner_summary"');
     expect(src).toContain('source: "voice_transfer_alert"');
     expect(src).toContain('source: "voice_missed_live"');
-    expect(src.match(/reloadAppUrl: SMS_RELOAD_APP_URL/g)).toHaveLength(3);
-    expect(src.match(/reloadBearer: SMS_RELOAD_BEARER/g)).toHaveLength(3);
+    // Four calls: missed-call, transfer pre-alert, owner summary, and the
+    // owner-summary 40302 retry with a hard-truncated body.
+    expect(src.match(/reloadAppUrl: SMS_RELOAD_APP_URL/g)).toHaveLength(4);
+    expect(src.match(/reloadBearer: SMS_RELOAD_BEARER/g)).toHaveLength(4);
     expect(src).toContain("VOICE_BRIDGE_SMS_RELOAD_SECRET");
     expect(src).not.toContain("INTERNAL_CRON_SECRET");
   });

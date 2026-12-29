@@ -38,6 +38,8 @@ describe("owner summary: exactly one per finished call", () => {
       expect(index).toContain(name);
     }
     expect(index).toContain('from "./owner-summary.js"');
+    expect(index).toContain("fitOwnerSummarySms");
+    expect(index).toContain("isTelnyxMessageTooLarge");
   });
 
   it("claims the key and checks the durable record before composing", () => {
@@ -59,6 +61,8 @@ describe("owner summary: exactly one per finished call", () => {
     const fallbackSlice = fn.slice(fallbackAt, fallbackAt + 600);
     expect(fallbackSlice).toContain("detail: `Telnyx ${res.status}:");
     expect(fallbackSlice).toContain("notifyUrl: CAP_ALERT_NOTIFY_URL");
+    expect(fn).toContain("fitOwnerSummarySms(headerText)");
+    expect(fn).toContain("isTelnyxMessageTooLarge(res.status, res.body)");
     // The fallback lives in the non-cap failure branch, not the cap branch.
     const cappedAt = fn.indexOf("if (res.capped) {");
     const failedAt = fn.indexOf("} else if (!res.ok) {");

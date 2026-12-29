@@ -36,6 +36,8 @@ import { speakVoicemailDeterministic as speakVoicemailOnBridge } from "./voicema
 import {
   claimOwnerSummary,
   fallbackOwnerSummary,
+  fitOwnerSummarySms,
+  isTelnyxMessageTooLarge,
   ownerSummaryAlreadyHandled,
   ownerSummaryIdempotencyKey,
   recordOwnerSummarySent,
@@ -1133,21 +1135,44 @@ async function sendIntakeLeadSms(params: {
         explicit: params.callDirection === "outbound" ? "follow_up" : "new_lead"
       })
     );
+    const smsText = fitOwnerSummarySms(headerText);
 
-    const res = await deliverBridgeOperationalSms({
+    let res = await deliverBridgeOperationalSms({
       supabase,
       apiKey,
       businessId,
       toE164: notifyE164,
       fromE164: settings.smsFromE164,
       messagingProfileId: settings.messagingProfileId ?? undefined,
-      text: headerText,
+      text: smsText,
       source: "voice_owner_summary",
       capAlertNotifyUrl: CAP_ALERT_NOTIFY_URL,
       capAlertBearer: CAP_ALERT_BEARER,
       reloadAppUrl: SMS_RELOAD_APP_URL,
       reloadBearer: SMS_RELOAD_BEARER
     });
+    if (!res.ok && !res.capped && isTelnyxMessageTooLarge(res.status, res.body)) {
+      const retryText = fitOwnerSummarySms(smsText, { hard: true }); // pragma: allowlist secret
+      console.warn("voice-bridge: owner summary SMS hit Telnyx 40302, retrying truncated", {
+        callControlId,
+        before: smsText.length,
+        after: retryText.length
+      });
+      res = await deliverBridgeOperationalSms({
+        supabase,
+        apiKey,
+        businessId,
+        toE164: notifyE164,
+        fromE164: settings.smsFromE164,
+        messagingProfileId: settings.messagingProfileId ?? undefined,
+        text: retryText,
+        source: "voice_owner_summary",
+        capAlertNotifyUrl: CAP_ALERT_NOTIFY_URL,
+        capAlertBearer: CAP_ALERT_BEARER,
+        reloadAppUrl: SMS_RELOAD_APP_URL,
+        reloadBearer: SMS_RELOAD_BEARER
+      });
+    }
     if (res.capped) {
       console.warn("voice-bridge: intake SMS refused at monthly cap", res.body);
     } else if (!res.ok) {

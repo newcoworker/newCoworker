@@ -1,3 +1,5 @@
+import { smsSegmentCount } from "./sms-text-units.js";
+
 /**
  * Exactly one owner summary per finished call (NCPO #2290 rework).
  *
@@ -39,6 +41,47 @@
  * so a logging outage can never take the summary (or the close handler)
  * down with it. Dependency-injected (client + fetch) for unit tests.
  */
+
+/** Telnyx rejects SMS bodies over 10 segments (error 40302). */
+export const OWNER_SUMMARY_SMS_MAX_SEGMENTS = 10;
+const OWNER_SUMMARY_SMS_HARD_SEGMENTS = 9;
+const OWNER_SUMMARY_SMS_FIT_NOTE = "\n...\nFull summary in dashboard.";
+
+/** Whether Telnyx refused the body as over the destination part cap. */
+export function isTelnyxMessageTooLarge(status: number, body: unknown): boolean {
+  if (status !== 400) return false;
+  const detail = String(body ?? "");
+  return detail.includes("40302") || /message too large/i.test(detail);
+}
+
+function clipOwnerSummaryToSegments(text: string, maxSegments: number): string {
+  if (smsSegmentCount(text) <= maxSegments) return text;
+  const note = OWNER_SUMMARY_SMS_FIT_NOTE;
+  const transcriptAt = text.search(/\nTranscript:/);
+  let body = transcriptAt >= 0 ? text.slice(0, transcriptAt).trimEnd() : text;
+  if (smsSegmentCount(body + note) > maxSegments) {
+    body = text;
+  }
+  while (body.length > 0 && smsSegmentCount(body + note) > maxSegments) {
+    const nextBreak = Math.max(body.lastIndexOf("\n"), body.lastIndexOf(" "));
+    body = (nextBreak >= 40 ? body.slice(0, nextBreak) : body.slice(0, -1)).trimEnd();
+  }
+  const fitted = body ? `${body}${note}` : note.trim();
+  return smsSegmentCount(fitted) <= maxSegments ? fitted : fitted.slice(0, 160);
+}
+
+/**
+ * Fit an owner summary SMS under Telnyx's 10-segment cap.
+ * Backticks are rewritten to apostrophes first so a muted tool line does
+ * not flip the whole body to UCS-2. If the body is still too long, keep
+ * the head (caller, outcome, callback) and point at the dashboard.
+ * `hard` leaves one extra segment of margin for a 40302 retry.
+ */
+export function fitOwnerSummarySms(text: string, opts?: { hard?: boolean }): string {
+  const max = opts?.hard ? OWNER_SUMMARY_SMS_HARD_SEGMENTS : OWNER_SUMMARY_SMS_MAX_SEGMENTS;
+  const rewritten = text.replace(/`/g, "'");
+  return clipOwnerSummaryToSegments(rewritten, max);
+}
 
 /** coworker_logs-shaped task_type routed through the notifications function. */
 export const OWNER_SUMMARY_FALLBACK_TASK_TYPE = "owner_notify_fallback";
