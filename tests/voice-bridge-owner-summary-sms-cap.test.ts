@@ -76,6 +76,34 @@ describe("owner summary SMS segment cap", () => {
     expect(fitted).toMatch(/Outcome:/);
   });
 
+  it("rewrites backticks before the segment trim so a GSM-7 body is not cut to the UCS-2 budget", () => {
+    // A long summary whose only non-GSM chars are backticks fits in 10
+    // GSM-7 segments after those ticks become apostrophes. Trimming first
+    // would cut it to the 670-char UCS-2 budget and drop text the owner
+    // could have received.
+    const transcript = [
+      "AI: The `voicemail_reached` tool was successfully called.",
+      ...Array.from({ length: 28 }, (_, i) => `AI: Follow-up detail ${i + 1} about the showing window and the next step.`)
+    ].join("\n");
+    const text = composeIntakeLeadSms({
+      businessName: "Amy Laidlaw Real Estate",
+      lead: {},
+      transcript,
+      maxChars: 3000,
+      callDirection: "outbound",
+      leadE164: "+16025550100",
+      known: { name: "Pat Example", leadSource: "Clever" },
+      voicemail: { detected: true, messageLeft: true }, // pragma: allowlist secret
+      noAnswerSummaryNote: "and sent text",
+      callerTurns: 0,
+      callDurationSec: 40
+    });
+    expect(text).not.toContain("`");
+    expect(text.length).toBeGreaterThan(670);
+    expect(smsSegmentCount(text)).toBeLessThanOrEqual(OWNER_SUMMARY_SMS_MAX_SEGMENTS);
+    expect(text).toContain("Follow-up detail 20");
+  });
+
   it("leaves a short summary unchanged", () => {
     const short = "FOLLOW-UP\n***\nAI FOLLOW-UP CALL SUMMARY\nLead: Pat Example (+16025550100)";
     expect(fitOwnerSummarySms(short)).toBe(short);

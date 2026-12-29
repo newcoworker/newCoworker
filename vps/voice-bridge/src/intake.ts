@@ -3034,6 +3034,11 @@ export function composeIntakeLeadSms(input: {
   // is unchanged. A second pass is a no-op, so the briefing line above
   // already carrying the display name is untouched.
   const named = applyOwnerFacingSourceNames(guarded, sourceOverrides);
+  // Backticks are ASCII but not GSM-7. Rewrite them BEFORE the segment
+  // trim: otherwise a long summary whose only non-GSM chars are ticks is
+  // measured as UCS-2 and cut to 670 chars, then the later rewrite would
+  // have fit the untrimmed body as GSM-7.
+  const gsmNamed = named.replace(/`/g, "'");
   const budget = input.starFrame
     ? Math.max(0, input.maxChars - STAR_FRAME_CHARS)
     : input.maxChars;
@@ -3044,7 +3049,7 @@ export function composeIntakeLeadSms(input: {
   // briefing, and digest survive.
   const frame = (text: string): string =>
     input.starFrame ? `${STAR_ROW}\n${text.trim()}\n${STAR_ROW}` : text;
-  const trimmed = trimIntakeTranscriptMiddle(named, frame);
+  const trimmed = trimIntakeTranscriptMiddle(gsmNamed, frame);
   const body = trimmed.length > budget ? trimmed.slice(0, budget) : trimmed;
   return frame(body);
 }

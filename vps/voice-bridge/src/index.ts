@@ -1151,7 +1151,9 @@ async function sendIntakeLeadSms(params: {
       reloadAppUrl: SMS_RELOAD_APP_URL,
       reloadBearer: SMS_RELOAD_BEARER
     });
+    let retriedTooLarge = false;
     if (!res.ok && !res.capped && isTelnyxMessageTooLarge(res.status, res.body)) {
+      retriedTooLarge = true; // pragma: allowlist secret
       const retryText = fitOwnerSummarySms(smsText, { hard: true }); // pragma: allowlist secret
       console.warn("voice-bridge: owner summary SMS hit Telnyx 40302, retrying truncated", {
         callControlId,
@@ -1173,14 +1175,19 @@ async function sendIntakeLeadSms(params: {
         reloadBearer: SMS_RELOAD_BEARER
       });
     }
-    if (res.capped) {
+    // A first-send cap refusal stays warn-only: the once-per-window cap
+    // alert already fired. A 40302 retry that then hits the cap is
+    // different: the owner never got the summary, so email fallback
+    // still has to run.
+    if (res.capped && !retriedTooLarge) {
       console.warn("voice-bridge: intake SMS refused at monthly cap", res.body);
     } else if (!res.ok) {
       console.error("voice-bridge: intake SMS failed", res.status, res.body);
-      // Non-cap failure: the summary still reaches the owner by email /
-      // push / dashboard, and the failure is written to system_logs. The
-      // cap refusal above is not a failure for this purpose: the
-      // once-per-window cap alert already fired inside the delivery path.
+      // Send failure, including a 40302 retry that later hit the cap:
+      // the summary still reaches the owner by email / push / dashboard,
+      // and the failure is written to system_logs. A first-send cap
+      // refusal is not this branch: the once-per-window cap alert
+      // already fired inside the delivery path.
       const fallbackResult = await fallbackOwnerSummary(supabase, {
         businessId,
         callControlId,

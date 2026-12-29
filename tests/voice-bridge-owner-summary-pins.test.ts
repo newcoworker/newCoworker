@@ -40,6 +40,7 @@ describe("owner summary: exactly one per finished call", () => {
     expect(index).toContain('from "./owner-summary.js"');
     expect(index).toContain("fitOwnerSummarySms");
     expect(index).toContain("isTelnyxMessageTooLarge");
+    expect(index).toContain("retriedTooLarge");
   });
 
   it("claims the key and checks the durable record before composing", () => {
@@ -64,7 +65,7 @@ describe("owner summary: exactly one per finished call", () => {
     expect(fn).toContain("fitOwnerSummarySms(headerText)");
     expect(fn).toContain("isTelnyxMessageTooLarge(res.status, res.body)");
     // The fallback lives in the non-cap failure branch, not the cap branch.
-    const cappedAt = fn.indexOf("if (res.capped) {");
+    const cappedAt = fn.indexOf("if (res.capped && !retriedTooLarge) {");
     const failedAt = fn.indexOf("} else if (!res.ok) {");
     expect(cappedAt).toBeGreaterThan(-1);
     expect(failedAt).toBeGreaterThan(cappedAt);
@@ -77,9 +78,15 @@ describe("owner summary: exactly one per finished call", () => {
     const sentSlice = fn.slice(sentAt, sentAt + 300);
     expect(sentSlice).toContain("key: summaryKey,");
     // The cap branch only warns; the once-per-window cap alert already
-    // fired inside the delivery path.
-    const cappedBranch = fn.slice(fn.indexOf("if (res.capped) {"), fn.indexOf("} else if (!res.ok) {"));
+    // fired inside the delivery path. A 40302 retry that later hits the
+    // cap is not this branch: the first send already failed, so fallback
+    // still has to run.
+    const cappedBranch = fn.slice(
+      fn.indexOf("if (res.capped && !retriedTooLarge) {"),
+      fn.indexOf("} else if (!res.ok) {")
+    );
     expect(cappedBranch).not.toContain("fallbackOwnerSummary");
+    expect(fn).toContain("retriedTooLarge = true");
   });
 
   it("releases the in-process claim when the fallback post itself fails (D5)", () => {
