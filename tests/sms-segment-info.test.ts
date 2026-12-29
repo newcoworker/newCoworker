@@ -67,6 +67,25 @@ describe("smsSegmentInfo", () => {
     expect(info.exceedsUcs2SendableLimit).toBe(false);
   });
 
+  it("treats a backtick as UCS-2: it is ASCII but not in GSM-7", () => {
+    // Voice-bridge owner summaries quote muted tool lines such as
+    // "The `voicemail_reached` tool was successfully called." Telnyx
+    // then encodes the WHOLE body as UCS-2 (67 chars/part). Counting
+    // that body as GSM-7 is how a 999-char summary became 12+ parts
+    // and Telnyx 40302 rejected it (Amy, 2026-12-28).
+    const info = smsSegmentInfo("The `voicemail_reached` tool");
+    expect(info.encoding).toBe("ucs2");
+    expect(info.hasNonGsmChars).toBe(true); // pragma: allowlist secret
+  });
+
+  it("counts GSM-7 extended characters as two septets", () => {
+    // `[` `]` `{` `}` `\` `^` `~` `|` and euro each take an escape
+    // plus the character, so 80 brackets are 160 septets: still one
+    // segment. 81 brackets are 162 septets: two segments.
+    expect(smsSegmentInfo("[".repeat(80)).segments).toBe(1);
+    expect(smsSegmentInfo("[".repeat(81)).segments).toBe(2);
+  });
+
   it("does NOT flag emoji messages at exactly the cap", () => {
     // 670 chars total, last two are one emoji (2 UTF-16 units).
     const atCap = "a".repeat(UCS2_MAX_SENDABLE_CHARS - 2) + "\u{1F60A}";
@@ -135,6 +154,8 @@ describe("smsTextUnits", () => {
       ["a".repeat(161), 0],
       ["a".repeat(1342), 0],
       [`\u{1F60A}${"a".repeat(70)}`, 0],
+      ["The `voicemail_reached` tool was called.", 0],
+      ["[".repeat(81), 0],
       ["a".repeat(500), 1],
       ["", 3]
     ];

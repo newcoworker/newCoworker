@@ -74,6 +74,7 @@ import {
 } from "../_shared/sms_destination_rates.ts";
 import { alphaOwnerAlertProfile, withAlphaNoReplyLine } from "../_shared/alpha_sender.ts";
 import { systemLog } from "../_shared/system_log.ts";
+import { verifyNotificationsBearer } from "../_shared/notifications_bearer.ts";
 
 interface WebhookPayload {
   type: "INSERT" | "UPDATE" | "DELETE";
@@ -135,40 +136,16 @@ type ResolvedTargets = {
   routing: ContactOwnerTarget | null;
 };
 
-async function sha256(input: string): Promise<Uint8Array> {
-  return new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(input)));
-}
-
-function constantTimeEqual(a: Uint8Array, b: Uint8Array): boolean {
-  if (a.length !== b.length) return false;
-  let diff = 0;
-  for (let i = 0; i < a.length; i += 1) {
-    diff |= a[i] ^ b[i];
-  }
-  return diff === 0;
-}
-
 async function verifyRequest(req: Request): Promise<boolean> {
   const authHeader = req.headers.get("authorization") ?? "";
   const token = authHeader.replace(/^Bearer\s+/i, "").trim();
-  if (!token) return false;
-
-  const serviceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
-  const webhookToken = Deno.env.get("NOTIFICATIONS_WEBHOOK_TOKEN") ?? "";
-
-  const tokenHash = await sha256(token);
-
-  if (serviceKey) {
-    const serviceHash = await sha256(serviceKey);
-    if (constantTimeEqual(tokenHash, serviceHash)) return true;
-  }
-
-  if (webhookToken) {
-    const webhookHash = await sha256(webhookToken);
-    if (constantTimeEqual(tokenHash, webhookHash)) return true;
-  }
-
-  return false;
+  return verifyNotificationsBearer({
+    token,
+    serviceKey: Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "",
+    secretKey: Deno.env.get("SUPABASE_SECRET_KEY") ?? "",
+    webhookToken: Deno.env.get("NOTIFICATIONS_WEBHOOK_TOKEN") ?? "",
+    supabaseUrl: Deno.env.get("SUPABASE_URL") ?? ""
+  });
 }
 
 // ─── Unsubscribe URL ─────────────────────────────────────────────────────────
