@@ -3,8 +3,11 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { GEMINI_PRICES_PER_1M } from "@/lib/billing/ai-spend-meter";
 import {
+  canonicalGeminiPriceId,
   classifyThinkingProbe,
+  deprecatedGeminiModel,
   evaluateListedModels,
+  extractGeminiProbeErrorMessage,
   findNewerCandidates,
   formatEvalReport,
   highestInOutPair,
@@ -68,10 +71,58 @@ describe("classifyThinkingProbe", () => {
   });
 });
 
+describe("extractGeminiProbeErrorMessage", () => {
+  it("saves Google's message from generateContent and OpenAI-compat failures", () => {
+    expect(
+      extractGeminiProbeErrorMessage(
+        404,
+        JSON.stringify({
+          error: {
+            code: 404,
+            message: "models/gemini-4-argon is not found for API version v1beta",
+            status: "NOT_FOUND"
+          }
+        })
+      )
+    ).toBe("models/gemini-4-argon is not found for API version v1beta");
+    expect(
+      extractGeminiProbeErrorMessage(
+        400,
+        JSON.stringify({ error: { message: "Thinking level MINIMAL is not supported" } })
+      )
+    ).toBe("Thinking level MINIMAL is not supported");
+    expect(extractGeminiProbeErrorMessage(400, JSON.stringify({ error: "bad request" }))).toBe(
+      "bad request"
+    );
+    expect(extractGeminiProbeErrorMessage(500, JSON.stringify({ message: "backend error" }))).toBe(
+      "backend error"
+    );
+  });
+
+  it("keeps plain-text failures and ignores success or empty bodies", () => {
+    expect(extractGeminiProbeErrorMessage(503, "  Service\n unavailable  ")).toBe(
+      "Service unavailable"
+    );
+    expect(extractGeminiProbeErrorMessage(200, JSON.stringify({ error: { message: "no" } }))).toBeUndefined();
+    expect(extractGeminiProbeErrorMessage(500, "   ")).toBeUndefined();
+    expect(extractGeminiProbeErrorMessage(500, JSON.stringify({ error: {} }))).toBe(
+      '{"error":{}}'
+    );
+    expect(extractGeminiProbeErrorMessage(500, "<html><body>Proxy error</body></html>")).toBe(
+      "Proxy error"
+    );
+    expect(extractGeminiProbeErrorMessage(500, "<html><body></body></html>")).toBeUndefined();
+    expect(extractGeminiProbeErrorMessage(500, "x".repeat(1001))).toHaveLength(1000);
+  });
+});
+
 describe("tablePriceFor / predecessorPriceFor", () => {
   it("returns null for unknown table keys instead of the meter default", () => {
     expect(tablePriceFor("gemini-9.9-flash", PRICES)).toBeNull();
     expect(tablePriceFor("gemini-3.7-flash", PRICES)).toEqual({ in: 1.5, out: 7.5 });
+    expect(
+      tablePriceFor("gemini-helium", { "gemini-4-helium": { in: 1.5, out: 7.5 } })
+    ).toEqual({ in: 1.5, out: 7.5 });
   });
 
   it("inherits the newest older same-family pin price", () => {
@@ -198,6 +249,83 @@ describe("parsePublishedGeminiPrices / highestInOutPair", () => {
     expect(parsePublishedGeminiPrices(html)["gemini-3.9-flash"]).toEqual({ in: 0.8, out: 4 });
   });
 
+  it("reads the Standard tab even when Priority markup comes first and rows are long", () => {
+    const padding = "x".repeat(700);
+    const html = `
+      <h2 data-text="Gemini Hydrogen" id="gemini-4-hydrogen">Gemini Hydrogen</h2>
+      <div role="tab">Priority</div>
+      <table>
+        <tr><td>Input price</td><td>$2.70</td></tr>
+        <tr><td>Output price</td><td>$13.50</td></tr>
+        <tr><td>Context caching price</td><td>$0.135</td></tr>
+        <tr><td>Grounding with Google Search</td><td>then $14 per 1,000 requests</td></tr>
+      </table>
+      <div role="tab">Standard</div>
+      <table>
+        <tr><td>Input price</td><td data-padding="${padding}">Free of charge</td><td>$1.50</td></tr>
+        <tr><td>Output price (including thinking tokens)</td><td data-padding="${padding}">Free of charge</td><td>$7.50</td></tr>
+        <tr><td>Context caching price</td><td>$0.075</td></tr>
+        <tr><td>Grounding with Google Search</td><td>then $14 per 1,000 requests</td></tr>
+      </table>
+      <div role="tab">Batch</div>
+      <table>
+        <tr><td>Input price</td><td>$0.75</td></tr>
+        <tr><td>Output price</td><td>$3.75</td></tr>
+      </table>
+      <h2 id="gemini-helium">Gemini Helium</h2>
+      <div role="tab">Standard</div>
+      <table>
+        <tr><td>Input price</td><td>Free of charge</td><td>$1.50</td></tr>
+        <tr><td>Output price (including thinking tokens)</td><td>Free of charge</td><td>$7.50</td></tr>
+      </table>
+    `;
+    const parsed = parsePublishedGeminiPrices(html);
+    expect(parsed["gemini-4-hydrogen"]).toEqual({ in: 1.5, out: 7.5 });
+    expect(parsed["gemini-helium"]).toEqual({ in: 1.5, out: 7.5 });
+    expect(parsed["gemini-4-helium"]).toEqual({ in: 1.5, out: 7.5 });
+  });
+
+  it("skips a Standard tab label when the Standard panel comes after the tab list", () => {
+    const html = `
+      <h2 id="gemini-4-carbon">Gemini Carbon</h2>
+      <div role="tab">Standard</div><div role="tab">Batch</div><div role="tab">Priority</div>
+      <h3 id="standard-panel">Standard</h3>
+      <table>
+        <tr><td>Input price</td><td>$4.00</td></tr>
+        <tr><td>Output price</td><td>$20.00</td></tr>
+      </table>
+      <h3 id="batch-panel">Batch</h3>
+      <table>
+        <tr><td>Input price</td><td>$2.00</td></tr>
+        <tr><td>Output price</td><td>$10.00</td></tr>
+      </table>
+      <h2 id="gemini-4-neon">Gemini Neon</h2>
+      <h3 id="standard-neon">Standard</h3>
+      <table><tr><td>Input price</td><td>$3.00</td></tr></table>
+      <h3 id="priority-neon">Priority</h3>
+      <table>
+        <tr><td>Input price</td><td>$5.40</td></tr>
+        <tr><td>Output price</td><td>$27.00</td></tr>
+      </table>
+      <h2 id="gemini-4-xenon">Gemini Xenon</h2>
+      <h3 id="standard-xenon">Standard</h3>
+      <table><tr><td>Input price</td><td>$1.00</td></tr></table>
+    `;
+    const parsed = parsePublishedGeminiPrices(html);
+    expect(parsed["gemini-4-carbon"]).toEqual({ in: 4, out: 20 });
+    expect(parsed["gemini-4-neon"]).toBeUndefined();
+    expect(parsed["gemini-4-xenon"]).toBeUndefined();
+  });
+
+  it("parses the unversioned helium id from compact pricing text and aliases it", () => {
+    const parsed = parsePublishedGeminiPrices(
+      "gemini-helium input $1.50 output $7.50 gemini-4-hydrogen input $1.50 output $7.50"
+    );
+    expect(parsed["gemini-helium"]).toEqual({ in: 1.5, out: 7.5 });
+    expect(parsed["gemini-4-helium"]).toEqual({ in: 1.5, out: 7.5 });
+    expect(parsed["gemini-4-hydrogen"]).toEqual({ in: 1.5, out: 7.5 });
+  });
+
   it("skips HTML Standard rows that name Input/Output but have no dollar amounts", () => {
     const html = `
       <h2 id="gemini-9.4-flash"><h2 id="gemini-9.3-flash">Free</h2>
@@ -232,6 +360,24 @@ describe("resolveCandidatePrice", () => {
       price: null,
       source: "unknown"
     });
+  });
+
+  it("maps the gemini-4-helium alias to gemini-helium table and docs prices", () => {
+    expect(canonicalGeminiPriceId("models/gemini-4-helium")).toBe("gemini-helium");
+    expect(canonicalGeminiPriceId("gemini-4-hydrogen")).toBe("gemini-4-hydrogen");
+    expect(PRICES["gemini-helium"]).toEqual({ in: 1.5, out: 7.5 });
+    expect(PRICES["gemini-4-helium"]).toEqual({ in: 1.5, out: 7.5 });
+    expect(PRICES["gemini-4-hydrogen"]).toEqual({ in: 1.5, out: 7.5 });
+    expect(
+      resolveCandidatePrice("gemini-4-helium", GEMINI_MODEL_PINS, {}, {
+        "gemini-helium": { in: 1.5, out: 7.5 }
+      })
+    ).toEqual({ price: { in: 1.5, out: 7.5 }, source: "docs" });
+    expect(
+      resolveCandidatePrice("gemini-4-helium", GEMINI_MODEL_PINS, {
+        "gemini-helium": { in: 1.5, out: 7.5 }
+      })
+    ).toEqual({ price: { in: 1.5, out: 7.5 }, source: "table" });
   });
 
   it("ignores a docs intro promo that undercuts the post-intro predecessor", () => {
@@ -418,6 +564,45 @@ describe("recommendForPin", () => {
       acceptsFamilies: ["flagship"]
     });
     expect(() => recommendForPin(bad, "gemini-3.9-flash", ctx)).toThrow(/unparseable default/);
+  });
+});
+
+describe("deprecated Gemini models", () => {
+  it("records Argon's deprecation date and Google replacements", () => {
+    expect(deprecatedGeminiModel("models/gemini-4-argon")).toEqual({
+      id: "gemini-4-argon",
+      deprecatedOn: "2026-12-15",
+      replacements: ["gemini-4-carbon", "gemini-4-neon"]
+    });
+    expect(deprecatedGeminiModel("gemini-4-carbon")).toBeNull();
+  });
+  it("does not surface gemini-4-argon as a candidate and reports its replacements", () => {
+    expect(
+      findNewerCandidates(["gemini-4-argon", "gemini-4-neon"], GEMINI_MODEL_PINS, PRICES)
+    ).toEqual(["gemini-4-neon"]);
+    const report = evaluateListedModels({
+      listedIds: ["gemini-4-argon"],
+      pins: GEMINI_MODEL_PINS,
+      probes: {},
+      prices: PRICES,
+      generatedAt: "t"
+    });
+    expect(report.newerThanPins).toEqual([]);
+    expect(formatEvalReport(report)).toContain(
+      "Deprecated listed model: gemini-4-argon (deprecated 2026-12-15; Google replacements: gemini-4-carbon, gemini-4-neon)."
+    );
+  });
+
+  it("skips gemini-4-argon on every pin even if a caller probes it", () => {
+    const rec = recommendForPin(pinByIdRequired("voice-task"), "gemini-4-argon", {
+      probe: okProbe("gemini-4-argon"),
+      candidatePrice: { in: 1.5, out: 7.5 },
+      pinPrice: { in: 1.5, out: 7.5 }
+    });
+    expect(rec.verdict).toBe("skip");
+    expect(rec.reasons.join(" ")).toContain("Deprecated 2026-12-15");
+    expect(rec.reasons.join(" ")).toContain("gemini-4-carbon");
+    expect(rec.reasons.join(" ")).toContain("gemini-4-neon");
   });
 });
 
@@ -734,6 +919,35 @@ describe("formatEvalReport", () => {
     expect(reportHasAdopt(report)).toBe(false);
   });
 
+  it("prints Google's failed-probe messages, not only HTTP statuses", () => {
+    const probe: CandidateProbe = {
+      ...okProbe("gemini-3.9-flash"),
+      generateContent: {
+        ok: false,
+        status: 404,
+        errorMessage: "models/gemini-3.9-flash is not found"
+      },
+      openAiCompat: { ok: false, status: 404, errorMessage: "model not found" },
+      thinkingMinimal: "unknown",
+      thinkingLow: "unknown",
+      thinkingMinimalError: "minimal probe failed",
+      thinkingLowError: "low probe failed"
+    };
+    const report = evaluateListedModels({
+      listedIds: ["gemini-3.9-flash"],
+      pins: GEMINI_MODEL_PINS,
+      probes: { "gemini-3.9-flash": probe },
+      prices: PRICES,
+      generatedAt: "t"
+    });
+    const text = formatEvalReport(report);
+    expect(text).toContain("generateContent error: models/gemini-3.9-flash is not found");
+    expect(text).toContain("openai error: model not found");
+    expect(text).toContain("thinking.minimal error: minimal probe failed");
+    expect(text).toContain("thinking.low error: low probe failed");
+    expect(text).toContain("generateContent failed HTTP 404: models/gemini-3.9-flash is not found");
+  });
+
   it("prints price unknown when the candidate has no rate", () => {
     const report = evaluateListedModels({
       listedIds: ["gemini-9.9-flash"],
@@ -773,6 +987,8 @@ describe("debug/gemini-model-eval.ts", () => {
     expect(src).not.toMatch(/process\.argv\.includes\(["']--model["']\)/);
     expect(src).toContain("listGeminiModels");
     expect(src).toContain("findNewerCandidates(listed, GEMINI_MODEL_PINS, textPrices())");
+    expect(src).toContain("extractGeminiProbeErrorMessage");
+    expect(src).toContain("https://aistudio.google.com/docs/pricing");
   });
 });
 

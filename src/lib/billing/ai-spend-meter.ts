@@ -128,7 +128,15 @@ export const GEMINI_PRICES_PER_1M: Record<string, GeminiPricePer1M> = {
   // Gemini 3.8 Flash (on models.list by 2026-09-03): replaces 3.7-flash as
   // the flagship default. Same post-intro list rate as 3.7 ($1.50/$7.50).
   // Meter the post-intro rate even if a launch promo exists.
-  "gemini-3.8-flash": { in: 1.5, out: 7.5 }
+  "gemini-3.8-flash": { in: 1.5, out: 7.5 },
+  // Gemini Helium and Hydrogen Standard list price, verified against
+  // Google's pricing page 2026-12-30. models.list returns the
+  // gemini-4-helium alias; Google prices the unversioned gemini-helium id.
+  // Priced ahead of any adoption decision so the eval and meter use the
+  // real Standard rate, not Priority or grounding figures.
+  "gemini-helium": { in: 1.5, out: 7.5 },
+  "gemini-4-helium": { in: 1.5, out: 7.5 },
+  "gemini-4-hydrogen": { in: 1.5, out: 7.5 }
 };
 
 /**

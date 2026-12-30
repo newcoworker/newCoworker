@@ -19,20 +19,22 @@ import { GEMINI_MODEL_PINS } from "../src/lib/gemini-model-pins.ts";
 import {
   classifyThinkingProbe,
   evaluateListedModels,
+  extractGeminiProbeErrorMessage,
   findNewerCandidates,
   formatEvalReport,
   parsePublishedGeminiPrices,
   reportHasAdopt,
   reportHasWait,
   type CandidateProbe,
-  type GeminiPrice
+  type GeminiPrice,
+  type RouteProbe
 } from "../src/lib/gemini-model-eval.ts";
 
 loadEnv();
 
 const GENERATE_URL = "https://generativelanguage.googleapis.com/v1beta/models";
 const OPENAI_URL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions";
-const PRICING_URL = "https://ai.google.dev/gemini-api/docs/pricing";
+const PRICING_URL = "https://aistudio.google.com/docs/pricing";
 
 function argValue(flag: string): string | null {
   const idx = process.argv.indexOf(flag);
@@ -118,26 +120,32 @@ async function probeOpenAi(apiKey: string, model: string): Promise<{ status: num
   return { status: res.status, body };
 }
 
+function routeProbe(result: { status: number; body: string }): RouteProbe {
+  const errorMessage = extractGeminiProbeErrorMessage(result.status, result.body);
+  return {
+    ok: result.status >= 200 && result.status < 300,
+    status: result.status,
+    excerpt: result.body.slice(0, 180),
+    ...(errorMessage ? { errorMessage } : {})
+  };
+}
+
 async function probeCandidate(apiKey: string, model: string, listed: boolean): Promise<CandidateProbe> {
   const plain = await probeGenerate(apiKey, model);
   const minimal = await probeGenerate(apiKey, model, "minimal");
   const low = await probeGenerate(apiKey, model, "low");
   const openai = await probeOpenAi(apiKey, model);
+  const thinkingMinimalError = extractGeminiProbeErrorMessage(minimal.status, minimal.body);
+  const thinkingLowError = extractGeminiProbeErrorMessage(low.status, low.body);
   return {
     model,
     listed,
-    generateContent: {
-      ok: plain.status >= 200 && plain.status < 300,
-      status: plain.status,
-      excerpt: plain.body.slice(0, 180)
-    },
-    openAiCompat: {
-      ok: openai.status >= 200 && openai.status < 300,
-      status: openai.status,
-      excerpt: openai.body.slice(0, 180)
-    },
+    generateContent: routeProbe(plain),
+    openAiCompat: routeProbe(openai),
     thinkingMinimal: classifyThinkingProbe(minimal.status, minimal.body),
-    thinkingLow: classifyThinkingProbe(low.status, low.body)
+    thinkingLow: classifyThinkingProbe(low.status, low.body),
+    ...(thinkingMinimalError ? { thinkingMinimalError } : {}),
+    ...(thinkingLowError ? { thinkingLowError } : {})
   };
 }
 

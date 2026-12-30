@@ -175,4 +175,8 @@ npx tsx debug/gemini-model-eval.ts
 
 Weekly Action: `.github/workflows/gemini-model-eval.yml`. Procedure:
 `.cursor/skills/gemini-model-eval/SKILL.md`. Use the `internal-ci-debug`
-key, never the tenant key.
+key, never the tenant key. Deprecated ids still listed by Google are
+reported with their replacements and are never candidates or pins.
+Failed probes include Google's error message. The listed
+`gemini-4-helium` alias prices as `gemini-helium`; Helium and
+`gemini-4-hydrogen` are $1.50/$7.50 per 1M on Standard.

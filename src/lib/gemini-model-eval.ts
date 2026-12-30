@@ -9,6 +9,8 @@
  *   - A pricier flagship must not land on the SMS/lite pin
  *     (3.5-flash was a poor deal at ~$0.026/turn vs ~$0.004).
  *   - Preview / cyber / -latest ids are never fleet defaults.
+ *   - Deprecated ids are never candidates, even while models.list still
+ *     returns them (gemini-4-argon, deprecated 2026-12-15).
  *   - Live audio pins are never auto-adopted.
  *   - thinkingLevel "minimal" rejecting is not a blocker (PR #1372 retries).
  */
@@ -29,6 +31,8 @@ export type RouteProbe = {
   ok: boolean;
   status: number;
   excerpt?: string;
+  /** Google's own error message on a failed probe, not just the HTTP status. */
+  errorMessage?: string;
 };
 
 export type ThinkingProbe = "supported" | "rejected" | "unknown";
@@ -40,7 +44,90 @@ export type CandidateProbe = {
   openAiCompat: RouteProbe;
   thinkingMinimal: ThinkingProbe;
   thinkingLow: ThinkingProbe;
+  thinkingMinimalError?: string;
+  thinkingLowError?: string;
 };
+
+export type GeminiDeprecatedModel = {
+  id: string;
+  deprecatedOn: string;
+  replacements: string[];
+};
+
+/**
+ * Ids Google has deprecated but may still return from models.list.
+ * They are reported for visibility, never probed as adoption candidates
+ * and never pinned. Argon was deprecated 2026-12-15; Google named Carbon
+ * and Neon as the replacements. That is not a decision to pin either one.
+ */
+export const GEMINI_DEPRECATED_MODELS: readonly GeminiDeprecatedModel[] = [
+  {
+    id: "gemini-4-argon",
+    deprecatedOn: "2026-12-15",
+    replacements: ["gemini-4-carbon", "gemini-4-neon"]
+  }
+];
+
+/**
+ * Listed alias -> the id Google prices. models.list returns
+ * gemini-4-helium, while the pricing page section is gemini-helium
+ * ($1.50/$7.50 per 1M on Standard, verified 2026-12-30).
+ */
+export const GEMINI_MODEL_PRICE_ALIASES: Record<string, string> = {
+  "gemini-4-helium": "gemini-helium"
+};
+
+function normalizeGeminiModelId(raw: string): string {
+  return raw.trim().replace(/^models\//i, "").toLowerCase();
+}
+
+export function deprecatedGeminiModel(raw: string): GeminiDeprecatedModel | null {
+  const id = normalizeGeminiModelId(raw);
+  return GEMINI_DEPRECATED_MODELS.find((model) => model.id === id) ?? null;
+}
+
+export function canonicalGeminiPriceId(raw: string): string {
+  const id = normalizeGeminiModelId(raw);
+  return GEMINI_MODEL_PRICE_ALIASES[id] ?? id;
+}
+
+function cleanProbeErrorMessage(raw: string): string | undefined {
+  const cleaned = raw
+    .replace(/<[^>]+>/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) return undefined;
+  return cleaned.length > 1000 ? `${cleaned.slice(0, 997)}...` : cleaned;
+}
+
+/**
+ * Pull Google's error message out of a failed probe body. generateContent
+ * returns `{ error: { message } }`; the OpenAI-compat route uses the same
+ * shape or a string error. A non-JSON body is kept as plain text so the
+ * report never reduces a failure to only an HTTP status.
+ */
+export function extractGeminiProbeErrorMessage(
+  status: number,
+  body: string
+): string | undefined {
+  if (status >= 200 && status < 300) return undefined;
+  const trimmed = body.trim();
+  if (!trimmed) return undefined;
+  try {
+    const parsed = JSON.parse(trimmed) as {
+      error?: { message?: unknown } | string;
+      message?: unknown;
+    };
+    if (typeof parsed.error === "string") return cleanProbeErrorMessage(parsed.error);
+    if (parsed.error && typeof parsed.error.message === "string") {
+      return cleanProbeErrorMessage(parsed.error.message);
+    }
+    if (typeof parsed.message === "string") return cleanProbeErrorMessage(parsed.message);
+  } catch {
+    return cleanProbeErrorMessage(trimmed);
+  }
+  return cleanProbeErrorMessage(trimmed);
+}
 
 export type AdoptionVerdict = "adopt" | "skip" | "wait" | "already";
 
@@ -65,6 +152,10 @@ export function classifyThinkingProbe(status: number, body: string): ThinkingPro
   if (status >= 200 && status < 300) return "supported";
   if (isThinkingLevelRejection(status, body)) return "rejected";
   return "unknown";
+}
+
+function probeErrorDetail(probe: RouteProbe): string {
+  return probe.errorMessage ? `: ${probe.errorMessage}` : "";
 }
 
 function priceNotWorse(candidate: GeminiPrice, current: GeminiPrice): boolean {
@@ -131,6 +222,17 @@ export function recommendForPin(
     };
   }
 
+  const deprecated = deprecatedGeminiModel(candidate.id);
+  if (deprecated) {
+    return {
+      ...base,
+      verdict: "skip",
+      reasons: [
+        `Deprecated ${deprecated.deprecatedOn} by Google; never pin it. Google replacements: ${deprecated.replacements.join(", ")}.`
+      ]
+    };
+  }
+
   if (candidate.unstable) {
     return {
       ...base,
@@ -184,7 +286,7 @@ export function recommendForPin(
       ...base,
       verdict: "skip",
       reasons: [
-        `generateContent failed HTTP ${ctx.probe.generateContent.status}. A 404 id must never become a default (gemini-3.1-flash, PR #655).`
+        `generateContent failed HTTP ${ctx.probe.generateContent.status}${probeErrorDetail(ctx.probe.generateContent)}. A 404 id must never become a default (gemini-3.1-flash, PR #655).`
       ]
     };
   }
@@ -194,7 +296,7 @@ export function recommendForPin(
       ...base,
       verdict: "skip",
       reasons: [
-        `OpenAI-compat failed HTTP ${ctx.probe.openAiCompat.status}. voice_task and SMS reach Gemini through the llm-router, which uses that route.`
+        `OpenAI-compat failed HTTP ${ctx.probe.openAiCompat.status}${probeErrorDetail(ctx.probe.openAiCompat)}. voice_task and SMS reach Gemini through the llm-router, which uses that route.`
       ]
     };
   }
@@ -247,7 +349,7 @@ export function recommendForPin(
 }
 
 function stripAndParseId(raw: string): string {
-  return raw.trim().replace(/^models\//i, "").toLowerCase();
+  return normalizeGeminiModelId(raw);
 }
 
 function stripAndParse(raw: string): GeminiParsedModel | null {
@@ -306,7 +408,7 @@ export function findNewerCandidates(
   const out: string[] = [];
   for (const raw of listedIds) {
     const parsed = parseGeminiModelId(raw);
-    if (!parsed || parsed.unstable) continue;
+    if (!parsed || parsed.unstable || deprecatedGeminiModel(parsed.id)) continue;
     if (parsed.family === "other" || parsed.family === "pro") {
       continue;
     }
@@ -366,8 +468,19 @@ export function tablePriceFor(
   model: string,
   prices: Record<string, GeminiPrice>
 ): GeminiPrice | null {
-  const key = model.trim();
-  return Object.prototype.hasOwnProperty.call(prices, key) ? prices[key] : null;
+  const id = normalizeGeminiModelId(model);
+  const keys = [
+    model.trim(),
+    id,
+    canonicalGeminiPriceId(id),
+    ...Object.entries(GEMINI_MODEL_PRICE_ALIASES)
+      .filter(([, target]) => target === id)
+      .map(([alias]) => alias)
+  ];
+  for (const key of [...new Set(keys)]) {
+    if (Object.prototype.hasOwnProperty.call(prices, key)) return prices[key];
+  }
+  return null;
 }
 
 /**
@@ -419,14 +532,27 @@ export function parsePublishedGeminiPrices(text: string): Record<string, GeminiP
   return parseCompactPublishedPrices(text);
 }
 
+function addPublishedPriceWithAliases(
+  out: Record<string, GeminiPrice>,
+  id: string,
+  pair: GeminiPrice
+): void {
+  out[id] = pair;
+  out[canonicalGeminiPriceId(id)] = pair;
+  for (const [alias, target] of Object.entries(GEMINI_MODEL_PRICE_ALIASES)) {
+    if (target === id) out[alias] = pair;
+  }
+}
+
 function parsePricingPageHtml(text: string): Record<string, GeminiPrice> {
   const out: Record<string, GeminiPrice> = {};
-  const sectionRe = /<h2 id="(gemini-[^"]+)"[^>]*>([\s\S]*?)(?=<h2 id="gemini-|$)/gi;
+  const sectionRe =
+    /<h2\b[^>]*\bid="(gemini-[^"]+)"[^>]*>([\s\S]*?)(?=<h2\b[^>]*\bid="gemini-|$)/gi;
   for (const match of text.matchAll(sectionRe)) {
     const id = match[1].toLowerCase();
     if (isUnstableGeminiId(id)) continue;
     const pair = parseStandardTablePrices(match[2] || "");
-    if (pair) out[id] = pair;
+    if (pair) addPublishedPriceWithAliases(out, id, pair);
   }
   return out;
 }
@@ -442,23 +568,57 @@ function parseStandardTablePrices(section: string): GeminiPrice | null {
   return { in: inn, out: outp };
 }
 
-/** Cut before Batch/Flex/Priority h3s so those SKUs cannot replace Standard. */
+function tierMarkerIndexes(section: string, tier: string): number[] {
+  const markerRe = new RegExp(
+    `(?:<h[1-6]\\b[^>]*\\bid=["']${tier}(?:[-"'])` +
+      `|<h[1-6]\\b[^>]*>\\s*${tier}\\s*</h[1-6]>` +
+      `|<[^>]+\\brole=["']tab["'][^>]*>\\s*${tier}\\s*</[^>]+>` +
+      `|<[^>]+\\bid=["']${tier}(?:[-"']))`,
+    "gi"
+  );
+  return [...section.matchAll(markerRe)].map((match) => match.index);
+}
+
+function nextTierMarkerIndex(section: string, from: number): number | null {
+  const indexes = ["batch", "flex", "priority", "contributor"]
+    .flatMap((tier) => tierMarkerIndexes(section, tier))
+    .filter((index) => index > from);
+  return indexes.length > 0 ? Math.min(...indexes) : null;
+}
+
+/**
+ * Isolate the Standard SKU. Google's page has used headings and tabs, and
+ * non-Standard panels can appear first in the markup. Reading the first
+ * Input/Output rows in the whole model section can therefore record
+ * Priority rates, cached-input rates, or the $14 grounding fee as the
+ * Standard token price. A tab list can also name Standard before the
+ * panels, so prefer the first Standard slice that actually has both rows.
+ */
 function standardSkuSection(section: string): string {
-  const cuts = [
-    section.search(/<h3\b[^>]*id="batch/i),
-    section.search(/<h3\b[^>]*>\s*Batch\b/i)
-  ].filter((n) => n >= 0);
-  return cuts.length === 0 ? section : section.slice(0, Math.min(...cuts));
+  const starts = tierMarkerIndexes(section, "standard");
+  for (const start of starts) {
+    const end = nextTierMarkerIndex(section, start);
+    const slice = section.slice(start, end ?? undefined);
+    if (/Input price/i.test(slice) && /Output price/i.test(slice)) return slice;
+  }
+  if (starts.length > 0) {
+    const start = starts[0];
+    const end = nextTierMarkerIndex(section, start);
+    return section.slice(start, end ?? undefined);
+  }
+  const batch = nextTierMarkerIndex(section, -1);
+  return batch === null ? section : section.slice(0, batch);
 }
 
 function rowAfterLabel(html: string, label: RegExp): string | null {
+  for (const match of html.matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/gi)) {
+    if (label.test(match[1])) return match[1];
+  }
   const idx = html.search(label);
   if (idx < 0) return null;
   const slice = html.slice(idx);
-  const trEnd = slice.search(/<\/tr>/i);
   const nextLabel = slice.slice(1).search(/Input price|Output price|Context caching|Grounding with/i);
-  let end = Math.min(slice.length, 500);
-  if (trEnd >= 0) end = Math.min(end, trEnd);
+  let end = Math.min(slice.length, 2000);
   if (nextLabel >= 0) end = Math.min(end, nextLabel + 1);
   return slice.slice(0, end);
 }
@@ -477,9 +637,10 @@ function dollarAmounts(text: string): number[] {
 function parseCompactPublishedPrices(text: string): Record<string, GeminiPrice> {
   const out: Record<string, GeminiPrice> = {};
   const compact = text.replace(/\s+/g, " ");
-  const chunks = compact.split(/(?=gemini-\d)/i);
+  const chunks = compact.split(/(?=gemini-(?:\d|helium(?:\b|-)))/i);
   for (const chunk of chunks) {
-    const idMatch = /^(gemini-\d+(?:\.\d+)?(?:-[a-z0-9.]+)*)/i.exec(chunk.trim());
+    const idMatch =
+      /^(gemini-(?:\d+(?:\.\d+)?(?:-[a-z0-9.]+)*|helium(?:-[a-z0-9.]+)*))/i.exec(chunk.trim());
     if (!idMatch) continue;
     const id = idMatch[1].toLowerCase();
     if (isUnstableGeminiId(id)) continue;
@@ -487,7 +648,7 @@ function parseCompactPublishedPrices(text: string): Record<string, GeminiPrice> 
     if (!pair) continue;
     const prev = out[id];
     if (!prev || prev.in + prev.out < pair.in + pair.out) {
-      out[id] = pair;
+      addPublishedPriceWithAliases(out, id, pair);
     }
   }
   return out;
@@ -514,7 +675,7 @@ export function resolveCandidatePrice(
   published: Record<string, GeminiPrice> = {},
   cliPrice: GeminiPrice | null = null
 ): ResolvedPrice {
-  const id = candidateId.trim().replace(/^models\//i, "").toLowerCase();
+  const id = normalizeGeminiModelId(candidateId);
   if (cliPrice) return { price: cliPrice, source: "cli" };
   const fromTable = tablePriceFor(id, prices);
   if (fromTable) return { price: fromTable, source: "table" };
@@ -561,9 +722,15 @@ export function evaluateListedModels(args: {
   generatedAt: string;
 }): EvalReport {
   const newerThanPins = findNewerCandidates(args.listedIds, args.pins, args.prices);
-  const listedSet = new Set(
-    args.listedIds.map((id) => id.trim().replace(/^models\//i, "").toLowerCase())
-  );
+  const listedSet = new Set(args.listedIds.map((id) => normalizeGeminiModelId(id)));
+  const deprecatedListed = [
+    ...new Map(
+      args.listedIds
+        .map((id) => deprecatedGeminiModel(id))
+        .filter((model): model is GeminiDeprecatedModel => model !== null)
+        .map((model) => [model.id, model])
+    ).values()
+  ];
   const evaluations: CandidateEvaluation[] = newerThanPins.map((candidate) => {
     const probe =
       args.probes[candidate] ?? missingProbe(candidate, listedSet.has(candidate));
@@ -589,6 +756,7 @@ export function evaluateListedModels(args: {
     generatedAt: args.generatedAt,
     listedCount: args.listedIds.length,
     newerThanPins,
+    deprecatedListed,
     evaluations
   };
 }
@@ -597,6 +765,7 @@ export type EvalReport = {
   generatedAt: string;
   listedCount: number;
   newerThanPins: string[];
+  deprecatedListed: GeminiDeprecatedModel[];
   evaluations: CandidateEvaluation[];
 };
 
@@ -607,6 +776,11 @@ export function formatEvalReport(report: EvalReport): string {
   lines.push(`Google listed ${report.listedCount} model(s). Newer than our pins: ${
     report.newerThanPins.length > 0 ? report.newerThanPins.join(", ") : "(none)"
   }.`);
+  for (const model of report.deprecatedListed) {
+    lines.push(
+      `Deprecated listed model: ${model.id} (deprecated ${model.deprecatedOn}; Google replacements: ${model.replacements.join(", ")}).`
+    );
+  }
   if (report.evaluations.length === 0) {
     lines.push("");
     lines.push("No candidates evaluated.");
@@ -618,6 +792,18 @@ export function formatEvalReport(report: EvalReport): string {
     lines.push(
       `listed=${ev.probe.listed} generateContent=${probeLabel(ev.probe.generateContent)} openai=${probeLabel(ev.probe.openAiCompat)} thinking.minimal=${ev.probe.thinkingMinimal} thinking.low=${ev.probe.thinkingLow}`
     );
+    if (ev.probe.generateContent.errorMessage) {
+      lines.push(`generateContent error: ${ev.probe.generateContent.errorMessage}`);
+    }
+    if (ev.probe.openAiCompat.errorMessage) {
+      lines.push(`openai error: ${ev.probe.openAiCompat.errorMessage}`);
+    }
+    if (ev.probe.thinkingMinimalError) {
+      lines.push(`thinking.minimal error: ${ev.probe.thinkingMinimalError}`);
+    }
+    if (ev.probe.thinkingLowError) {
+      lines.push(`thinking.low error: ${ev.probe.thinkingLowError}`);
+    }
     const priceLine =
       ev.price === null
         ? "price: unknown"
