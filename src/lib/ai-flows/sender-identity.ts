@@ -502,13 +502,17 @@ function mentionsName(text: string, name: string | null | undefined): boolean {
   // [joe, s, diner]), and a name whose apostrophe is outside the
   // name-side check above keeps its final s part. Deleting every
   // possessive 's from the message made those names fail to match a
-  // message containing the full name, so the message is compared both
-  // with and without the stripping (PR #2594 review).
+  // message containing the full name, so raw tokens are also compared,
+  // but only against a full multi-part name group. A raw possessive s
+  // must never satisfy a lone neighboring name part beside a common
+  // word, or an ordinary possessive would clear the warning when the
+  // business name is absent (PR #2594 review).
   const strippedTokens = nameTokens(text.replace(/['\u2019]s(?![\p{L}\p{N}])/giu, ""));
   const rawTokens = nameTokens(text);
-  const matchesTokens = (textTokens: string[]): boolean => {
+  const matchesTokens = (textTokens: string[], multiPartOnly = false): boolean => {
     const textSet = new Set(textTokens);
     return groups.some((parts) => {
+      if (multiPartOnly && parts.length === 1) return false;
       if (parts.length > 1) {
         for (let i = 0; i + parts.length <= textTokens.length; i++) {
           let consecutive = true;
@@ -537,7 +541,7 @@ function mentionsName(text: string, name: string | null | undefined): boolean {
       );
     });
   };
-  return matchesTokens(strippedTokens) || matchesTokens(rawTokens);
+  return matchesTokens(strippedTokens) || matchesTokens(rawTokens, true);
 }
 
 function hasIdentityVar(text: string): boolean {

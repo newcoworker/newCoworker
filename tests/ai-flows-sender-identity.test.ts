@@ -494,6 +494,20 @@ describe("findSenderIdentityWarnings", () => {
     ).toEqual([]);
   });
 
+  it("does not let a raw possessive s satisfy a lone neighboring name part", () => {
+    // Bugbot on PR #2594 (PRRT_kwDOOKLE_c7Km2le): comparing raw message
+    // tokens let an ordinary possessive beside a common name word count
+    // as the neighboring s part from Joe's-Diner, clearing the warning
+    // even though the business name is absent. Raw tokens may satisfy
+    // only a full multi-part name group, never a lone neighboring part.
+    expect(
+      findSenderIdentityWarnings(
+        defWithSteps([SMS("s1", "Your dental's appointment is tomorrow.")]),
+        { businessName: "Joe's-Diner Dental" }
+      )
+    ).toHaveLength(1);
+  });
+
   it("does not match Lane inside plane", () => {
     expect(
       findSenderIdentityWarnings(
