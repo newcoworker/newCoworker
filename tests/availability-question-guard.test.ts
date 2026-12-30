@@ -465,7 +465,12 @@ describe("availability question edge cases", () => {
 
 describe("availability question branch coverage", () => {
   it("generic booking links count and tenant link parsing ignores noise", async () => {
-    expect(replyNeedsAvailabilityQuestionCheck("Book: https://example.com/schedule", ASK)).toBe(false);
+    expect(
+      replyNeedsAvailabilityQuestionCheck(
+        "James will follow up, or book here: https://example.com/schedule",
+        ASK
+      )
+    ).toBe(false);
     const tenantLink = "https://calendly.com/example/named";
     const { result } = await run(
       {
@@ -556,6 +561,21 @@ describe("availability question branch coverage", () => {
 describe("availability question final branches", () => {
   it("handoff with a known booking link does not trigger", () => {
     expect(replyNeedsAvailabilityQuestionCheck(`James will follow up. Book here: ${LINK}`, ASK)).toBe(false);
+  });
+
+  it("handoff with only a non-booking link still triggers", () => {
+    expect(
+      replyNeedsAvailabilityQuestionCheck(
+        "James will follow up. See https://example.com/about for details.",
+        ASK
+      )
+    ).toBe(true);
+    expect(
+      replyNeedsAvailabilityQuestionCheck(
+        "James will follow up. See https://example.com/about or https://example.com/reschedule",
+        ASK
+      )
+    ).toBe(false);
   });
 
   it("before Thanksgiving in October stays in the same year", () => {
