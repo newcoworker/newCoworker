@@ -7,31 +7,30 @@ import ts from "typescript";
 /**
  * TypeScript 7 side-by-side setup (PR #2285).
  *
- * TypeScript 7 ships no compiler API, so the repo runs the two versions
- * side by side, exactly as the TS 7 announcement documents ("Running
- * Side-by-Side with TypeScript 6.0"):
+ * The repo runs the two versions side by side, exactly as the TS 7
+ * announcement documents ("Running Side-by-Side with TypeScript 6.0"):
  *
  *   - `typescript` is the TS 6 API via an npm alias, so typescript-eslint
- *     and the residency-read scanner keep working.
- *   - `@typescript/native` is the native TS 7 compiler, and it provides
- *     the `tsc` binary, so `npx tsc --noEmit` typechecks with TS 7.
+ *     keeps working. It is the only consumer left: the residency-read
+ *     scanner moved to the TS 7.1 standalone parser APIs
+ *     (`typescript/sync` and `typescript/ast`) in the #2550 interim step.
+ *   - `@typescript/native` is the native TS 7 compiler at 7.1 or newer,
+ *     and it provides the `tsc` binary, so `npx tsc --noEmit` typechecks
+ *     with TS 7. The 7.1 floor matters: the standalone parser APIs the
+ *     scanner imports do not exist in 7.0.
  *
  * Each half is pinned here because a drift in either direction fails
- * quietly somewhere else: the alias drifting to real TS 7 breaks lint with
- * "typescript-eslint does not support TS 7.0" and breaks the residency
- * coverage test with `Cannot read properties of undefined (reading
- * 'Latest')`, while the native package drifting off 7.x silently drops
- * the repo back onto the TS 6 compiler for typechecking.
+ * quietly somewhere else: the alias drifting to real TS 7 breaks lint,
+ * because typescript-eslint (upstream typescript-eslint#13496) and
+ * eslint-config-next 16.5.3 still require `typescript <6.1.0`, while the
+ * native package drifting below 7.1 breaks the residency scanner's
+ * parser imports and silently drops the repo back onto the TS 6 compiler
+ * for typechecking.
  *
- * When typescript-eslint supports TS 7.1 and the scan helper moves to the
- * new TS 7 API, flip `typescript` back to real TypeScript, drop
- * `@typescript/native`, and delete this file in the same PR. See
- * docs/DEPENDENCY-OVERRIDES.md for the full note. The flip-back is
- * watched, not just documented: `.github/unpatched-release-watch.json`
- * has a row for `@typescript/native` (registry lookup against
- * `typescript`, minRelease 7.1.0) that the Monday watch workflow fires
- * on, so Dependabot skipping the aliased entries cannot silently strand
- * the setup. See scripts/unpatched-release-watch.mjs.
+ * When typescript-eslint and eslint-config-next support TS 7, flip
+ * `typescript` back to real TypeScript, drop `@typescript/native`, and
+ * delete this file in the same PR. Issue #2550 tracks that final flip.
+ * See docs/DEPENDENCY-OVERRIDES.md for the full note.
  */
 
 const ROOT = join(__dirname, "..");
@@ -60,9 +59,10 @@ describe("TypeScript 7 side-by-side setup", () => {
       join(ROOT, "package.json")
     );
     const spec = pkg.devDependencies?.["@typescript/native"];
-    expect(spec, "@typescript/native must stay the TS 7 compiler").toMatch(
-      /^npm:typescript@\^7\./
-    );
+    expect(
+      spec,
+      "@typescript/native must stay the TS 7.1+ compiler (standalone parser APIs)"
+    ).toMatch(/^npm:typescript@\^7\.([1-9]|\d{2,})\./);
   });
 
   it("locks the typescript package to 6.x and the native package to 7.x", () => {
@@ -71,9 +71,10 @@ describe("TypeScript 7 side-by-side setup", () => {
     expect(apiVersion, "locked typescript must be the 6.x API").toMatch(/^6\./);
     const nativeVersion =
       lock.packages?.["node_modules/@typescript/native"]?.version;
-    expect(nativeVersion, "locked @typescript/native must be 7.x").toMatch(
-      /^7\./
-    );
+    expect(
+      nativeVersion,
+      "locked @typescript/native must be 7.1+ (standalone parser APIs)"
+    ).toMatch(/^7\.([1-9]|\d{2,})\./);
   });
 
   it("imports the TS 6 compiler API through the typescript package", () => {
