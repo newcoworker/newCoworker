@@ -952,8 +952,14 @@ export type AvailabilityQuestionWindow =
       timezone: string | null;
     };
 
+// Real time context only. A bare relation word ("on", "by", "before",
+// "after") is never temporal by itself: "available on Amazon" and
+// "availability on the 2nd floor" name a place or object, not a
+// booking window. The relation counts only through the real day,
+// segment, holiday, date, or clock that follows it (lupe review,
+// PR #2590).
 const AVAILABILITY_TEMPORAL_RE =
-  /\b(?:today|tonight|tomorrow|this\s+(?:morning|afternoon|evening|week|weekend)|next\s+(?:week|weekend|monday|tuesday|wednesday|thursday|friday|saturday|sunday)|monday|tuesday|wednesday|thursday|friday|saturday|sunday|before|after|by|on|christmas|new\s+year|thanksgiving|halloween|morning|afternoon|evening)\b|\b\d{1,2}\/\d{1,2}(?:\/\d{2,4})?\b|\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+\d{1,2}(?:st|nd|rd|th)?\b/i;
+  /\b(?:today|tonight|tomorrow|week|weekend|monday|tuesday|wednesday|thursday|friday|saturday|sunday|christmas|new\s+year|thanksgiving|halloween|morning|afternoon|evening|noon|midnight)\b|\b\d{1,2}\/\d{1,2}(?:\/\d{2,4})?\b|\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+\d{1,2}(?:st|nd|rd|th)?\b/i;
 
 // "Anything" alone is not an availability ask: "anything on the
 // pricing?" and "anything by the pool?" carry only a bare relation
@@ -1000,25 +1006,6 @@ export function customerTurnAsksAvailability(customerText: string): boolean {
   if (/\b(?:in stock|available to (?:buy|purchase|order)|availability of (?:the|this|that) (?:product|item))\b/.test(lower)) {
     return false;
   }
-  // Temporal context reads the greeting-stripped text: the segment
-  // word inside "good morning/afternoon/evening" is a greeting, not
-  // a time window, so it cannot supply booking context by itself.
-  const temporal = AVAILABILITY_TEMPORAL_RE.test(stripGreetingSegment(lower)) || hasClock(text);
-  const bookingContext =
-    temporal ||
-    /\b(?:calendar|schedule|appointment|booking|book|slot|openings?|call|meeting|session|visit)\b/.test(lower) ||
-    /\b(?:open|free)\s+(?:times?|slots?|days?)\b/.test(lower) ||
-    /\bwhat\s+(?:times?|days?)\b[^.?!]{0,60}\b(?:open|available|free)\b/.test(lower) ||
-    /\bwhen\s+(?:are|is)\b[^.?!]{0,60}\b(?:open|available|free)\b/.test(lower);
-  const explicit =
-    /\b(?:availability|available|openings?|open\s+(?:times?|slots?|days?)|free\s+(?:times?|slots?|days?))\b/.test(lower) ||
-    /\banything\s+(?:open|available)\b/.test(lower) ||
-    /\bany\s+(?:openings?|slots?|times?|availability)\b/.test(lower) ||
-    /\bwhat\s+(?:times?|days?)\b[^.?!]{0,60}\b(?:open|available|free)\b/.test(lower) ||
-    /\bwhen\s+(?:are|is)\b[^.?!]{0,60}\b(?:open|available|free)\b/.test(lower) ||
-    /\b(?:earliest|next)\s+(?:opening|available|slot|appointment)\b/.test(lower);
-  if (explicit && bookingContext) return true;
-  const anything = /\banything\b/.test(lower);
   // A clock bound is a real time token even when the hour is bare or
   // HH:MM with no am/pm: "anything after 3" and "anything after 3:30"
   // ask about open times (Bugbot, PR #2590). A clock range counts
@@ -1027,8 +1014,8 @@ export function customerTurnAsksAvailability(customerText: string): boolean {
   // "anything after 3 minutes" name a count, so a bound candidate
   // followed by a quantity suffix (or a quantity range) does not
   // count, and only an explicit clock form (HH:MM or an am/pm clock)
-  // counts beside "anything" with no relation word (Bugbot, PR #2590).
-  const clockBoundAsk =
+  // counts with no relation word (Bugbot, PR #2590).
+  const clockContext =
     new RegExp(
       "\\b(?:before|after|by|at)\\s+\\d{1,2}(?::[0-5]\\d)?" +
         "(?:\\s?(?:a\\.m\\.|p\\.m\\.|am|pm))?\\b(?!" +
@@ -1038,10 +1025,72 @@ export function customerTurnAsksAvailability(customerText: string): boolean {
         ")"
     ).test(lower) ||
     /\b\d{1,2}(?::[0-5]\d|\s?(?:a\.m\.|p\.m\.|am|pm))\b/.test(lower);
+  // Temporal context reads the greeting-stripped text: the segment
+  // word inside "good morning/afternoon/evening" is a greeting, not
+  // a time window, so it cannot supply booking context by itself.
+  const temporal = AVAILABILITY_TEMPORAL_RE.test(stripGreetingSegment(lower)) || clockContext;
+  // "Available/availability" followed by a relation word and a
+  // non-time object names a place, color, or count, never a booking
+  // window: "available on Amazon", "availability on the 2nd floor",
+  // "available in blue", "availability after 3 people". A real day,
+  // segment, holiday, date, clock, or booking noun after the
+  // relation still counts through temporal or booking context.
+  const nonTimeAvailabilityObject =
+    /\b(?:available|availability)\s+(?:on|in|by|before|after)\s+(?!(?:the\s+)?(?:today|tonight|tomorrow|this|next|week|weekend|monday|tuesday|wednesday|thursday|friday|saturday|sunday|morning|afternoon|evening|noon|midnight|christmas|new\s+year|thanksgiving|halloween|independence\s+day|july\s+fourth|valentine|appointments?|openings?|slots?|calendar|schedule|jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?|\d))/i.test(
+      lower
+    ) ||
+    /\b(?:available|availability)\s+(?:on|in|by|before|after)\s+(?:the\s+)?\d{1,2}(?:st|nd|rd|th)\s+floor\b/.test(
+      lower
+    ) ||
+    new RegExp(
+      "\\b(?:available|availability)\\s+(?:on|in|by|before|after)\\s+(?:the\\s+)?\\d{1,2}" +
+        QUANTITY_AFTER_BARE_HOUR_RE.source.slice(1)
+    ).test(lower);
+  // A standalone business-time ask needs no separate window: "any
+  // availability?", "what is your availability?", "are you
+  // available?", "any openings/slots/appointments?" (lupe review,
+  // PR #2590). A greeting before it adds nothing, and "are you
+  // available to talk?" stays a non-ask because the bare form must
+  // end the clause.
+  const standaloneAvailabilityAsk =
+    /\bany\s+availability\b|\bwhat(?:'s|\s+is)\s+(?:your|the)\s+availability\b|\bdo\s+you\s+have\s+(?:any\s+)?availability\b|\bare\s+you\s+available\s*(?=[?.!]|$)|\bwhen\s+(?:are|is)\b[^.?!]{0,60}\bavailable\b|\bnext\s+available\b/.test(
+      lower
+    );
+  const standaloneBookingAsk =
+    /\bany\s+(?:openings?|slots?|appointments?|times?)\b|\bdo\s+you\s+have\s+(?:any\s+)?(?:openings?|slots?|appointments?)\b|\b(?:earliest|next)\s+(?:opening|slot|appointment)\b/.test(
+      lower
+    );
+  if ((standaloneAvailabilityAsk && !nonTimeAvailabilityObject) || standaloneBookingAsk) {
+    return true;
+  }
+  const bookingContext =
+    temporal ||
+    /\b(?:calendar|schedule|appointments?|booking|book|slots?|openings?|call|meeting|session|visit)\b/.test(
+      lower
+    ) ||
+    /\b(?:open|free)\s+(?:times?|slots?|days?)\b/.test(lower) ||
+    /\bwhat\s+(?:times?|days?)\b[^.?!]{0,60}\b(?:open|available|free)\b/.test(lower) ||
+    /\bwhen\s+(?:are|is)\b[^.?!]{0,60}\b(?:open|available|free)\b/.test(lower);
+  const explicitAvailability = /\b(?:availability|available)\b/.test(lower);
+  const explicitBooking =
+    /\b(?:openings?|open\s+(?:times?|slots?|days?)|free\s+(?:times?|slots?|days?))\b/.test(lower) ||
+    /\banything\s+open\b/.test(lower) ||
+    /\bany\s+(?:openings?|slots?|times?|appointments?)\b/.test(lower) ||
+    /\bwhat\s+(?:times?|days?)\b[^.?!]{0,60}\b(?:open|available|free)\b/.test(lower) ||
+    /\bwhen\s+(?:are|is)\b[^.?!]{0,60}\b(?:open|free)\b/.test(lower) ||
+    /\b(?:earliest|next)\s+(?:opening|slot|appointment)\b/.test(lower);
+  if (((explicitAvailability && !nonTimeAvailabilityObject) || explicitBooking) && bookingContext) {
+    return true;
+  }
+  const anything = /\banything\b/.test(lower);
   // "Anything" still reads the greeting-stripped text: a greeting
   // segment alone ("Good morning! Anything?") is not the asked
   // window, so it never makes "anything" an ask by itself.
-  if (anything && (AVAILABILITY_ANYTHING_RE.test(stripGreetingSegment(lower)) || clockBoundAsk)) {
+  if (
+    anything &&
+    !nonTimeAvailabilityObject &&
+    (AVAILABILITY_ANYTHING_RE.test(stripGreetingSegment(lower)) || clockContext)
+  ) {
     return true;
   }
   const bookAsk =

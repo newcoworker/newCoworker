@@ -1487,3 +1487,63 @@ describe("PR #2590 round 8: multiple distinct day cues", () => {
     }
   });
 });
+
+describe("PR #2590 round 9: standalone availability and non-time objects", () => {
+  it("counts a standalone business-time availability ask", () => {
+    for (const text of [
+      "Good morning, any availability?",
+      "Hi, what is your availability?",
+      "What's your availability?",
+      "Any availability?",
+      "Are you available?",
+      "When are you available?",
+      "Any openings?",
+      "Any slots?",
+      "Any appointments?",
+      "Do you have any appointments?",
+      "Do you have slots?",
+      "Next available?",
+      "Earliest opening?"
+    ]) {
+      expect(customerTurnAsksAvailability(text), text).toBe(true);
+      expect(replyNeedsAvailabilityQuestionCheck(HANDOFF, text), text).toBe(true);
+    }
+  });
+
+  it("counts available or availability beside a real clock or day", () => {
+    for (const text of [
+      "Are you available at 3pm?",
+      "Availability after 3pm?",
+      "Are you available today?",
+      "Availability tomorrow?",
+      "Are you available Friday?",
+      "Availability on Friday?",
+      "Are you available by Friday?",
+      "Availability before tomorrow?",
+      "Are you available this week?",
+      "Availability this weekend?",
+      "Are you available in the morning?",
+      "Are you available by appointment?"
+    ]) {
+      expect(customerTurnAsksAvailability(text), text).toBe(true);
+    }
+  });
+
+  it("never counts a bare relation or non-time object as booking context", () => {
+    for (const text of [
+      "Is this available on Amazon?",
+      "Do you have availability on the 2nd floor?",
+      "Is it available in blue?",
+      "Is this available in stock?",
+      "Availability by the pool?",
+      "Are you available before lunch?",
+      "Are you available after dinner?",
+      "Anything available on Amazon?",
+      "Do you have availability after 3 people?",
+      "Good morning, are you available to talk?"
+    ]) {
+      expect(customerTurnAsksAvailability(text), text).toBe(false);
+      expect(replyNeedsAvailabilityQuestionCheck(HANDOFF, text), text).toBe(false);
+    }
+  });
+});
