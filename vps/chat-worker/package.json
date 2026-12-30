@@ -9,7 +9,7 @@
     "start": "node worker.mjs"
   },
   "dependencies": {
-    "@supabase/supabase-js": "2.120.1"
+    "@supabase/supabase-js": "2.121.0"
   },
   "engines": {
     "node": ">=22"
