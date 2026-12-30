@@ -35,13 +35,16 @@ import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import { loadEnv } from "./_shared.ts";
 import { fetchAllPaged } from "../src/lib/supabase/paging.ts";
 import {
+  DUPLICATE_GATE_WINDOW_MS,
   acceptedPressDigits,
   amountsFromCallBrief,
   callerAmounts,
   collectAllowedNumbers,
   detectCallIntegrity,
+  findDuplicateGateClearingCall,
   spokenNumberForm,
   type CallIntegrityKind,
+  type GateCallEvidence,
   type IntegrityTurn,
   type TelemetryPressRow
 } from "../supabase/functions/_shared/call_integrity.ts";
@@ -74,6 +77,7 @@ type CallRow = {
   forwarded_to_e164: string | null;
   call_control_id: string | null;
   started_at: string | null;
+  ended_at: string | null;
 };
 type Finding = {
   transcriptId: string;
@@ -160,7 +164,9 @@ async function main(): Promise<void> {
     (from, to) => {
       let q = db
         .from("voice_call_transcripts")
-        .select("id, business_id, call_control_id, caller_e164, forwarded_to_e164, started_at")
+        .select(
+          "id, business_id, call_control_id, caller_e164, forwarded_to_e164, started_at, ended_at"
+        )
         // Terminal calls only, matching the sweep: a verdict taken mid-call
         // is unreliable, because an in-progress call can be sitting on an
         // IVR with a greeting or two behind it and complete normally.
@@ -237,12 +243,76 @@ async function main(): Promise<void> {
       acceptedPresses = acceptedPressDigits((pressRows ?? []) as TelemetryPressRow[]);
     }
 
-    for (const finding of detectCallIntegrity(turns, {
+    const callFindings = detectCallIntegrity(turns, {
       ...(allowedNumbers ? { allowedNumbers } : {}),
       allowedAmounts: callerAmounts(turns),
       briefedAmounts,
       acceptedPresses
-    })) {
+    });
+
+    // Duplicate claim calls (2026-12-30), same check as the daily sweep:
+    // a gate_never_cleared leg is not a lost referral when a nearby call
+    // from the same partner number to the same business cleared the gate.
+    // The time pre-filter only bounds sibling loading;
+    // findDuplicateGateClearingCall decides authoritatively.
+    const gateFinding = callFindings.find((f) => f.kind === "gate_never_cleared");
+    if (gateFinding && call.started_at) {
+      const subjectStart = Date.parse(call.started_at);
+      const subjectEnd = call.ended_at ? Date.parse(call.ended_at) : subjectStart;
+      const siblings: GateCallEvidence[] = [];
+      for (const other of calls) {
+        if (other.id === call.id || other.business_id !== call.business_id) continue;
+        if (!other.started_at || Number.isNaN(subjectStart)) continue;
+        const otherStart = Date.parse(other.started_at);
+        const otherEnd = other.ended_at ? Date.parse(other.ended_at) : otherStart;
+        if (Number.isNaN(otherStart) || Number.isNaN(otherEnd)) continue;
+        if (
+          otherStart > subjectEnd + DUPLICATE_GATE_WINDOW_MS ||
+          subjectStart > otherEnd + DUPLICATE_GATE_WINDOW_MS
+        ) {
+          continue;
+        }
+        let siblingPresses: string[] = [];
+        if (other.call_control_id) {
+          const { data: pressRows } = await db
+            .from("telemetry_events")
+            .select("event_type, payload")
+            .eq("payload->>call_control_id", other.call_control_id)
+            .in("event_type", [
+              "voice_bridge_ivr_gate_pressed",
+              "voice_bridge_ivr_gate_repressed"
+            ]);
+          siblingPresses = acceptedPressDigits((pressRows ?? []) as TelemetryPressRow[]);
+        }
+        siblings.push({
+          transcriptId: other.id,
+          businessId: other.business_id,
+          callerE164: other.caller_e164,
+          startedAt: other.started_at,
+          endedAt: other.ended_at,
+          turns: await turnsFor(db, other.id),
+          acceptedPresses: siblingPresses
+        });
+      }
+      const clearing = findDuplicateGateClearingCall(
+        {
+          transcriptId: call.id,
+          businessId: call.business_id,
+          callerE164: call.caller_e164,
+          startedAt: call.started_at,
+          endedAt: call.ended_at
+        },
+        siblings
+      );
+      if (clearing) {
+        console.error(
+          `duplicate gate leg suppressed: ${call.id} (clearing call ${clearing.transcriptId})`
+        );
+        callFindings.splice(callFindings.indexOf(gateFinding), 1);
+      }
+    }
+
+    for (const finding of callFindings) {
       findings.push({ ...base, kind: finding.kind, detail: finding.detail });
     }
   }

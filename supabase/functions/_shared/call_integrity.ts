@@ -42,6 +42,17 @@
  *   confirmed. A recorded press of the requested key plus a connecting line
  *   in that same turn clears the finding; a press alone never does.
  *
+ *   Duplicate claim calls (2026-12-30, Amy Laidlaw). The partner placed
+ *   two overlapping claim calls for the same referral: the first pressed 1
+ *   and was connected, the second never pressed and ended with the accept
+ *   menu still repeating. Judged alone the second call is exactly the
+ *   3578b1a7 shape, so gate_never_cleared fired and the owner was told
+ *   the referral was lost, when the partner's contact-release email proved
+ *   the claim had succeeded on the first leg. See
+ *   `findDuplicateGateClearingCall`: a gate finding is only a lost
+ *   referral when no overlapping or nearby call from the same partner
+ *   number to the same business cleared the gate.
+ *
  *   `invented_amount` / `briefed_amount` (calls 60a64ddd 2026-08-20 and
  *   5339954d 2026-09-06, Amy Laidlaw). Calling a Clever seller lead, the AI
  *   said "the offers on your file are 375k and 395k". PR #1726 treated that
@@ -301,6 +312,120 @@ export function acceptedPressDigits(rows: readonly TelemetryPressRow[]): string[
     out.push(d);
   }
   return out;
+}
+
+/**
+ * Whether this call got past the partner's accept gate.
+ *
+ * The mirror of the gate_never_cleared rule, used to judge a SIBLING call:
+ * the accept prompt appeared and the call did not end still being asked,
+ * either because the partner moved on to connecting us / the client spoke
+ * (last caller turn is no longer the prompt), or because the prompt and
+ * the connecting line share the last turn and a recorded press of the
+ * requested key separates it from a forfeit (call c9fa14f7).
+ *
+ * An accept prompt is REQUIRED. A nearby call with no prompt at all (an
+ * ordinary conversation, a bare "Connecting you now") proves nothing
+ * about this referral, and letting it suppress would silence a real lost
+ * referral whenever the partner happened to call about something else.
+ * A press alone never clears, here exactly as in the detector: a provider
+ * OK on the press is not proof the partner accepted.
+ */
+export function gateWasCleared(
+  turns: readonly IntegrityTurn[],
+  acceptedPresses?: readonly string[]
+): boolean {
+  const callerTurns = turns.filter((t) => !isAssistant(t) && textOf(t) !== "");
+  if (!callerTurns.some((t) => isAcceptPrompt(textOf(t)))) return false;
+  const lastText = textOf(callerTurns[callerTurns.length - 1]!);
+  const keyMatch = ACCEPT_PROMPT.exec(lastText);
+  if (keyMatch === null) return true;
+  return gateClearedByPress(
+    lastText,
+    keyMatch[1],
+    acceptedPresses,
+    keyMatch.index + keyMatch[0].length
+  );
+}
+
+/**
+ * How far apart two claim calls may sit and still be the same referral
+ * attempt: five minutes of GAP between the calls, on either side.
+ * Overlapping calls always qualify, however far apart their starts are,
+ * because a long connected claim call is still the same attempt when the
+ * duplicate lands inside it. Five minutes is the duplicate-placement
+ * scale (the Dec 30 legs started in the same minute); a wider window
+ * would let an unrelated later referral from the same partner number
+ * silence a genuinely lost one, which is the failure this rule exists
+ * to name.
+ */
+export const DUPLICATE_GATE_WINDOW_MS = 5 * 60_000;
+
+/** One call, narrowed to what duplicate-gate matching needs. */
+export type GateCallRef = {
+  transcriptId: string;
+  businessId: string;
+  callerE164: string | null;
+  startedAt: string | null;
+  endedAt?: string | null;
+};
+
+/** A candidate sibling call, with the evidence gateWasCleared judges. */
+export type GateCallEvidence = GateCallRef & {
+  turns: readonly IntegrityTurn[];
+  acceptedPresses?: readonly string[];
+};
+
+/**
+ * A call's [start, end] in epoch ms, or null when the start is missing or
+ * unparsable. A missing, unparsable, or before-the-start end collapses to
+ * the start: it must never widen the call, because a widened interval is
+ * what would let a distant clearing call suppress a real loss.
+ */
+function callInterval(ref: GateCallRef): { start: number; end: number } | null {
+  if (!ref.startedAt) return null;
+  const start = Date.parse(ref.startedAt);
+  if (Number.isNaN(start)) return null;
+  const parsedEnd = ref.endedAt ? Date.parse(ref.endedAt) : Number.NaN;
+  return { start, end: Number.isNaN(parsedEnd) || parsedEnd < start ? start : parsedEnd };
+}
+
+/**
+ * The nearby call that proves this gate finding is a duplicate leg, or
+ * null when the referral really was lost.
+ *
+ * A sibling suppresses only when ALL of these hold: a different call, the
+ * same business, the same partner number (compared in spoken 3-3-4 form
+ * so +1 formatting cannot split them; an unidentifiable caller never
+ * matches, not even against itself), overlapping the subject or within
+ * DUPLICATE_GATE_WINDOW_MS of it on either side, and gateWasCleared on
+ * its own transcript. Anything missing or unparsable fails toward
+ * alerting: this check exists to stop one false alarm, never to mute
+ * the lost-referral alert the gate rule was built for.
+ */
+export function findDuplicateGateClearingCall(
+  subject: GateCallRef,
+  siblings: readonly GateCallEvidence[]
+): GateCallEvidence | null {
+  const subjectNumber = spokenNumberForm(subject.callerE164);
+  const subjectInterval = callInterval(subject);
+  if (!subjectNumber || !subjectInterval) return null;
+  for (const sibling of siblings) {
+    if (sibling.transcriptId === subject.transcriptId) continue;
+    if (sibling.businessId !== subject.businessId) continue;
+    if (spokenNumberForm(sibling.callerE164) !== subjectNumber) continue;
+    const interval = callInterval(sibling);
+    if (!interval) continue;
+    if (
+      interval.start > subjectInterval.end + DUPLICATE_GATE_WINDOW_MS ||
+      subjectInterval.start > interval.end + DUPLICATE_GATE_WINDOW_MS
+    ) {
+      continue;
+    }
+    if (!gateWasCleared(sibling.turns, sibling.acceptedPresses)) continue;
+    return sibling;
+  }
+  return null;
 }
 
 /**

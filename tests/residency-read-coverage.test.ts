@@ -188,8 +188,8 @@ const PURGED_READ_ENGINE_CENTRAL: Record<SiteKey, string> = {
     "thread activity recency for the run in flight",
   "supabase/functions/call-integrity-sweep/index.ts::<module>::voice_call_transcripts":
     "integrity sweep over recent calls",
-  "supabase/functions/call-integrity-sweep/index.ts::<module>::voice_call_transcript_turns":
-    "turns behind the sweep's transcripts",
+  "supabase/functions/call-integrity-sweep/index.ts::loadTurns::voice_call_transcript_turns":
+    "turns behind the sweep's transcripts, whose calls started inside its 26h lookback and therefore inside the 72h purge keep floor",
   "supabase/functions/hardware-escalation-advisor/index.ts::<module>::voice_call_transcripts":
     "fleet hardware advisor reading recent call volume; cross-tenant, so no single box owns it either",
   "supabase/functions/notifications-digest/index.ts::fetchActivity::notifications":
