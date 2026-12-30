@@ -267,13 +267,31 @@ describe("availability question guard", () => {
     expect(linked.result.suppressReply).toBe(true);
     expect(linked.result.reply).toBe("");
     expect(linked.injected.findSlots).not.toHaveBeenCalled();
+    // A negated booking-link instruction is not a mixed instruction:
+    // the blanket ban still suppresses.
+    const negatedLink = await run({
+      tenantInstructionText: "Never send a booking link. Inbound texts get no AI reply."
+    });
+    expect(negatedLink.result.suppressReply).toBe(true);
+    expect(negatedLink.injected.findSlots).not.toHaveBeenCalled();
     // Qualified rules never suppress: a time, topic, or condition
-    // qualifier means the guard answers normally.
+    // qualifier means the guard answers normally. The whole clause
+    // must be the blanket ban, so any trailing condition (after
+    // hours, weekends, existing clients, a topic) or a booking-link
+    // instruction elsewhere in the instructions keeps the reply.
     for (const tenantInstructionText of [
       "After 9pm, do not reply to inbound texts unless the owner is away.",
       "Do not reply to inbound texts after 9pm.",
       "Do not reply to inbound texts about pricing.",
-      "If customer texts are not clear, reply politely."
+      "If customer texts are not clear, reply politely.",
+      "Don't auto-reply after hours.",
+      "Do not auto-reply to leads outside business hours.",
+      "Do not auto-reply to leads on weekends.",
+      "Don't reply to existing clients.",
+      "Do not reply to inbound texts from existing clients.",
+      "Inbound texts get no AI reply for pricing questions.",
+      "Inbound texts get no AI reply. Always send the booking link to leads who ask about availability.",
+      "Do not auto-reply to leads. Reply to availability questions with the booking link."
     ]) {
       const { result, injected } = await run({ tenantInstructionText });
       expect(result.suppressReply, tenantInstructionText).toBeUndefined();
@@ -1326,5 +1344,102 @@ describe("PR #2590 round 6: greeting context and non-time ranges", () => {
     expect(result.reply).toContain("can't confirm availability");
     expect(result.reply.toLowerCase()).not.toContain("do not see an open");
     expect(injected.findSlots).not.toHaveBeenCalled();
+  });
+});
+
+describe("PR #2590 round 7: greeting, relation ranges, by/around bounds", () => {
+  it("a greeting word is never the time window for an availability ask", () => {
+    for (const greeting of ["Good morning", "Good afternoon", "Good evening"]) {
+      const talk = `${greeting}, are you available to talk?`;
+      expect(customerTurnAsksAvailability(talk), talk).toBe(false);
+      expect(replyNeedsAvailabilityQuestionCheck(HANDOFF, talk), talk).toBe(false);
+      // The explicit ask still counts beside a greeting, and a real
+      // segment word in the ask itself still names the window.
+      expect(customerTurnAsksAvailability(`${greeting}, any openings?`), greeting).toBe(true);
+    }
+    expect(customerTurnAsksAvailability("Good morning, anything open tomorrow morning?")).toBe(
+      true
+    );
+    expect(
+      parseAvailabilityQuestionWindow(
+        "Good morning, anything open tomorrow morning?",
+        "America/Phoenix",
+        NOW
+      )
+    ).toMatchObject({ status: "ok", label: "tomorrow morning" });
+  });
+
+  it("a bare range after until, during, or through stays unverified", async () => {
+    for (const text of [
+      "Anything tomorrow until 3-5?",
+      "Anything tomorrow during 3-5?",
+      "Anything tomorrow through 3-5?",
+      "Anything tomorrow until 3 to 5?",
+      "Anything tomorrow during 3 and 5?"
+    ]) {
+      expect(customerTurnAsksAvailability(text), text).toBe(true);
+      expect(parseAvailabilityQuestionWindow(text, "America/Phoenix", NOW), text).toMatchObject({
+        status: "unverified",
+        detail: "window_unclear"
+      });
+    }
+    // Quantity ranges still keep the clear day window.
+    for (const text of [
+      "Anything tomorrow, party of 4-6?",
+      "Anything tomorrow for 2-3 kids?",
+      "Anything tomorrow between 2-3 kids?",
+      "Anything tomorrow until 2-3 kids?"
+    ]) {
+      expect(parseAvailabilityQuestionWindow(text, "America/Phoenix", NOW), text).toMatchObject({
+        status: "ok",
+        label: "tomorrow"
+      });
+    }
+    const { result, injected } = await run({ customerText: "Anything tomorrow until 3-5?" });
+    expect(result.availabilityQuestionOutcome).toBe("unverified");
+    expect(result.reply.toLowerCase()).not.toContain("do not see an open");
+    expect(injected.findSlots).not.toHaveBeenCalled();
+    expect(injected.notifyAvailabilityQuestion).not.toHaveBeenCalled();
+  });
+
+  it("by a clock is a before bound, so an earlier slot is open", async () => {
+    const window = parseAvailabilityQuestionWindow(
+      "Anything tomorrow by 3pm?",
+      "America/Phoenix",
+      NOW
+    );
+    expect(window).toMatchObject({
+      status: "ok",
+      label: "tomorrow before 3:00 PM",
+      dailyClock: { relation: "before", minutes: 900 }
+    });
+    if (window.status === "ok") {
+      // Tomorrow 10am Phoenix is before 3pm; tomorrow 4pm is not.
+      expect(availabilityWindowIncludesSlot(window, Date.parse("2026-12-24T17:00:00.000Z"))).toBe(
+        true
+      );
+      expect(availabilityWindowIncludesSlot(window, Date.parse("2026-12-24T23:00:00.000Z"))).toBe(
+        false
+      );
+    }
+    const { result, injected } = await run({ customerText: "Anything tomorrow by 3pm?" });
+    expect(result.availabilityQuestionOutcome).toBe("open");
+    expect(result.reply).toContain(LINK);
+    expect(injected.notifyAvailabilityQuestion).not.toHaveBeenCalled();
+  });
+
+  it("around a clock stays unverified, never none", async () => {
+    for (const text of ["Anything tomorrow around 3pm?", "Anything around 3pm?"]) {
+      expect(parseAvailabilityQuestionWindow(text, "America/Phoenix", NOW), text).toMatchObject({
+        status: "unverified",
+        detail: "window_unclear"
+      });
+    }
+    const { result, injected } = await run({ customerText: "Anything tomorrow around 3pm?" });
+    expect(result.availabilityQuestionOutcome).toBe("unverified");
+    expect(result.reply).toContain("can't confirm availability");
+    expect(result.reply.toLowerCase()).not.toContain("do not see an open");
+    expect(injected.findSlots).not.toHaveBeenCalled();
+    expect(injected.notifyAvailabilityQuestion).not.toHaveBeenCalled();
   });
 });

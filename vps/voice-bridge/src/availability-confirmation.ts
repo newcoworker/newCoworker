@@ -100,19 +100,23 @@ const CLOCK_RANGE_RE = new RegExp(
 
 /**
  * A bare dash range with no clock marker counts as an unread clock
- * range only when a time relation word sits right before it ("at
- * 3-5", "from 3-5", "between 3-5", "from 3 to 5", "between 3 and
- * 5"); CLOCK_RANGE_RE above covers the
- * am/pm and HH:MM forms and the after/before/at/by forms. Any other
- * bare dash range is not read as a clock at all: a party size or
- * other count in the same turn ("tomorrow, party of 4-6", "tomorrow
- * for 2-3 kids", a bare "tomorrow 3-5") must not turn a clear day
- * window unverified and skip the calendar read (Bugbot, PR #2590).
- * A quantity suffix ("between 2-3 kids") is a count even after a
- * relation word and does not count.
+ * range when a time relation word sits right before it ("at 3-5",
+ * "from 3-5", "between 3-5", "until 3-5", "during 3-5", "through
+ * 3-5", "from 3 to 5", "between 3 and 5"); CLOCK_RANGE_RE above
+ * covers the am/pm and HH:MM forms. Any relation word counts, not
+ * just at/from/between: a range after until/during/through was
+ * dropped and the whole day judged instead of the asked range
+ * (Bugbot, PR #2590). Any other bare dash range is not read as a
+ * clock at all: a party size or other count in the same turn
+ * ("tomorrow, party of 4-6", "tomorrow for 2-3 kids", a bare
+ * "tomorrow 3-5") must not turn a clear day window unverified and
+ * skip the calendar read. A quantity suffix ("between 2-3 kids",
+ * "until 2-3 kids") is a count even after a relation word and does
+ * not count.
  */
 const BARE_RANGE_RE = new RegExp(
-  "\\b(?:at|from|between)\\s+\\d{1,2}(?:\\s?(?:-|\\u2013|\\u2014)\\s?|\\s+(?:to|and)\\s+)" +
+  "\\b(?:at|from|between|until|till|during|through|before|after|by|around)" +
+    "\\s+\\d{1,2}(?:\\s?(?:-|\\u2013|\\u2014)\\s?|\\s+(?:to|and)\\s+)" +
     "\\d{1,2}\\b(?!" +
     QUANTITY_AFTER_BARE_HOUR_RE.source.slice(1) +
     ")"
@@ -971,13 +975,13 @@ function availabilityQuestionText(customerText: string): string {
  * tomorrow?" asks about tomorrow, not tomorrow morning, and a
  * greeting alone never makes "anything" an availability ask. A real
  * segment later in the turn ("good morning, anything tomorrow
- * afternoon?") still counts (lupe review, PR #2590). The strip is
- * only for picking the segment/window and for that "anything" check:
- * deciding whether the turn asks about availability at all reads the
- * unstripped text, because the greeting was often the only temporal
- * context beside an explicit ask ("Good morning, any openings?",
- * "Good morning, what times are open?") and stripping it first let a
- * handoff reply skip the calendar check (Bugbot, PR #2590).
+ * afternoon?") still counts (lupe review, PR #2590). The greeting
+ * segment is never temporal context either: "Good morning, are you
+ * available to talk?" is not an availability question, because the
+ * only time word is the greeting (Bugbot, PR #2590). An explicit
+ * ask beside a greeting ("Good morning, any openings?", "Good
+ * morning, what times are open?") still counts through its own
+ * booking words, never through the greeting.
  */
 function stripGreetingSegment(lower: string): string {
   return lower.replace(/\bgood\s+(?:morning|afternoon|evening)\b/g, "good");
@@ -996,7 +1000,10 @@ export function customerTurnAsksAvailability(customerText: string): boolean {
   if (/\b(?:in stock|available to (?:buy|purchase|order)|availability of (?:the|this|that) (?:product|item))\b/.test(lower)) {
     return false;
   }
-  const temporal = AVAILABILITY_TEMPORAL_RE.test(lower) || hasClock(text);
+  // Temporal context reads the greeting-stripped text: the segment
+  // word inside "good morning/afternoon/evening" is a greeting, not
+  // a time window, so it cannot supply booking context by itself.
+  const temporal = AVAILABILITY_TEMPORAL_RE.test(stripGreetingSegment(lower)) || hasClock(text);
   const bookingContext =
     temporal ||
     /\b(?:calendar|schedule|appointment|booking|book|slot|openings?|call|meeting|session|visit)\b/.test(lower) ||
@@ -1049,31 +1056,43 @@ export function customerTurnAsksAvailability(customerText: string): boolean {
  * reply. James answers them himself."). Brian, Dec 30 2026: the
  * booking-link behavior must not start replying on a tenant whose
  * instructions say not to, exactly as the owner set it. This is not a
- * general free-text parser: a clause carrying any qualifier (a time,
- * topic, or condition: "after 9pm", "unless", "about pricing") never
- * matches, so a qualified rule cannot silently drop a lead reply, and
- * platform settings plus flow/contact suppression upstream still decide
- * every other case. Scoped by callers to availability questions only.
+ * general free-text parser. The WHOLE clause must be the blanket ban,
+ * anchored at both ends: any trailing condition ("do not auto-reply
+ * to leads outside business hours", "inbound texts get no AI reply
+ * for pricing questions", "do not reply to inbound texts from
+ * existing clients") means the tenant limited the rule, so it never
+ * suppresses and cannot silently drop a lead reply (Bugbot,
+ * PR #2590). A booking-link or reply instruction elsewhere in the
+ * instructions is a mixed instruction and also never suppresses; a
+ * negated one ("never send a booking link") is not mixed. Platform
+ * settings plus flow/contact suppression upstream still decide every
+ * other case. Scoped by callers to availability questions only.
  */
 const TENANT_NO_AUTO_REPLY_CLAUSE_RE =
-  /^(?:inbound texts? (?:get|receive) no (?:ai )?repl(?:y|ies)|inbound texts? never get an? (?:ai )?reply|no (?:ai )?repl(?:y|ies) (?:to|for) inbound texts?|(?:do not|never|don't) (?:auto[- ]?)?reply to inbound texts?|(?:do not|never) auto[- ]?reply to (?:leads|customers|inbound texts?)|ai (?:must not|should not|does not) reply to inbound texts?)\b/;
-const TENANT_NO_AUTO_REPLY_QUALIFIER_RE =
-  /\b(?:if|when|whenever|unless|except|after|before|during|while|about|containing|regarding)\b/;
+  /^(?:inbound texts? (?:get|receive) no (?:ai )?repl(?:y|ies)|inbound texts? never get an? (?:ai )?reply|no (?:ai )?repl(?:y|ies) (?:to|for) inbound texts?|(?:do not|never|don't) (?:auto[- ]?)?reply to inbound texts?|(?:do not|never|don't) auto[- ]?reply to (?:leads|customers|inbound texts?)|ai (?:must not|should not|does not) reply to inbound texts?)(?: ever| at all)?$/;
+const TENANT_BOOKING_LINK_INSTRUCTION_RE =
+  /\b(?:send|share|include|provide|give|reply with|respond with)\b[^.;\n]{0,80}\b(?:booking|scheduling|calendar) link\b|\breply to availability\b/;
+const TENANT_NEGATED_INSTRUCTION_RE =
+  /\b(?:do not|don't|never|must not|should not)\b[^.;\n]*\b(?:send|share|include|provide|give|reply|respond)\b/;
 
 export function tenantInstructionsForbidAutoReply(instructionText: string): boolean {
   const normalized = instructionText
     .replace(/[\u2018\u2019\u02BC]/g, "'")
     .toLowerCase();
-  for (const rawClause of normalized.split(/[.;\n]+/)) {
-    const clause = rawClause
+  const clauses = normalized.split(/[.;\n]+/).map((rawClause) =>
+    rawClause
       .replace(/^[\s#>*\-]+/, "")
       .replace(/^rule zero\s*[:\-]?\s*/, "")
-      .trim();
-    if (!TENANT_NO_AUTO_REPLY_CLAUSE_RE.test(clause)) continue;
-    if (TENANT_NO_AUTO_REPLY_QUALIFIER_RE.test(clause)) continue;
-    return true;
-  }
-  return false;
+      .replace(/[!,\s]+$/, "")
+      .trim()
+  );
+  const mixedInstruction = clauses.some(
+    (clause) =>
+      TENANT_BOOKING_LINK_INSTRUCTION_RE.test(clause) &&
+      !TENANT_NEGATED_INSTRUCTION_RE.test(clause)
+  );
+  if (mixedInstruction) return false;
+  return clauses.some((clause) => TENANT_NO_AUTO_REPLY_CLAUSE_RE.test(clause));
 }
 
 const AVAILABILITY_HANDOFF_RE =
@@ -1281,8 +1300,12 @@ function segmentWindow(
 type ClockBound = { relation: "after" | "before"; minutes: number };
 
 /**
- * An "after 3pm" / "before 12:30pm" clock bound in the ask, or null. A
- * bare 1-12 hour with no am/pm after before/after/by/at/around is an
+ * An "after 3pm" / "before 12:30pm" clock bound in the ask, or null.
+ * "by 3pm" is a before bound ("anything tomorrow by 3pm" includes a
+ * 10am slot), never the exact 3pm slot. "around 3pm" is not a bound
+ * this parser reads completely, so it stays unverified rather than
+ * narrowing to one slot and claiming nothing is open (lupe review,
+ * PR #2590). A bare 1-12 hour with no am/pm after before/after/by/at/around is an
  * ambiguous clock bound and is never silently dropped: whatever
  * temporal phrase follows ("the day after tomorrow", "before
  * Christmas", "later today", "noon"), dropping it would widen the
@@ -1308,12 +1331,13 @@ function clockBoundOf(lower: string): ClockBound | "ambiguous" | null {
       if (!QUANTITY_AFTER_BARE_HOUR_RE.test(suffix)) return "ambiguous";
       continue;
     }
-    if (match[1] !== "after" && match[1] !== "before") continue;
+    if (match[1] === "around") return "ambiguous";
+    if (match[1] === "at") continue;
     if (!match[4] && !match[3]) continue;
     const hour = to24(rawHour, match[4]);
     if (hour === null) continue;
     const candidate: ClockBound = {
-      relation: match[1] as "after" | "before",
+      relation: match[1] === "by" ? "before" : (match[1] as "after" | "before"),
       minutes: hour * 60 + (match[3] ? Number(match[3]) : 0)
     };
     // Two different bounds ("after 3pm before 5pm") are a range this
