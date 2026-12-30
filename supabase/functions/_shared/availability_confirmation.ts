@@ -74,13 +74,41 @@ const QUANTITY_AFTER_BARE_HOUR_RE =
   /^\s*(?:%|\.\d|\/\d|(?:people|persons?|guests?|kids?|children|child|adults?|dollars?|bucks?|cents?|percent|minutes?|mins?|seconds?|secs?|hours?|hrs?|days?|weeks?|months?|years?|times?|items?|units?|seats?|spots?|tables?|cars?|rooms?|beds?|baths?|miles?|pounds?|lbs|pages?|questions?|messages?|texts?|calls?|appointments?|sessions?|visits?|classes|lessons?|tickets?|members?|clients?|customers?|leads?|employees?|students?|patients?|dogs?|cats?|pets?|more|other|of)\b)/;
 
 /**
- * A clock range ("3-5pm", "9am-5pm"). The start hour carries no am/pm
- * of its own, so the range cannot be read as one exact instant; an
- * availability question naming one stays unverified rather than
- * dropping the start hour and narrowing to the end (Bugbot, PR #2590).
+ * A clock range ("3-5pm", "9am-5pm", "15:00-16:00", "3 to 5pm", a
+ * dash range written with an en or em dash, or a bare range after a
+ * relation word: "after 3-5"). A range is not one of the clock forms
+ * this parser reads completely, so an availability question naming
+ * one stays unverified rather than dropping one end and narrowing or
+ * widening the window (Bugbot, PR #2590). A bare quantity range
+ * ("after 3-5 people") is a count, not a clock range, so a quantity
+ * suffix after the bare range end excludes that match. Dash variants
+ * are unicode escapes
+ * so the source carries no literal dash glyph.
  */
-const CLOCK_RANGE_RE =
-  /\b\d{1,2}(?::[0-5]\d)?\s?(?:a\.m\.|p\.m\.|am|pm)?\s?-\s?\d{1,2}(?::[0-5]\d)?\s?(?:a\.m\.|p\.m\.|am|pm)\b/;
+const CLOCK_RANGE_RE = new RegExp(
+  "\\b\\d{1,2}(?::[0-5]\\d|\\s?(?:a\\.m\\.|p\\.m\\.|am|pm))" +
+    "\\s?(?:-|\\u2013|\\u2014|\\s+to\\s+)\\s?\\d{1,2}(?::[0-5]\\d)?" +
+    "(?:\\s?(?:a\\.m\\.|p\\.m\\.|am|pm))?\\b" +
+    "|\\b\\d{1,2}(?::[0-5]\\d)?\\s?(?:-|\\u2013|\\u2014|\\s+to\\s+)" +
+    "\\s?\\d{1,2}(?::[0-5]\\d|\\s?(?:a\\.m\\.|p\\.m\\.|am|pm))\\b" +
+    "|\\b(?:after|before|at|by)\\s+\\d{1,2}\\s?(?:-|\\u2013|\\u2014)" +
+    "\\s?\\d{1,2}\\b" +
+    "(?!" +
+    QUANTITY_AFTER_BARE_HOUR_RE.source.slice(1) +
+    ")"
+);
+
+/**
+ * A bare dash range with no clock marker ("tomorrow 3-5"). Inside an
+ * availability window parse it is still a range this parser does not
+ * read completely, so the window stays unverified; a quantity suffix
+ * ("3-5 people") is a count and does not count.
+ */
+const BARE_RANGE_RE = new RegExp(
+  "\\b\\d{1,2}\\s?(?:-|\\u2013|\\u2014)\\s?\\d{1,2}\\b(?!" +
+    QUANTITY_AFTER_BARE_HOUR_RE.source.slice(1) +
+    ")"
+);
 
 const WEEKDAYS = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"];
 const BOOKING_URL_RE =
@@ -930,6 +958,18 @@ function availabilityQuestionText(customerText: string): string {
 }
 
 /**
+ * "Good morning" is a greeting, not the asked segment: drop the
+ * segment word from the greeting phrase so "Good morning! Anything
+ * tomorrow?" asks about tomorrow, not tomorrow morning, and a
+ * greeting alone never makes "anything" an availability ask. A real
+ * segment later in the turn ("good morning, anything tomorrow
+ * afternoon?") still counts (lupe review, PR #2590).
+ */
+function stripGreetingSegment(lower: string): string {
+  return lower.replace(/\bgood\s+(?:morning|afternoon|evening)\b/g, "good");
+}
+
+/**
  * True when the current lead turn asks whether a booking time is open.
  * Product stock and a bare "are you available to talk" with no booking
  * context are not calendar questions. A named person, a schedule word, or
@@ -937,7 +977,7 @@ function availabilityQuestionText(customerText: string): string {
  */
 export function customerTurnAsksAvailability(customerText: string): boolean {
   const text = availabilityQuestionText(customerText);
-  const lower = text.toLowerCase();
+  const lower = stripGreetingSegment(text.toLowerCase());
   if (!lower) return false;
   if (/\b(?:in stock|available to (?:buy|purchase|order)|availability of (?:the|this|that) (?:product|item))\b/.test(lower)) {
     return false;
@@ -958,11 +998,24 @@ export function customerTurnAsksAvailability(customerText: string): boolean {
   const anything = /\banything\b/.test(lower);
   // A clock bound is a real time token even when the hour is bare or
   // HH:MM with no am/pm: "anything after 3" and "anything after 3:30"
-  // ask about open times (Bugbot, PR #2590). A clock range counts too.
+  // ask about open times (Bugbot, PR #2590). A clock range counts
+  // through its explicit clock end.
+  // A quantity phrase is not a clock: "anything after 3 people" and
+  // "anything after 3 minutes" name a count, so a bound candidate
+  // followed by a quantity suffix (or a quantity range) does not
+  // count, and only an explicit clock form (HH:MM or an am/pm clock)
+  // counts beside "anything" with no relation word (Bugbot, PR #2590).
   const clockBoundAsk =
-    /\b(?:before|after|by|at)\s+\d{1,2}(?::[0-5]\d)?\b/.test(lower) ||
-    CLOCK_RANGE_RE.test(lower);
-  if (anything && (AVAILABILITY_ANYTHING_RE.test(lower) || hasClock(text) || clockBoundAsk)) {
+    new RegExp(
+      "\\b(?:before|after|by|at)\\s+\\d{1,2}(?::[0-5]\\d)?" +
+        "(?:\\s?(?:a\\.m\\.|p\\.m\\.|am|pm))?\\b(?!" +
+        QUANTITY_AFTER_BARE_HOUR_RE.source.slice(1) +
+        ")(?!\\s?(?:-|\\u2013|\\u2014)\\s?\\d{1,2}" +
+        QUANTITY_AFTER_BARE_HOUR_RE.source.slice(1) +
+        ")"
+    ).test(lower) ||
+    /\b\d{1,2}(?::[0-5]\d|\s?(?:a\.m\.|p\.m\.|am|pm))\b/.test(lower);
+  if (anything && (AVAILABILITY_ANYTHING_RE.test(lower) || clockBoundAsk)) {
     return true;
   }
   const bookAsk =
@@ -997,47 +1050,6 @@ export function replyNeedsAvailabilityQuestionCheck(
   );
 }
 
-
-/**
- * True only for a blanket tenant rule that inbound customer texts get
- * no AI or automatic reply, or that the owner answers them personally.
- * Topic- or condition-specific bans do not match: a clause carrying a
- * qualifier ("if ...", "after 9pm", "containing profanity", "about
- * pricing", "unless ...") is never a blanket rule, and suppressing on
- * one would drop the reply with no alert (lupe review, PR #2590).
- * Each clause is judged on its own, so a qualified clause elsewhere in
- * the instructions does not hide a blanket rule in another clause.
- */
-const TENANT_NO_REPLY_QUALIFIER_RE =
-  /\b(?:if|when|whenever|after|before|containing|contains|about|unless|except|during|while|regarding)\b/;
-const TENANT_NO_REPLY_RES = [
-  /\b(?:inbound|customer|lead|client)\s+(?:texts?|messages?|sms)\b[^,;]{0,40}\b(?:no|never)\s+(?:ai\s+|automatic\s+|auto\s+)?(?:reply|replies|response|responses)\b/,
-  /\b(?:inbound|customer|lead|client)\s+(?:texts?|messages?|sms)\b[^,;]{0,40}\b(?:never|not)\s+(?:(?:get|receive|have)\s+(?:an?\s+)?(?:ai\s+|automatic\s+|auto\s+)?(?:reply|replies|response|responses)|(?:be\s+)?(?:replied|answered|responded))\b/,
-  /\bno\s+(?:ai\s+|automatic\s+|auto\s+)?(?:reply|replies|response|responses)\s+(?:for|to)\s+(?:any\s+|all\s+)?(?:inbound|customer|lead|client)\s+(?:texts?|messages?|sms)\b/,
-  /\b(?:no|never|do not|don't|must not|should not)\s+(?:ever\s+)?(?:(?:send|give|provide)\s+(?:an?\s+)?)?(?:automatically\s+)?(?:ai\s+|automatic\s+|auto-?)?(?:reply|replies|respond|response|responses)\s+(?:to\s+)?(?:any\s+|all\s+|an?\s+)?(?:inbound|customer|lead|client)\s+(?:texts?|messages?|sms)\b/,
-  /\b(?:do not|don't|never|must not|should not)\s+(?:auto-?reply|automatically\s+(?:reply|respond)|(?:reply|respond)\s+automatically)(?:\s+to\s+(?:any\s+|all\s+|an?\s+)?(?:(?:inbound|customer|lead|client)\s+)?(?:texts?|messages?|sms|leads?|customers?|clients?))?\s*(?:,|$)/,
-  /\bonly\s+(?:the\s+)?(?:owner|[a-z]+)\s+(?:answers|replies to|responds to)\s+(?:inbound\s+)?(?:texts?|messages?|sms)\b/,
-  /\b(?:owner|[a-z]+)\s+answers\s+(?:inbound\s+)?(?:texts?|messages?|sms)\s+(?:himself|herself|themselves|personally)\b/
-];
-
-export function tenantInstructionsForbidAutoReply(text: string): boolean {
-  const lower = text.replace(/[\u2018\u2019\u02BC]/g, "'").toLowerCase();
-  // Judge each sub-clause on its own: a blanket ban joined by a comma
-  // or "and"/"but" to another instruction is still a blanket ban
-  // (Bugbot, PR #2590). A ban immediately qualified by a following
-  // "unless"/"except" sub-clause is not blanket and never matches.
-  const clauses = lower
-    .split(/[.\n;,]+|\b(?:and|but)\b/)
-    .map((clause) => clause.trim())
-    .filter((clause) => clause.length > 0);
-  return clauses.some(
-    (clause, index) =>
-      !TENANT_NO_REPLY_QUALIFIER_RE.test(clause) &&
-      !/^\s*(?:unless|except)\b/.test(clauses[index + 1] ?? "") &&
-      !/^\s*(?:if|when|whenever)\b/.test(clauses[index - 1] ?? "") &&
-      TENANT_NO_REPLY_RES.some((re) => re.test(clause))
-  );
-}
 
 const MONTHS: Record<string, number> = {
   jan: 1,
@@ -1225,12 +1237,16 @@ type ClockBound = { relation: "after" | "before"; minutes: number };
  * window past the ask, so the caller stays unverified. Only a clearly
  * non-temporal quantity or unit ("after 3 people", "after 3 minutes")
  * is not a clock. A 24-hour clock ("after 15:00") needs no am/pm.
+ * Two different bounds, or a bound no slot can satisfy, are ambiguous
+ * for the same reason: this parser reads one bound completely or
+ * stays unverified.
  * Every candidate is scanned, so a quantity or an explicit bound
  * earlier in the ask cannot hide a later ambiguous one (Bugbot,
  * PR #2590).
  */
 function clockBoundOf(lower: string): ClockBound | "ambiguous" | null {
   let bound: ClockBound | null = null;
+  let multiple = false;
   for (const match of lower.matchAll(
     /\b(after|before|by|at|around)\s+(\d{1,2})(?::([0-5]\d))?\s*(a\.m\.|p\.m\.|am|pm)?\b/g
   )) {
@@ -1244,10 +1260,32 @@ function clockBoundOf(lower: string): ClockBound | "ambiguous" | null {
     if (!match[4] && !match[3]) continue;
     const hour = to24(rawHour, match[4]);
     if (hour === null) continue;
-    bound ??= {
+    const candidate: ClockBound = {
       relation: match[1] as "after" | "before",
       minutes: hour * 60 + (match[3] ? Number(match[3]) : 0)
     };
+    // Two different bounds ("after 3pm before 5pm") are a range this
+    // parser does not read completely: keeping only the first would
+    // count slots outside the ask as open, so the window stays
+    // unverified. Repeating the same bound is redundant, not a range.
+    if (
+      bound &&
+      (bound.relation !== candidate.relation || bound.minutes !== candidate.minutes)
+    ) {
+      multiple = true;
+    }
+    bound ??= candidate;
+  }
+  if (multiple) return "ambiguous";
+  // An impossible bound ("before 12am", "after 11:59pm") is one no
+  // slot start can satisfy on any day. It stays unverified in every
+  // context, never a proved-empty window (Bugbot, PR #2590).
+  if (
+    bound &&
+    ((bound.relation === "before" && bound.minutes === 0) ||
+      (bound.relation === "after" && bound.minutes >= 1439))
+  ) {
+    return "ambiguous";
   }
   return bound;
 }
@@ -1345,7 +1383,7 @@ export function parseAvailabilityQuestionWindow(
   now: Date
 ): AvailabilityQuestionWindow {
   const text = availabilityQuestionText(customerText);
-  const lower = text.toLowerCase();
+  const lower = stripGreetingSegment(text.toLowerCase());
   const explicitZone = zoneHits(text)[0]?.tz ?? null;
   const timeZone =
     explicitZone ??
@@ -1366,7 +1404,7 @@ export function parseAvailabilityQuestionWindow(
       timezone: timeZone
     };
   }
-  if (CLOCK_RANGE_RE.test(lower)) {
+  if (CLOCK_RANGE_RE.test(lower) || BARE_RANGE_RE.test(lower)) {
     return {
       status: "unverified",
       detail: "window_unclear",
@@ -1390,6 +1428,35 @@ export function parseAvailabilityQuestionWindow(
   const bound = boundResult;
 
   const holidayProbe = holidayYmd(lower, today, "on");
+  const dateProbe = explicitDateYmd(lower, today, "on");
+  const parsedClock = parseRequestedInstants(text, timeZone, now);
+  // This parser reads a small set of clock forms completely: one
+  // after/before bound, or one exact clock on a day cue it resolves
+  // (today, tomorrow, a weekday). Anything else clock-shaped stays
+  // unverified rather than being partly dropped: an ambiguous clock
+  // beside a holiday or date, two exact clocks, or an exact clock
+  // whose day is a holiday, a date, a week or weekend, or a relation
+  // to a day ("before Christmas at 3pm", "this week at 3pm", "before
+  // Friday at 3pm"), none of which the exact-instant parse resolves
+  // to the asked day. The caller answers unverified with the booking
+  // link, never a claim that nothing is open.
+  const exactClockOutsideDayCue =
+    parsedClock.instants.length === 1 &&
+    !bound &&
+    (holidayProbe !== null ||
+      dateProbe !== null ||
+      /\b(?:this|next)\s+(?:week|weekend)\b|\bweekend\b/.test(lower) ||
+      /\b(?:before|after|by)\s+(?:(?:next|this|the)\s+)?(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|today|tomorrow)\b/.test(
+        lower
+      ));
+  if (parsedClock.ambiguous || parsedClock.instants.length > 1 || exactClockOutsideDayCue) {
+    return {
+      status: "unverified",
+      detail: "window_unclear",
+      label: "the window you asked about",
+      timezone: timeZone
+    };
+  }
   if (holidayProbe) {
     const index = lower.search(/\b(?:christmas|new year|thanksgiving|halloween|independence day|july fourth|valentine)/);
     const relation = relationBefore(lower, Math.max(0, index));
@@ -1400,7 +1467,6 @@ export function parseAvailabilityQuestionWindow(
       timeZone
     );
   }
-  const dateProbe = explicitDateYmd(lower, today, "on");
   if (dateProbe) {
     const match = lower.match(
       /\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+\d{1,2}|\b\d{1,2}\/\d{1,2}/
@@ -1421,15 +1487,6 @@ export function parseAvailabilityQuestionWindow(
     );
   }
 
-  const parsedClock = parseRequestedInstants(text, timeZone, now);
-  if (parsedClock.ambiguous) {
-    return {
-      status: "unverified",
-      detail: "window_unclear",
-      label: "the window you asked about",
-      timezone: timeZone
-    };
-  }
   const exactClockWindow = (): AvailabilityQuestionWindow => {
     const earliestMs = Math.min(...parsedClock.instants);
     const latestMs = Math.max(...parsedClock.instants) + 30 * 60000;

@@ -36,8 +36,8 @@ const bodySchema = z.object({
   // a time" alert, and a pasted staff schedule never runs the check.
   audience: z.enum(["lead", "owner"]).nullish(),
   // Availability-question guard context from the SMS worker: the lead's
-  // per-booking reschedule link, tenant identity and soul text (no-auto-
-  // reply and link rules), the lead label for the one owner alert, and
+  // per-booking reschedule link, tenant identity and soul text (link
+  // rules only), the lead label for the one owner alert, and
   // the inbound job arrival used to dedupe an alert already sent.
   rescheduleUrl: z.string().trim().max(2048).nullish(),
   tenantInstructionText: z.string().max(40_000).nullish(),

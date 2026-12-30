@@ -21,7 +21,6 @@ import {
   customerTurnAsksAvailability,
   parseAvailabilityQuestionWindow,
   replyNeedsAvailabilityQuestionCheck,
-  tenantInstructionsForbidAutoReply,
   customerTurnClaimsExistingBooking,
   parseCustomerTurn,
   parseRequestedInstants,
@@ -146,18 +145,12 @@ function ownerTurnPastesSchedule(text: string): boolean {
   return clocks.size > 1;
 }
 
-type AvailabilityQuestionOutcome =
-  | "open"
-  | "none"
-  | "unverified"
-  | "tenant_no_auto_reply";
+type AvailabilityQuestionOutcome = "open" | "none" | "unverified";
 
 type AvailabilityGuardResult = {
   reply: string;
   rewritten: boolean;
   reason: string;
-  /** SMS only: tenant instructions forbid an automatic reply to this lead. */
-  suppressReply?: boolean;
   /** Set when the deterministic availability-question guard handled the turn. */
   availabilityQuestionOutcome?: AvailabilityQuestionOutcome;
   /** True only when this guard sent the no-open-slot owner alert. */
@@ -176,7 +169,9 @@ type AvailabilityGuardArgs = {
   audience?: "lead" | "owner";
   /** Per-booking reschedule link, when the caller knows the lead's booking. */
   rescheduleUrl?: string | null;
-  /** Tenant identity and soul text, for no-auto-reply and link rules. */
+  /** Tenant identity and soul text, for link rules only. Whether the
+   * AI replies at all is decided by the platform settings and flow
+   * suppression upstream, never by free-text instruction parsing. */
   tenantInstructionText?: string | null;
   leadLabel?: string | null;
   /** Inbound job arrival, the dedupe floor for an alert already sent. */
@@ -1114,27 +1109,6 @@ export async function guardOutgoingTimeConfirmation(
 ): Promise<AvailabilityGuardResult> {
   const currentTurn = currentCustomerTurn(args.customerText);
   if (args.audience !== "owner" && customerTurnAsksAvailability(args.customerText)) {
-    if (tenantInstructionsForbidAutoReply(args.tenantInstructionText ?? "")) {
-      const result: AvailabilityGuardResult = {
-        reply: "",
-        rewritten: true,
-        reason: "availability_question_tenant_no_auto_reply",
-        suppressReply: true,
-        availabilityQuestionOutcome: "tenant_no_auto_reply",
-        availabilityQuestionAlertSent: false
-      };
-      logger.info("availability guard decision", {
-        businessId: args.businessId,
-        surface: "availability_guard",
-        intent: "availability_question",
-        rewritten: true,
-        reason: result.reason,
-        hasPhone: Boolean(args.customerPhone?.trim()),
-        hasEmail: Boolean(args.customerEmail?.trim()),
-        bookingLookup: "skipped"
-      });
-      return result;
-    }
     if (replyNeedsAvailabilityQuestionCheck(args.reply, args.customerText)) {
       const result = await handleAvailabilityQuestion(args, deps);
       logger.info("availability guard decision", {

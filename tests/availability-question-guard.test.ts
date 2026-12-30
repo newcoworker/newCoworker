@@ -7,8 +7,7 @@ import {
   customerTurnAsksAvailability,
   parseAvailabilityQuestionWindow,
   parseRequestedInstants,
-  replyNeedsAvailabilityQuestionCheck,
-  tenantInstructionsForbidAutoReply
+  replyNeedsAvailabilityQuestionCheck
 } from "../supabase/functions/_shared/availability_confirmation";
 import { guardOutgoingTimeConfirmation } from "@/lib/calendar-tools/availability-guard";
 
@@ -127,14 +126,6 @@ describe("availability question detection and windows", () => {
     ).toMatchObject({ status: "unverified", detail: "window_unclear" });
   });
 
-  it("recognizes explicit tenant no-auto-reply rules only", () => {
-    expect(
-      tenantInstructionsForbidAutoReply("RULE ZERO: inbound texts get no AI reply. James answers them himself.")
-    ).toBe(true);
-    expect(tenantInstructionsForbidAutoReply("Do not auto-reply to leads.")).toBe(true);
-    expect(tenantInstructionsForbidAutoReply("Do not reply to spam.")).toBe(false);
-    expect(tenantInstructionsForbidAutoReply("Send the booking link instead of promising follow-up.")).toBe(false);
-  });
 });
 
 describe("availability question guard", () => {
@@ -249,14 +240,23 @@ describe("availability question guard", () => {
     expect(linked.injected.findSlots).not.toHaveBeenCalled();
   });
 
-  it("tenant no-auto-reply suppresses even a linked reply", async () => {
-    const { result, injected } = await run({
+  it("free-text tenant instructions alone never suppress a reply", async () => {
+    for (const tenantInstructionText of [
+      "Inbound texts get no AI reply. James answers them himself.",
+      "After 9pm, do not reply to inbound texts unless the owner is away.",
+      "Do not auto-reply to leads."
+    ]) {
+      const { result, injected } = await run({ tenantInstructionText });
+      expect(result.availabilityQuestionOutcome, tenantInstructionText).toBe("open");
+      expect(result.reply, tenantInstructionText).toContain(LINK);
+      expect(injected.findSlots, tenantInstructionText).toHaveBeenCalledTimes(1);
+    }
+    const linked = await run({
       reply: `Book here: ${LINK}`,
-      tenantInstructionText: "Inbound texts get no AI reply. James answers them himself."
+      tenantInstructionText: "Inbound texts get no AI reply."
     });
-    expect(result.suppressReply).toBe(true);
-    expect(result.reply).toBe("");
-    expect(injected.findSlots).not.toHaveBeenCalled();
+    expect(linked.result.reply).toContain(LINK);
+    expect(linked.injected.findSlots).not.toHaveBeenCalled();
   });
 
   it("reschedule context prefers the per-booking link", async () => {
@@ -310,7 +310,8 @@ describe("sms worker wiring", () => {
 
   it("handled availability questions suppress reasoning escalation", () => {
     expect(worker).toContain("!availabilityQuestionHandled");
-    expect(worker).toContain("tenant_no_auto_reply_availability_question");
+    expect(worker).not.toContain("tenant_no_auto_reply");
+    expect(worker).not.toContain("tenantInstructionsForbidAutoReply");
     expect(worker).toContain("replyNeedsAvailabilityQuestionCheck(reply, userText)");
   });
 });
@@ -354,16 +355,6 @@ describe("availability question edge cases", () => {
     expect(parseAvailabilityQuestionWindow("Anything next weekend?", "America/Phoenix", saturday)).toMatchObject({ status: "ok", label: "next weekend" });
     expect(parseAvailabilityQuestionWindow("Anything this week?", "America/Phoenix", sunday)).toMatchObject({ status: "ok", label: "this week" });
     expect(parseAvailabilityQuestionWindow("Anything next week?", "America/Phoenix", sunday)).toMatchObject({ status: "ok", label: "next week" });
-  });
-
-  it("recognizes each tenant no-auto-reply phrasing", () => {
-    const rules = [
-      "No AI replies to inbound messages.",
-      "Never respond to customer texts.",
-      "Only the owner answers inbound texts.",
-      "James answers texts personally."
-    ];
-    for (const rule of rules) expect(tenantInstructionsForbidAutoReply(rule), rule).toBe(true);
   });
 
   it("link-only, business-hours, thrown, and native-thrown reads are unverified", async () => {
@@ -895,7 +886,7 @@ describe("PR #2590 review fixes", () => {
   });
 });
 
-describe("PR #2590 round: bare bounds, anything, tenant qualifiers", () => {
+describe("PR #2590 round: bare bounds and anything", () => {
   it("a bare hour bound is never dropped for a temporal phrase", () => {
     for (const text of [
       "Anything after 3 the day after tomorrow?",
@@ -953,14 +944,10 @@ describe("PR #2590 round: bare bounds, anything, tenant qualifiers", () => {
         "America/Phoenix",
         NOW
       )
-    ).toMatchObject({
-      status: "ok",
-      label: "tomorrow after 3:00 PM",
-      dailyClock: { relation: "after", minutes: 900 }
-    });
+    ).toMatchObject({ status: "unverified", detail: "window_unclear" });
     expect(
       parseAvailabilityQuestionWindow("Anything before Christmas at 3pm?", "America/Phoenix", NOW)
-    ).toMatchObject({ status: "ok", label: "before Christmas" });
+    ).toMatchObject({ status: "unverified", detail: "window_unclear" });
   });
 
   it("anything needs a real date/time or booking term", () => {
@@ -994,37 +981,9 @@ describe("PR #2590 round: bare bounds, anything, tenant qualifiers", () => {
     }
   });
 
-  it("qualified tenant no-reply rules do not suppress replies", () => {
-    for (const text of [
-      "If customer texts are not clear, reply politely.",
-      "Never reply to inbound texts after 9pm.",
-      "Do not reply to customer texts containing profanity.",
-      "Do not auto-reply to spam.",
-      "Customer texts are not clear, reply politely.",
-      "Do not reply to customer texts about pricing.",
-      "Never reply to inbound texts unless the owner is away.",
-      "If a lead texts, do not reply to inbound texts.",
-      "Do not reply to inbound texts when the owner is in."
-    ]) {
-      expect(tenantInstructionsForbidAutoReply(text), text).toBe(false);
-    }
-    for (const text of [
-      "Inbound texts get no AI reply.",
-      "Do not reply to inbound texts.",
-      "Do not reply to any inbound texts.",
-      "Never send an AI reply to inbound texts.",
-      "Inbound texts should not receive an AI reply.",
-      "Inbound texts are not replied to.",
-      "Do not auto-reply.",
-      "Never reply automatically to customer texts.",
-      "If customer texts contain profanity, flag them. Inbound texts get no AI reply."
-    ]) {
-      expect(tenantInstructionsForbidAutoReply(text), text).toBe(true);
-    }
-  });
 });
 
-describe("PR #2590 round 4: fail-safe clock and no-reply parsing", () => {
+describe("PR #2590 round 4: fail-safe clock parsing", () => {
   it("an open-ended clock bound with no day is not one 30-minute slot", () => {
     const after = parseAvailabilityQuestionWindow("Anything after 3pm?", "America/Phoenix", NOW);
     expect(after).toMatchObject({
@@ -1092,25 +1051,181 @@ describe("PR #2590 round 4: fail-safe clock and no-reply parsing", () => {
     }
   });
 
-  it("blanket no-reply phrasings match per sub-clause", () => {
+});
+
+describe("PR #2590 round 5: structural simplification", () => {
+  it("a greeting is not the asked segment", () => {
+    for (const greeting of ["Good morning", "Good afternoon", "Good evening"]) {
+      expect(
+        parseAvailabilityQuestionWindow(
+          `${greeting}! Do you have anything tomorrow?`,
+          "America/Phoenix",
+          NOW
+        ),
+        greeting
+      ).toMatchObject({ status: "ok", label: "tomorrow" });
+      expect(customerTurnAsksAvailability(`${greeting}! Anything?`), greeting).toBe(false);
+    }
+    expect(
+      parseAvailabilityQuestionWindow(
+        "Good morning! Anything tomorrow afternoon?",
+        "America/Phoenix",
+        NOW
+      )
+    ).toMatchObject({ status: "ok", label: "tomorrow afternoon" });
+    expect(
+      parseAvailabilityQuestionWindow("Anything tomorrow morning?", "America/Phoenix", NOW)
+    ).toMatchObject({ status: "ok", label: "tomorrow morning" });
+  });
+
+  it("quantity phrases are not availability asks", () => {
     for (const text of [
-      "Inbound texts never get an AI reply.",
-      "No replies for inbound texts.",
-      "No AI reply for customer texts.",
-      "If customer texts contain profanity, flag them, inbound texts get no AI reply.",
-      "Inbound texts get no AI reply, and send the booking link instead.",
-      "Do not reply to inbound texts but send the booking link.",
-      "No replies for inbound texts, James answers them himself."
+      "Anything after 3 people?",
+      "Anything after 3 minutes?",
+      "Anything at 3 people?",
+      "Anything after 3-5 people?",
+      "Anything 3-5 people?"
     ]) {
-      expect(tenantInstructionsForbidAutoReply(text), text).toBe(true);
+      expect(customerTurnAsksAvailability(text), text).toBe(false);
+      expect(replyNeedsAvailabilityQuestionCheck(HANDOFF, text), text).toBe(false);
     }
     for (const text of [
-      "Do not reply to inbound texts, unless the owner is away.",
-      "Never reply to inbound texts after 9pm, send the booking link.",
-      "If customer texts are not clear, reply politely.",
-      "Do not reply to customer texts containing profanity."
+      "Anything after 3?",
+      "Anything after 3:30?",
+      "Anything after 3:30 people?",
+      "Anything after 3pm?"
     ]) {
-      expect(tenantInstructionsForbidAutoReply(text), text).toBe(false);
+      expect(customerTurnAsksAvailability(text), text).toBe(true);
     }
+    expect(
+      parseAvailabilityQuestionWindow("Anything tomorrow 3-5 people?", "America/Phoenix", NOW)
+    ).toMatchObject({ status: "ok", label: "tomorrow" });
+  });
+
+  it("an impossible open-ended bound is unverified, never none", async () => {
+    for (const text of [
+      "Anything before 12am?",
+      "Anything after 11:59pm?",
+      "Anything tomorrow before 12am?",
+      "Anything tomorrow after 11:59pm?"
+    ]) {
+      expect(parseAvailabilityQuestionWindow(text, "America/Phoenix", NOW), text).toMatchObject({
+        status: "unverified",
+        detail: "window_unclear"
+      });
+    }
+    expect(
+      parseAvailabilityQuestionWindow("Anything after 11:58pm?", "America/Phoenix", NOW)
+    ).toMatchObject({ status: "ok", dailyClock: { relation: "after", minutes: 1438 } });
+    expect(
+      parseAvailabilityQuestionWindow("Anything before 12:01am?", "America/Phoenix", NOW)
+    ).toMatchObject({ status: "ok", dailyClock: { relation: "before", minutes: 1 } });
+    const { result, injected } = await run({ customerText: "Anything before 12am?" });
+    expect(result.availabilityQuestionOutcome).toBe("unverified");
+    expect(result.reply).toContain("can't confirm availability");
+    expect(result.reply).toContain(LINK);
+    expect(result.reply.toLowerCase()).not.toContain("do not see an open");
+    expect(injected.findSlots).not.toHaveBeenCalled();
+    expect(injected.notifyAvailabilityQuestion).not.toHaveBeenCalled();
+  });
+
+  it("24-hour and dash clock ranges are unverified", () => {
+    for (const text of [
+      "Anything after 15:00-16:00?",
+      "Anything tomorrow 15:00-16:00?",
+      "Anything tomorrow 15:00 to 16:00?",
+      "Anything tomorrow 3 to 5pm?",
+      "Anything tomorrow 3\u20135pm?",
+      "Anything tomorrow 3\u20145pm?",
+      "Anything tomorrow 15:00\u201316:00?",
+      "Anything tomorrow 3-5?",
+      "Anything after 3-5?"
+    ]) {
+      expect(customerTurnAsksAvailability(text), text).toBe(true);
+      expect(parseAvailabilityQuestionWindow(text, "America/Phoenix", NOW), text).toMatchObject({
+        status: "unverified",
+        detail: "window_unclear"
+      });
+    }
+  });
+
+  it("two bounds or two exact clocks are unverified; a repeated bound is one bound", () => {
+    for (const text of [
+      "Anything tomorrow after 3pm before 5pm?",
+      "Anything tomorrow after 3pm after 5pm?",
+      "Anything tomorrow after 3pm before 3pm?",
+      "Anything tomorrow at 3pm or 5pm?"
+    ]) {
+      expect(parseAvailabilityQuestionWindow(text, "America/Phoenix", NOW), text).toMatchObject({
+        status: "unverified",
+        detail: "window_unclear"
+      });
+    }
+    expect(
+      parseAvailabilityQuestionWindow(
+        "Anything tomorrow after 3pm, after 3pm?",
+        "America/Phoenix",
+        NOW
+      )
+    ).toMatchObject({
+      status: "ok",
+      label: "tomorrow after 3:00 PM",
+      dailyClock: { relation: "after", minutes: 900 }
+    });
+  });
+
+  it("an exact clock outside a resolved day cue is unverified", () => {
+    for (const text of [
+      "Anything before Christmas at 3pm?",
+      "Anything on December 29 at 3pm?",
+      "Anything this week at 3pm?",
+      "Anything this weekend at 3pm?",
+      "Anything weekend at 3pm?",
+      "Anything before Friday at 3pm?",
+      "Anything before Christmas at 3?"
+    ]) {
+      expect(parseAvailabilityQuestionWindow(text, "America/Phoenix", NOW), text).toMatchObject({
+        status: "unverified",
+        detail: "window_unclear"
+      });
+    }
+    expect(
+      parseAvailabilityQuestionWindow("Anything tomorrow at 3pm?", "America/Phoenix", NOW)
+    ).toMatchObject({ status: "ok" });
+    expect(
+      parseAvailabilityQuestionWindow("Anything Friday at 3pm?", "America/Phoenix", NOW)
+    ).toMatchObject({ status: "ok" });
+  });
+
+  it("open-ended after/before clock with no day counts later and earlier slots", async () => {
+    const after = await run(
+      { customerText: "Anything after 3pm?" },
+      {
+        findSlots: vi.fn(async () => ({
+          ok: true,
+          data: { schedulingUrl: LINK, slots: [{ startIso: "2026-12-24T23:00:00.000Z" }] }
+        }))
+      }
+    );
+    expect(after.result.availabilityQuestionOutcome).toBe("open");
+    const before = await run(
+      { customerText: "Anything before 3pm?" },
+      {
+        findSlots: vi.fn(async () => ({
+          ok: true,
+          data: { schedulingUrl: LINK, slots: [{ startIso: "2026-12-24T17:00:00.000Z" }] }
+        }))
+      }
+    );
+    expect(before.result.availabilityQuestionOutcome).toBe("open");
+  });
+
+  it("an explicit HH:MM before a count noun is still a clock", () => {
+    for (const text of ["the 3:30 appointment", "2:30 call", "10:00 session"]) {
+      expect(parseRequestedInstants(text, "America/Phoenix", NOW).ambiguous, text).toBe(true);
+    }
+    expect(
+      parseRequestedInstants("the 3:30pm appointment", "America/Phoenix", NOW).instants
+    ).toHaveLength(1);
   });
 });

@@ -114,8 +114,7 @@ import {
   replyNeedsAvailabilityCheck,
   replyNeedsAvailabilityQuestionCheck,
   smsGuardAudience,
-  smsGuardCustomerPhone,
-  tenantInstructionsForbidAutoReply
+  smsGuardCustomerPhone
 } from "../_shared/availability_confirmation.ts";
 import {
   lateJoinNeedsCalendarCheck,
@@ -537,7 +536,6 @@ function unverifiedSmsReply(
  */
 type GuardedSmsReply = {
   reply: string;
-  suppressReply?: boolean;
   availabilityQuestionOutcome?: string;
 };
 
@@ -552,9 +550,6 @@ function availabilityQuestionFallback(args: {
   // answer, even when the platform guard cannot be reached.
   if (args.audience === "owner") return null;
   if (!customerTurnAsksAvailability(args.customerText)) return null;
-  if (tenantInstructionsForbidAutoReply(args.tenantInstructionText ?? "")) {
-    return { reply: "", suppressReply: true, availabilityQuestionOutcome: "tenant_no_auto_reply" };
-  }
   if (!replyNeedsAvailabilityQuestionCheck(args.reply, args.customerText)) return null;
   const tenantUrl = (args.tenantInstructionText ?? "")
     .match(/https:\/\/[^\s)]+/gi)
@@ -597,9 +592,7 @@ async function guardSmsReply(args: {
   const mentionsBookingPage = replyMentionsBookingPage(args.reply);
   const availabilityQuestion =
     args.audience !== "owner" &&
-    (replyNeedsAvailabilityQuestionCheck(args.reply, args.customerText) ||
-      (customerTurnAsksAvailability(args.customerText) &&
-        tenantInstructionsForbidAutoReply(args.tenantInstructionText ?? "")));
+    replyNeedsAvailabilityQuestionCheck(args.reply, args.customerText);
   // An asserted booking time is not an availability affirmation, so
   // replyNeedsAvailabilityCheck stays silent on it (fix brief 1: the
   // voice path must not change). The SMS-only trigger lives here: an
@@ -650,7 +643,6 @@ async function guardSmsReply(args: {
     const payload = (await res.json().catch(() => null)) as {
       data?: {
         reply?: string;
-        suppressReply?: boolean;
         availabilityQuestionOutcome?: string;
       };
     } | null;
@@ -658,7 +650,6 @@ async function guardSmsReply(args: {
     if (typeof next !== "string") return fallback();
     return {
       reply: next,
-      ...(payload?.data?.suppressReply ? { suppressReply: true } : {}),
       ...(payload?.data?.availabilityQuestionOutcome
         ? { availabilityQuestionOutcome: payload.data.availabilityQuestionOutcome }
         : {})
@@ -4702,62 +4693,6 @@ serve(async (req: Request) => {
         });
         reply = guardedReply.reply;
         availabilityQuestionHandled = Boolean(guardedReply.availabilityQuestionOutcome);
-        if (guardedReply.suppressReply && !isStaff && !ownerFallback) {
-          const suppressedConvId = await persistSmsRowboatContinuation({
-            supabase,
-            businessId: job.business_id,
-            customerE164: fromE164,
-            keepExistingThread: turnPlan.stateless,
-            parsed,
-            existingConversationId: existingConv,
-            existingState: thread?.rowboat_state ?? null,
-            brand: conversationBrand
-          });
-          await supabase.rpc("complete_sms_inbound_job", {
-            p_job_id: job.id,
-            p_status: "done",
-            p_telnyx_outbound_message_id: null,
-            p_rowboat_conversation_id: suppressedConvId ?? null,
-            p_last_error: "tenant_no_auto_reply_availability_question"
-          });
-          await clearJobReplyCache(supabase, job.id);
-          const { error: suppressedStampErr } = await supabase
-            .from("sms_inbound_jobs")
-            .update({ customer_e164: fromE164 })
-            .eq("id", job.id)
-            .is("customer_e164", null);
-          if (suppressedStampErr) {
-            console.error("tenant no-auto-reply customer_e164 stamp", suppressedStampErr);
-          }
-          const { error: suppressedMemErr } = await supabase.rpc("record_customer_interaction", {
-            p_business_id: job.business_id,
-            p_customer_e164: fromE164,
-            p_channel: "sms",
-            p_display_name: null
-          });
-          if (suppressedMemErr) {
-            console.error("record_customer_interaction (tenant no-auto-reply sms)", suppressedMemErr);
-          }
-          await telemetryRecord(supabase, "sms_inbound_no_reply", {
-            job_id: job.id,
-            business_id: job.business_id,
-            reason: "tenant_no_auto_reply_availability_question"
-          });
-          await systemLog(supabase, {
-            businessId: job.business_id,
-            source: "sms_worker",
-            level: "info",
-            event: "sms_inbound_no_reply",
-            message: `No reply sent to ${fromE164}: tenant instructions forbid automatic replies`,
-            payload: {
-              job_id: job.id,
-              reason: "tenant_no_auto_reply_availability_question",
-              preview: userText.slice(0, 120)
-            }
-          });
-          processed += 1;
-          continue;
-        }
         // Tracked short links, AI-reply surface: rewrite long URLs in the
         // customer-facing reply to /s/<code> redirects BEFORE the reply is
         // cached, the cache is what a Telnyx retry re-delivers, so the
