@@ -47,7 +47,7 @@ async function run(
     {
       businessId: BIZ,
       reply: HANDOFF,
-      customerText: ASK,
+      customerText: "Anything available tomorrow?",
       now: NOW,
       timezone: "America/Phoenix",
       customerPhone: PHONE,
@@ -79,41 +79,54 @@ describe("availability question detection and windows", () => {
     expect(replyNeedsAvailabilityQuestionCheck("Happy to help.", ASK)).toBe(false);
   });
 
-  it("parses before Christmas in the business zone", () => {
-    const window = parseAvailabilityQuestionWindow(ASK, "America/Phoenix", NOW);
-    expect(window).toMatchObject({ status: "ok", label: "before Christmas", timezone: "America/Phoenix" });
-    if (window.status === "ok") {
-      expect(new Date(window.latestMs).toISOString()).toBe("2026-12-25T07:00:00.000Z");
-      expect(window.earliestMs).toBe(NOW.getTime());
-    }
+  it("leaves before Christmas unverified in the final narrow rule", () => {
+    expect(parseAvailabilityQuestionWindow(ASK, "America/Phoenix", NOW)).toMatchObject({
+      status: "unverified",
+      detail: "window_unclear",
+      timezone: "America/Phoenix"
+    });
   });
 
-  it("parses tomorrow, weekday segments, weekends, weeks, and explicit dates", () => {
-    const cases: Array<[string, string]> = [
-      ["Anything tomorrow afternoon?", "tomorrow afternoon"],
-      ["Any openings Friday morning?", "on Friday morning"],
-      ["Anything this weekend?", "this weekend"],
-      ["Anything next weekend?", "next weekend"],
-      ["Anything this week?", "this week"],
-      ["Anything next week?", "next week"],
+  it("parses only one clear date and leaves broader windows unverified", () => {
+    for (const [text, label] of [
+      ["Anything today?", "today"],
+      ["Anything tomorrow?", "tomorrow"],
+      ["Any openings Friday?", "on Friday"],
       ["Anything on December 29?", "on December 29"],
-      ["Anything by 12/29?", "by December 29"],
-      ["Anything after Christmas?", "after Christmas"],
-      ["Anything on Thanksgiving?", "on Thanksgiving"],
-      ["Anything in the next few days?", "in the next 7 days"]
-    ];
-    for (const [text, label] of cases) {
+      ["Anything on 12/29?", "on December 29"]
+    ] as const) {
       expect(parseAvailabilityQuestionWindow(text, "America/Phoenix", NOW), text).toMatchObject({
         status: "ok",
         label
+      });
+    }
+    for (const text of [
+      "Anything tomorrow afternoon?",
+      "Any openings Friday morning?",
+      "Anything this weekend?",
+      "Anything next weekend?",
+      "Anything this week?",
+      "Anything next week?",
+      "Anything by 12/29?",
+      "Anything after Christmas?",
+      "Anything on Thanksgiving?",
+      "Anything in the next few days?",
+      "Any availability?"
+    ]) {
+      expect(parseAvailabilityQuestionWindow(text, "America/Phoenix", NOW), text).toMatchObject({
+        status: "unverified",
+        detail: "window_unclear"
       });
     }
   });
 
   it("uses an explicit zone and fails unverified without one", () => {
     expect(
-      parseAvailabilityQuestionWindow("Anything tomorrow at 3pm PST?", null, NOW)
+      parseAvailabilityQuestionWindow("Anything tomorrow PST?", null, NOW)
     ).toMatchObject({ status: "ok", timezone: "America/Los_Angeles" });
+    expect(
+      parseAvailabilityQuestionWindow("Anything tomorrow at 3pm PST?", null, NOW)
+    ).toMatchObject({ status: "unverified", detail: "window_unclear" });
     expect(parseAvailabilityQuestionWindow("Anything tomorrow?", null, NOW)).toMatchObject({
       status: "unverified",
       detail: "timezone_unclear"
@@ -129,7 +142,17 @@ describe("availability question detection and windows", () => {
 });
 
 describe("availability question guard", () => {
-  it("open slots before Christmas send the link, no promise, no alert", async () => {
+  it("EN7 before Christmas sends the booking link only, with no calendar claim or alert", async () => {
+    const { result, injected } = await run({ customerText: ASK });
+    expect(result.availabilityQuestionOutcome).toBe("unverified");
+    expect(result.reply).toContain(LINK);
+    expect(result.reply.toLowerCase()).not.toContain("follow up");
+    expect(result.reply.toLowerCase()).not.toContain("do not see an open");
+    expect(injected.findSlots).not.toHaveBeenCalled();
+    expect(injected.notifyAvailabilityQuestion).not.toHaveBeenCalled();
+  });
+
+  it("clear-date open slots send the link, no promise, no alert", async () => {
     const { result, injected } = await run();
     expect(result.availabilityQuestionOutcome).toBe("open");
     expect(result.reply).toContain(LINK);
@@ -137,7 +160,7 @@ describe("availability question guard", () => {
     expect(injected.findSlots).toHaveBeenCalledWith(
       BIZ,
       expect.objectContaining({
-        earliest: NOW.toISOString(),
+        earliest: "2026-12-24T07:00:00.000Z",
         latest: "2026-12-25T07:00:00.000Z",
         timezone: "America/Phoenix"
       })
@@ -163,7 +186,7 @@ describe("availability question guard", () => {
       expect.objectContaining({
         leadLabel: "Example Lead",
         customerPhone: PHONE,
-        windowLabel: "before Christmas"
+        windowLabel: "tomorrow"
       })
     );
   });
@@ -359,44 +382,58 @@ describe("sms worker wiring", () => {
 });
 
 describe("availability question edge cases", () => {
-  it("parses holidays, explicit years, segments, and past windows", () => {
-    const texts = [
+  it("leaves holidays and segments unverified and parses explicit clear dates", () => {
+    for (const text of [
+      "Anything on 12/29/26?",
+      "Anything on 29 December 2026?",
+      "Anything next Wednesday?"
+    ]) {
+      expect(parseAvailabilityQuestionWindow(text, "America/Phoenix", NOW).status, text).toBe("ok");
+    }
+    for (const text of [
       "Anything before Christmas Eve?",
       "Anything on New Year's Eve?",
-      "Anything on New Year's Day?",
+      "Anything on New Years Day?",
       "Anything on Halloween?",
       "Anything on Independence Day?",
-      "Anything on Valentine's Day?",
+      "Anything on Valentines Day?",
       "Anything before Thanksgiving?",
       "Anything on December 29, 2026 morning?",
-      "Anything on 12/29/26?",
       "Anything on February 30?",
       "Anything the day after tomorrow evening?",
       "Anything tonight?",
-      "Anything this evening?",
-      "Anything next Wednesday?"
-    ];
-    for (const text of texts) {
-      expect(parseAvailabilityQuestionWindow(text, "America/Phoenix", NOW).status, text).toBe("ok");
+      "Anything this evening?"
+    ]) {
+      expect(parseAvailabilityQuestionWindow(text, "America/Phoenix", NOW), text).toMatchObject({
+        status: "unverified",
+        detail: "window_unclear"
+      });
     }
     expect(
       parseAvailabilityQuestionWindow("Anything on December 20, 2026?", "America/Phoenix", NOW)
     ).toMatchObject({ status: "unverified", detail: "window_past" });
     expect(
       parseAvailabilityQuestionWindow("Anything today at 9am?", "America/Phoenix", NOW)
-    ).toMatchObject({ status: "unverified", detail: "window_past" });
+    ).toMatchObject({ status: "unverified", detail: "window_unclear" });
     expect(
       parseAvailabilityQuestionWindow("Anything this morning?", "America/Phoenix", NOW)
-    ).toMatchObject({ status: "unverified", detail: "window_past" });
+    ).toMatchObject({ status: "unverified", detail: "window_unclear" });
   });
 
-  it("parses weekend and week boundaries from Sunday and Saturday", () => {
+  it("leaves weekend and week windows unverified on any day", () => {
     const sunday = new Date("2026-12-27T12:00:00-07:00");
     const saturday = new Date("2026-12-26T12:00:00-07:00");
-    expect(parseAvailabilityQuestionWindow("Anything this weekend?", "America/Phoenix", sunday)).toMatchObject({ status: "ok", label: "this weekend" });
-    expect(parseAvailabilityQuestionWindow("Anything next weekend?", "America/Phoenix", saturday)).toMatchObject({ status: "ok", label: "next weekend" });
-    expect(parseAvailabilityQuestionWindow("Anything this week?", "America/Phoenix", sunday)).toMatchObject({ status: "ok", label: "this week" });
-    expect(parseAvailabilityQuestionWindow("Anything next week?", "America/Phoenix", sunday)).toMatchObject({ status: "ok", label: "next week" });
+    for (const [text, now] of [
+      ["Anything this weekend?", sunday],
+      ["Anything next weekend?", saturday],
+      ["Anything this week?", sunday],
+      ["Anything next week?", sunday]
+    ] as const) {
+      expect(parseAvailabilityQuestionWindow(text, "America/Phoenix", now), text).toMatchObject({
+        status: "unverified",
+        detail: "window_unclear"
+      });
+    }
   });
 
   it("link-only, business-hours, thrown, and native-thrown reads are unverified", async () => {
@@ -423,14 +460,7 @@ describe("availability question edge cases", () => {
     expect(nativeThrown.result.reason).toContain("native_lookup_threw");
   });
 
-  it("truncated broad and native-horizon empty reads never claim none", async () => {
-    const broad = await run(
-      { now: new Date("2026-12-26T12:00:00-07:00") },
-      { findSlots: vi.fn(async () => ({ ok: true, data: { slots: [] } })) }
-    );
-    expect(broad.result.availabilityQuestionOutcome).toBe("unverified");
-    expect(broad.result.reason).toContain("window_truncated");
-
+  it("native-horizon empty reads never claim none", async () => {
     const native = await run(
       { customerText: "Anything on January 29?" },
       {
@@ -577,19 +607,17 @@ describe("availability question branch coverage", () => {
     expect(result.availabilityQuestionOutcome).toBe("unverified");
   });
 
-  it("past weekend, Monday week, and Thanksgiving rollover", () => {
+  it("leaves Monday weekend, week, and Thanksgiving asks unverified", () => {
     const monday = new Date("2026-12-28T12:00:00-07:00");
-    expect(parseAvailabilityQuestionWindow("Anything this weekend?", "America/Phoenix", monday)).toMatchObject({
-      status: "ok",
-      label: "this weekend"
-    });
-    expect(parseAvailabilityQuestionWindow("Anything this week?", "America/Phoenix", monday)).toMatchObject({
-      status: "ok",
-      label: "this week"
-    });
+    for (const text of ["Anything this weekend?", "Anything this week?"]) {
+      expect(parseAvailabilityQuestionWindow(text, "America/Phoenix", monday), text).toMatchObject({
+        status: "unverified",
+        detail: "window_unclear"
+      });
+    }
     expect(parseAvailabilityQuestionWindow("Anything on Thanksgiving?", "America/Phoenix", NOW)).toMatchObject({
-      status: "ok",
-      label: "on Thanksgiving"
+      status: "unverified",
+      detail: "window_unclear"
     });
   });
 });
@@ -614,11 +642,11 @@ describe("availability question final branches", () => {
     ).toBe(false);
   });
 
-  it("before Thanksgiving in October stays in the same year", () => {
+  it("before Thanksgiving in October stays unverified", () => {
     const october = new Date("2026-10-01T12:00:00-07:00");
     expect(
       parseAvailabilityQuestionWindow("Anything before Thanksgiving?", "America/Phoenix", october)
-    ).toMatchObject({ status: "ok", label: "before Thanksgiving" });
+    ).toMatchObject({ status: "unverified", detail: "window_unclear" });
   });
 });
 
@@ -656,103 +684,40 @@ describe("PR #2590 review fixes", () => {
     expect(onDate.result.availabilityQuestionOutcome).toBe("open");
   });
 
-  it("relation modifiers before a holiday or weekday keep the relation", () => {
-    const cases: Array<[string, string]> = [
-      ["Anything before next Christmas?", "before Christmas"],
-      ["Anything before this Friday?", "before Friday"],
-      ["Anything after next Friday?", "after Friday"],
-      ["Anything on Christmas?", "on Christmas"],
-      ["Anything on Friday?", "on Friday"]
-    ];
-    for (const [text, label] of cases) {
-      expect(parseAvailabilityQuestionWindow(text, "America/Phoenix", NOW), text).toMatchObject({
-        status: "ok",
-        label
-      });
-    }
-    const beforeFriday = parseAvailabilityQuestionWindow(
+  it("relation and holiday asks stay unverified; one weekday stays clear", () => {
+    for (const text of [
+      "Anything before next Christmas?",
       "Anything before this Friday?",
-      "America/Phoenix",
-      NOW
-    );
-    if (beforeFriday.status === "ok") {
-      expect(beforeFriday.earliestMs).toBe(NOW.getTime());
-      expect(new Date(beforeFriday.latestMs).toISOString()).toBe("2026-12-25T07:00:00.000Z");
-    }
-  });
-
-  it("a clock bound applies inside the broader window, not as one slot", () => {
-    const week = parseAvailabilityQuestionWindow(
-      "Anything this week after 3pm?",
-      "America/Phoenix",
-      NOW
-    );
-    expect(week).toMatchObject({
-      status: "ok",
-      label: "this week after 3:00 PM",
-      dailyClock: { relation: "after", minutes: 900 }
-    });
-    if (week.status === "ok") {
-      expect(new Date(week.latestMs).toISOString()).toBe("2026-12-28T07:00:00.000Z");
-      // A later-day morning slot is inside the week interval but
-      // outside the after-3pm ask; an afternoon slot counts.
-      expect(availabilityWindowIncludesSlot(week, Date.parse("2026-12-24T18:00:00.000Z"))).toBe(false);
-      expect(availabilityWindowIncludesSlot(week, Date.parse("2026-12-24T23:00:00.000Z"))).toBe(true);
-      expect(availabilityWindowIncludesSlot(week, Number.NaN)).toBe(false);
-      expect(availabilityWindowIncludesSlot(week, week.earliestMs - 1)).toBe(false);
-      expect(availabilityWindowIncludesSlot(week, week.latestMs)).toBe(false);
-    }
-    const cases: Array<[string, string, { relation: string; minutes: number }]> = [
-      ["Anything tomorrow before 3pm?", "tomorrow before 3:00 PM", { relation: "before", minutes: 900 }],
-      ["Anything Friday after 3pm?", "on Friday after 3:00 PM", { relation: "after", minutes: 900 }],
-      ["Anything this weekend before 12:30pm?", "this weekend before 12:30 PM", { relation: "before", minutes: 750 }],
-      ["Anything tomorrow afternoon before 3pm?", "tomorrow afternoon before 3:00 PM", { relation: "before", minutes: 900 }],
-      ["Anything tomorrow morning after 10am?", "tomorrow morning after 10:00 AM", { relation: "after", minutes: 600 }],
-      ["Anything tomorrow after 15:00?", "tomorrow after 3:00 PM", { relation: "after", minutes: 900 }],
-      ["Anything tomorrow before 12:30am?", "tomorrow before 12:30 AM", { relation: "before", minutes: 30 }],
-      ["Anything on December 29 after 3pm?", "on December 29 after 3:00 PM", { relation: "after", minutes: 900 }],
-      ["Anything before Christmas after 3pm?", "before Christmas after 3:00 PM", { relation: "after", minutes: 900 }]
-    ];
-    for (const [text, label, dailyClock] of cases) {
+      "Anything after next Friday?",
+      "Anything on Christmas?",
+      "Anything until Friday?",
+      "Anything by Friday?",
+      "Anything around Friday?"
+    ]) {
       expect(parseAvailabilityQuestionWindow(text, "America/Phoenix", NOW), text).toMatchObject({
-        status: "ok",
-        label,
-        dailyClock
+        status: "unverified",
+        detail: "window_unclear"
       });
-    }
-    const tomorrow = parseAvailabilityQuestionWindow(
-      "Anything tomorrow before 3pm?",
-      "America/Phoenix",
-      NOW
-    );
-    if (tomorrow.status === "ok") {
-      expect(new Date(tomorrow.earliestMs).toISOString()).toBe("2026-12-24T07:00:00.000Z");
-      expect(new Date(tomorrow.latestMs).toISOString()).toBe("2026-12-25T07:00:00.000Z");
-      expect(availabilityWindowIncludesSlot(tomorrow, Date.parse("2026-12-24T18:00:00.000Z"))).toBe(true);
-      expect(availabilityWindowIncludesSlot(tomorrow, Date.parse("2026-12-24T23:00:00.000Z"))).toBe(false);
-    }
-  });
-
-  it("exact clocks stay exact with no broader bound, and bad bounds stay safe", () => {
-    for (const text of ["Anything tomorrow at 3pm?"]) {
-      const window = parseAvailabilityQuestionWindow(text, "America/Phoenix", NOW);
-      expect(window.status, text).toBe("ok");
-      if (window.status === "ok") {
-        expect(window.latestMs - window.earliestMs, text).toBe(30 * 60000);
-        expect(window.dailyClock, text).toBeUndefined();
-        expect(
-          availabilityWindowIncludesSlot(window, window.earliestMs),
-          text
-        ).toBe(true);
-      }
     }
     expect(
-      parseAvailabilityQuestionWindow("Anything this week after 3?", "America/Phoenix", NOW)
-    ).toMatchObject({ status: "unverified", detail: "window_unclear" });
-    // A bare clock bound followed by a temporal word is still
-    // ambiguous: it must never be dropped, widening the window to
-    // the whole day or week (Bugbot, PR #2590).
+      parseAvailabilityQuestionWindow("Anything on Friday?", "America/Phoenix", NOW)
+    ).toMatchObject({ status: "ok", label: "on Friday" });
+  });
+
+  it("clock bounds and exact clocks stay unverified, never a checked window", () => {
     for (const text of [
+      "Anything this week after 3pm?",
+      "Anything tomorrow before 3pm?",
+      "Anything Friday after 3pm?",
+      "Anything this weekend before 12:30pm?",
+      "Anything tomorrow afternoon before 3pm?",
+      "Anything tomorrow morning after 10am?",
+      "Anything tomorrow after 15:00?",
+      "Anything tomorrow before 12:30am?",
+      "Anything on December 29 after 3pm?",
+      "Anything before Christmas after 3pm?",
+      "Anything tomorrow at 3pm?",
+      "Anything this week after 3?",
       "Anything after 3 tomorrow?",
       "Anything after 3 this week?",
       "Anything tomorrow after 3 o'clock?",
@@ -764,71 +729,44 @@ describe("PR #2590 review fixes", () => {
       "Anything after 3 in the afternoon?",
       "Anything after 3 at night?",
       "Anything after 3 December 29?",
-      "Anything after 3 12/29?"
+      "Anything after 3 12/29?",
+      "Anything tomorrow morning after 5pm?",
+      "Anything on December 20, 2026 after 3pm?",
+      "Anything tomorrow after 13pm?",
+      "Anything tomorrow after 15 people?",
+      "Anything tomorrow after 3 kids get home?"
     ]) {
       expect(parseAvailabilityQuestionWindow(text, "America/Phoenix", NOW), text).toMatchObject({
         status: "unverified",
         detail: "window_unclear"
       });
     }
-    expect(
-      parseAvailabilityQuestionWindow("Anything tomorrow morning after 5pm?", "America/Phoenix", NOW)
-    ).toMatchObject({ status: "unverified", detail: "window_unclear" });
-    expect(
-      parseAvailabilityQuestionWindow("Anything on December 20, 2026 after 3pm?", "America/Phoenix", NOW)
-    ).toMatchObject({ status: "unverified", detail: "window_past" });
-    expect(
-      parseAvailabilityQuestionWindow("Anything tomorrow after 13pm?", "America/Phoenix", NOW)
-    ).toMatchObject({ status: "ok", label: "tomorrow" });
-    expect(
-      parseAvailabilityQuestionWindow("Anything tomorrow after 15 people?", "America/Phoenix", NOW)
-    ).toMatchObject({ status: "ok", label: "tomorrow" });
-    expect(
-      parseAvailabilityQuestionWindow(
-        "Anything tomorrow after 3 kids get home?",
-        "America/Phoenix",
-        NOW
-      )
-    ).toMatchObject({ status: "ok", label: "tomorrow" });
+    const clear = parseAvailabilityQuestionWindow(
+      "Anything tomorrow?",
+      "America/Phoenix",
+      NOW
+    );
+    expect(clear).toMatchObject({ status: "ok", label: "tomorrow" });
+    if (clear.status === "ok") {
+      expect(availabilityWindowIncludesSlot(clear, clear.earliestMs)).toBe(true);
+      expect(availabilityWindowIncludesSlot(clear, clear.latestMs)).toBe(false);
+      expect(availabilityWindowIncludesSlot(clear, Number.NaN)).toBe(false);
+    }
   });
 
-  it("guard slot filtering honors the daily clock bound", async () => {
-    const morningOnly = await run(
-      { customerText: "Anything this week after 3pm?" },
-      {
-        findSlots: vi.fn(async () => ({
-          ok: true,
-          data: { schedulingUrl: LINK, slots: [{ startIso: "2026-12-24T18:00:00.000Z" }] }
-        }))
-      }
-    );
-    expect(morningOnly.result.availabilityQuestionOutcome).toBe("none");
-    const afternoon = await run(
-      { customerText: "Anything this week after 3pm?" },
-      {
-        findSlots: vi.fn(async () => ({
-          ok: true,
-          data: {
-            schedulingUrl: LINK,
-            slots: [
-              { startIso: "2026-12-24T18:00:00.000Z" },
-              { startIso: "2026-12-24T23:00:00.000Z" }
-            ]
-          }
-        }))
-      }
-    );
-    expect(afternoon.result.availabilityQuestionOutcome).toBe("open");
-    const lateOnly = await run(
-      { customerText: "Anything tomorrow before 3pm?" },
-      {
-        findSlots: vi.fn(async () => ({
-          ok: true,
-          data: { schedulingUrl: LINK, slots: [{ startIso: "2026-12-24T23:00:00.000Z" }] }
-        }))
-      }
-    );
-    expect(lateOnly.result.availabilityQuestionOutcome).toBe("none");
+  it("guard sends the booking link for a clock ask and never alerts", async () => {
+    for (const customerText of [
+      "Anything this week after 3pm?",
+      "Anything tomorrow before 3pm?",
+      "Anything tomorrow at 3pm?"
+    ]) {
+      const { result, injected } = await run({ customerText });
+      expect(result.availabilityQuestionOutcome, customerText).toBe("unverified");
+      expect(result.reply, customerText).toContain(LINK);
+      expect(result.reply.toLowerCase(), customerText).not.toContain("do not see an open");
+      expect(injected.findSlots, customerText).not.toHaveBeenCalled();
+      expect(injected.notifyAvailabilityQuestion, customerText).not.toHaveBeenCalled();
+    }
   });
 
   it("owner audience is never availability-question guarded; lead still is", async () => {
@@ -954,7 +892,7 @@ describe("PR #2590 round: bare bounds and anything", () => {
     }
   });
 
-  it("a bare hour before a quantity or unit is not a clock", () => {
+  it("a relation before a quantity still leaves the window unverified", () => {
     for (const text of [
       "Anything tomorrow after 3 people?",
       "Anything tomorrow after 3 minutes?",
@@ -962,24 +900,14 @@ describe("PR #2590 round: bare bounds and anything", () => {
       "Anything tomorrow after 3 dollars?",
       "Anything tomorrow after 3%?",
       "Anything tomorrow after 3.5 hours?",
-      "Anything tomorrow by 3 minutes?"
+      "Anything tomorrow by 3 minutes?",
+      "Anything tomorrow after 3 people, after 4pm?"
     ]) {
       expect(parseAvailabilityQuestionWindow(text, "America/Phoenix", NOW), text).toMatchObject({
-        status: "ok",
-        label: "tomorrow"
+        status: "unverified",
+        detail: "window_unclear"
       });
     }
-    expect(
-      parseAvailabilityQuestionWindow(
-        "Anything tomorrow after 3 people, after 4pm?",
-        "America/Phoenix",
-        NOW
-      )
-    ).toMatchObject({
-      status: "ok",
-      label: "tomorrow after 4:00 PM",
-      dailyClock: { relation: "after", minutes: 960 }
-    });
     expect(
       parseAvailabilityQuestionWindow(
         "Anything tomorrow after 3pm before 5pm?",
@@ -1026,29 +954,12 @@ describe("PR #2590 round: bare bounds and anything", () => {
 });
 
 describe("PR #2590 round 4: fail-safe clock parsing", () => {
-  it("an open-ended clock bound with no day is not one 30-minute slot", () => {
-    const after = parseAvailabilityQuestionWindow("Anything after 3pm?", "America/Phoenix", NOW);
-    expect(after).toMatchObject({
-      status: "ok",
-      label: "after 3:00 PM",
-      dailyClock: { relation: "after", minutes: 900 }
-    });
-    if (after.status === "ok") {
-      expect(after.latestMs - after.earliestMs).toBe(7 * 86400000);
-      // Tomorrow 4pm Phoenix counts; tomorrow 10am does not.
-      expect(availabilityWindowIncludesSlot(after, Date.parse("2026-12-24T23:00:00.000Z"))).toBe(true);
-      expect(availabilityWindowIncludesSlot(after, Date.parse("2026-12-24T17:00:00.000Z"))).toBe(false);
-    }
-    const before = parseAvailabilityQuestionWindow("Anything before 3pm?", "America/Phoenix", NOW);
-    expect(before).toMatchObject({
-      status: "ok",
-      label: "before 3:00 PM",
-      dailyClock: { relation: "before", minutes: 900 }
-    });
-    if (before.status === "ok") {
-      expect(before.earliestMs).toBe(NOW.getTime());
-      expect(availabilityWindowIncludesSlot(before, Date.parse("2026-12-24T17:00:00.000Z"))).toBe(true);
-      expect(availabilityWindowIncludesSlot(before, Date.parse("2026-12-24T23:00:00.000Z"))).toBe(false);
+  it("an open-ended clock bound with no day stays unverified", () => {
+    for (const text of ["Anything after 3pm?", "Anything before 3pm?"]) {
+      expect(parseAvailabilityQuestionWindow(text, "America/Phoenix", NOW), text).toMatchObject({
+        status: "unverified",
+        detail: "window_unclear"
+      });
     }
   });
 
@@ -1108,16 +1019,15 @@ describe("PR #2590 round 5: structural simplification", () => {
       ).toMatchObject({ status: "ok", label: "tomorrow" });
       expect(customerTurnAsksAvailability(`${greeting}! Anything?`), greeting).toBe(false);
     }
-    expect(
-      parseAvailabilityQuestionWindow(
-        "Good morning! Anything tomorrow afternoon?",
-        "America/Phoenix",
-        NOW
-      )
-    ).toMatchObject({ status: "ok", label: "tomorrow afternoon" });
-    expect(
-      parseAvailabilityQuestionWindow("Anything tomorrow morning?", "America/Phoenix", NOW)
-    ).toMatchObject({ status: "ok", label: "tomorrow morning" });
+    for (const text of [
+      "Good morning! Anything tomorrow afternoon?",
+      "Anything tomorrow morning?"
+    ]) {
+      expect(parseAvailabilityQuestionWindow(text, "America/Phoenix", NOW), text).toMatchObject({
+        status: "unverified",
+        detail: "window_unclear"
+      });
+    }
   });
 
   it("quantity phrases are not availability asks", () => {
@@ -1156,12 +1066,12 @@ describe("PR #2590 round 5: structural simplification", () => {
         detail: "window_unclear"
       });
     }
-    expect(
-      parseAvailabilityQuestionWindow("Anything after 11:58pm?", "America/Phoenix", NOW)
-    ).toMatchObject({ status: "ok", dailyClock: { relation: "after", minutes: 1438 } });
-    expect(
-      parseAvailabilityQuestionWindow("Anything before 12:01am?", "America/Phoenix", NOW)
-    ).toMatchObject({ status: "ok", dailyClock: { relation: "before", minutes: 1 } });
+    for (const text of ["Anything after 11:58pm?", "Anything before 12:01am?"]) {
+      expect(parseAvailabilityQuestionWindow(text, "America/Phoenix", NOW), text).toMatchObject({
+        status: "unverified",
+        detail: "window_unclear"
+      });
+    }
     const { result, injected } = await run({ customerText: "Anything before 12am?" });
     expect(result.availabilityQuestionOutcome).toBe("unverified");
     expect(result.reply).toContain("can't confirm availability");
@@ -1190,7 +1100,7 @@ describe("PR #2590 round 5: structural simplification", () => {
     }
   });
 
-  it("two bounds or two exact clocks are unverified; a repeated bound is one bound", () => {
+  it("two bounds, two exact clocks, and a repeated bound are unverified", () => {
     for (const text of [
       "Anything tomorrow after 3pm before 5pm?",
       "Anything tomorrow after 3pm after 5pm?",
@@ -1208,11 +1118,7 @@ describe("PR #2590 round 5: structural simplification", () => {
         "America/Phoenix",
         NOW
       )
-    ).toMatchObject({
-      status: "ok",
-      label: "tomorrow after 3:00 PM",
-      dailyClock: { relation: "after", minutes: 900 }
-    });
+    ).toMatchObject({ status: "unverified", detail: "window_unclear" });
   });
 
   it("an exact clock outside a resolved day cue is unverified", () => {
@@ -1230,35 +1136,22 @@ describe("PR #2590 round 5: structural simplification", () => {
         detail: "window_unclear"
       });
     }
-    expect(
-      parseAvailabilityQuestionWindow("Anything tomorrow at 3pm?", "America/Phoenix", NOW)
-    ).toMatchObject({ status: "ok" });
-    expect(
-      parseAvailabilityQuestionWindow("Anything Friday at 3pm?", "America/Phoenix", NOW)
-    ).toMatchObject({ status: "ok" });
+    for (const text of ["Anything tomorrow at 3pm?", "Anything Friday at 3pm?"]) {
+      expect(parseAvailabilityQuestionWindow(text, "America/Phoenix", NOW), text).toMatchObject({
+        status: "unverified",
+        detail: "window_unclear"
+      });
+    }
   });
 
-  it("open-ended after/before clock with no day counts later and earlier slots", async () => {
-    const after = await run(
-      { customerText: "Anything after 3pm?" },
-      {
-        findSlots: vi.fn(async () => ({
-          ok: true,
-          data: { schedulingUrl: LINK, slots: [{ startIso: "2026-12-24T23:00:00.000Z" }] }
-        }))
-      }
-    );
-    expect(after.result.availabilityQuestionOutcome).toBe("open");
-    const before = await run(
-      { customerText: "Anything before 3pm?" },
-      {
-        findSlots: vi.fn(async () => ({
-          ok: true,
-          data: { schedulingUrl: LINK, slots: [{ startIso: "2026-12-24T17:00:00.000Z" }] }
-        }))
-      }
-    );
-    expect(before.result.availabilityQuestionOutcome).toBe("open");
+  it("open-ended after/before clock sends the link without a calendar claim", async () => {
+    for (const customerText of ["Anything after 3pm?", "Anything before 3pm?"]) {
+      const { result, injected } = await run({ customerText });
+      expect(result.availabilityQuestionOutcome, customerText).toBe("unverified");
+      expect(result.reply, customerText).toContain(LINK);
+      expect(injected.findSlots, customerText).not.toHaveBeenCalled();
+      expect(injected.notifyAvailabilityQuestion, customerText).not.toHaveBeenCalled();
+    }
   });
 
   it("an explicit HH:MM before a count noun is still a clock", () => {
@@ -1289,7 +1182,7 @@ describe("PR #2590 round 6: greeting context and non-time ranges", () => {
       expect(
         parseAvailabilityQuestionWindow(`${greeting}, any openings?`, "America/Phoenix", NOW),
         greeting
-      ).toMatchObject({ status: "ok", label: "in the next 7 days" });
+      ).toMatchObject({ status: "unverified", detail: "window_unclear" });
     }
     expect(customerTurnAsksAvailability("Any openings?")).toBe(true);
     expect(customerTurnAsksAvailability("What times are open?")).toBe(true);
@@ -1366,7 +1259,7 @@ describe("PR #2590 round 7: greeting, relation ranges, by/around bounds", () => 
         "America/Phoenix",
         NOW
       )
-    ).toMatchObject({ status: "ok", label: "tomorrow morning" });
+    ).toMatchObject({ status: "unverified", detail: "window_unclear" });
   });
 
   it("a bare range after until, during, or through stays unverified", async () => {
@@ -1383,18 +1276,25 @@ describe("PR #2590 round 7: greeting, relation ranges, by/around bounds", () => 
         detail: "window_unclear"
       });
     }
-    // Quantity ranges still keep the clear day window.
+    // Quantity ranges keep the clear day window unless a relation
+    // word makes the ask unclear in the final narrow rule.
     for (const text of [
       "Anything tomorrow, party of 4-6?",
       "Anything tomorrow for 2-3 kids?",
-      "Anything tomorrow between 2-3 kids?",
-      "Anything tomorrow until 2-3 kids?"
+      "Anything tomorrow between 2-3 kids?"
     ]) {
       expect(parseAvailabilityQuestionWindow(text, "America/Phoenix", NOW), text).toMatchObject({
         status: "ok",
         label: "tomorrow"
       });
     }
+    expect(
+      parseAvailabilityQuestionWindow(
+        "Anything tomorrow until 2-3 kids?",
+        "America/Phoenix",
+        NOW
+      )
+    ).toMatchObject({ status: "unverified", detail: "window_unclear" });
     const { result, injected } = await run({ customerText: "Anything tomorrow until 3-5?" });
     expect(result.availabilityQuestionOutcome).toBe("unverified");
     expect(result.reply.toLowerCase()).not.toContain("do not see an open");
@@ -1402,29 +1302,14 @@ describe("PR #2590 round 7: greeting, relation ranges, by/around bounds", () => 
     expect(injected.notifyAvailabilityQuestion).not.toHaveBeenCalled();
   });
 
-  it("by a clock is a before bound, so an earlier slot is open", async () => {
-    const window = parseAvailabilityQuestionWindow(
-      "Anything tomorrow by 3pm?",
-      "America/Phoenix",
-      NOW
-    );
-    expect(window).toMatchObject({
-      status: "ok",
-      label: "tomorrow before 3:00 PM",
-      dailyClock: { relation: "before", minutes: 900 }
-    });
-    if (window.status === "ok") {
-      // Tomorrow 10am Phoenix is before 3pm; tomorrow 4pm is not.
-      expect(availabilityWindowIncludesSlot(window, Date.parse("2026-12-24T17:00:00.000Z"))).toBe(
-        true
-      );
-      expect(availabilityWindowIncludesSlot(window, Date.parse("2026-12-24T23:00:00.000Z"))).toBe(
-        false
-      );
-    }
+  it("by a clock stays unverified and sends the booking link", async () => {
+    expect(
+      parseAvailabilityQuestionWindow("Anything tomorrow by 3pm?", "America/Phoenix", NOW)
+    ).toMatchObject({ status: "unverified", detail: "window_unclear" });
     const { result, injected } = await run({ customerText: "Anything tomorrow by 3pm?" });
-    expect(result.availabilityQuestionOutcome).toBe("open");
+    expect(result.availabilityQuestionOutcome).toBe("unverified");
     expect(result.reply).toContain(LINK);
+    expect(injected.findSlots).not.toHaveBeenCalled();
     expect(injected.notifyAvailabilityQuestion).not.toHaveBeenCalled();
   });
 
@@ -1477,8 +1362,7 @@ describe("PR #2590 round 8: multiple distinct day cues", () => {
     for (const [text, label] of [
       ["Anything Friday?", "on Friday"],
       ["Anything tomorrow?", "tomorrow"],
-      ["Anything the day after tomorrow?", "the day after tomorrow"],
-      ["Anything this weekend?", "this weekend"]
+      ["Anything on December 29?", "on December 29"]
     ] as const) {
       expect(parseAvailabilityQuestionWindow(text, "America/Phoenix", NOW), text).toMatchObject({
         status: "ok",
@@ -1586,14 +1470,17 @@ describe("PR #2590 round 10: narrow standalone asks and segment windows", () => 
     }
   });
 
-  it("applies a holiday segment and leaves broader segment windows unverified", () => {
-    expect(
-      parseAvailabilityQuestionWindow("Any availability Christmas morning?", "America/Phoenix", NOW)
-    ).toMatchObject({ status: "ok", label: "Christmas morning" });
+  it("leaves every holiday and segment window unverified", () => {
     for (const text of [
+      "Any availability Christmas morning?",
       "Any availability this weekend morning?",
       "Any availability next week morning?",
-      "Any availability before Christmas morning?"
+      "Any availability before Christmas morning?",
+      "Merry Christmas! Anything open tomorrow?",
+      "Happy New Year, anything Friday?",
+      "Anything before the next Christmas morning?",
+      "Anything before new years day morning?",
+      "Anything after valentines day evening?"
     ]) {
       expect(parseAvailabilityQuestionWindow(text, "America/Phoenix", NOW), text).toMatchObject({
         status: "unverified",
@@ -1622,20 +1509,81 @@ describe("PR #2590 round 11: conservative segment windows", () => {
   });
 });
 
-describe("PR #2590 round 11 segment controls", () => {
-  it("keeps one attached segment and standalone segment windows", () => {
+describe("PR #2590 round 12 final narrow clear-date rule", () => {
+  it("checks only today, tomorrow, one weekday, or one specific date", async () => {
     for (const [text, label] of [
-      ["Anything on Friday morning?", "on Friday morning"],
-      ["Anything morning of Christmas?", "Christmas morning"],
-      ["Anything tomorrow in the morning?", "tomorrow morning"],
-      ["Anything in the morning tomorrow?", "tomorrow morning"],
-      ["Anything this evening?", "today evening"],
-      ["Anything in the evening?", "today evening"]
+      ["Anything today?", "today"],
+      ["Good morning, anything tomorrow?", "tomorrow"],
+      ["Anything on Friday?", "on Friday"],
+      ["Anything next Friday?", "on Friday"],
+      ["Anything on December 29?", "on December 29"],
+      ["Anything on 12/29/2026?", "on December 29"],
+      ["Anything Friday, Friday?", "on Friday"]
     ] as const) {
       expect(parseAvailabilityQuestionWindow(text, "America/Phoenix", NOW), text).toMatchObject({
         status: "ok",
         label
       });
+    }
+    for (const text of [
+      "Anything on Friday morning?",
+      "Anything morning of Christmas?",
+      "Anything tomorrow in the morning?",
+      "Anything in the morning tomorrow?",
+      "Anything this evening?",
+      "Anything in the evening?",
+      "Anything Friday or Saturday?",
+      "Anything today or tomorrow?",
+      "Anything this weekend?",
+      "Anything next week?",
+      "Anything before Friday?",
+      "Anything after Friday?",
+      "Anything by Friday?",
+      "Anything until Friday?",
+      "Anything around Friday?",
+      "Anything Friday 3-5pm?",
+      "Any availability?"
+    ]) {
+      expect(parseAvailabilityQuestionWindow(text, "America/Phoenix", NOW), text).toMatchObject({
+        status: "unverified",
+        detail: "window_unclear"
+      });
+    }
+
+    const clearOpen = await run();
+    expect(clearOpen.result.availabilityQuestionOutcome).toBe("open");
+    expect(clearOpen.result.reply).toContain(LINK);
+    expect(clearOpen.injected.notifyAvailabilityQuestion).not.toHaveBeenCalled();
+
+    const clearNone = await run(
+      {},
+      {
+        findSlots: vi.fn(async () => ({
+          ok: true,
+          data: { provider: "calendly", schedulingUrl: LINK, slots: [] }
+        }))
+      }
+    );
+    expect(clearNone.result.availabilityQuestionOutcome).toBe("none");
+    expect(clearNone.result.reply).toContain("owner will reach out");
+    expect(clearNone.injected.notifyAvailabilityQuestion).toHaveBeenCalledTimes(1);
+
+    for (const customerText of [
+      ASK,
+      "Anything Friday morning?",
+      "Anything Friday or Saturday?",
+      "Anything this weekend?",
+      "Anything next week?",
+      "Anything tomorrow around 3pm?"
+    ]) {
+      const unclear = await run({ customerText });
+      expect(unclear.result.availabilityQuestionOutcome, customerText).toBe("unverified");
+      expect(unclear.result.reply, customerText).toContain(LINK);
+      expect(unclear.result.reply.toLowerCase(), customerText).not.toContain(
+        "do not see an open"
+      );
+      expect(unclear.injected.findSlots, customerText).not.toHaveBeenCalled();
+      expect(unclear.injected.notifyAvailabilityQuestion, customerText).not.toHaveBeenCalled();
     }
   });
 });

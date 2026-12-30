@@ -449,7 +449,7 @@ describe("availability guard default late-join calendar evidence", () => {
     const result = await guardOutgoingTimeConfirmation({
       businessId: "11111111-1111-4111-8111-111111111111",
       reply: "James will follow up with you on the schedule.",
-      customerText: "You don't have anything available before Christmas?",
+      customerText: "Do you have anything available tomorrow?",
       now: new Date("2026-12-23T20:40:00-07:00"),
       customerPhone: "+16025550123",
       leadLabel: "Example Lead"

@@ -936,14 +936,6 @@ export type AvailabilityQuestionWindow =
       latestMs: number;
       label: string;
       timezone: string;
-      /**
-       * A clock bound that applies on every day of a broader window
-       * ("this week after 3pm", "tomorrow before 3pm"). The interval
-       * alone cannot express it: a morning slot on a later day sits
-       * inside [earliestMs, latestMs) yet outside the ask, so slot
-       * filtering must also check the slot's local clock.
-       */
-      dailyClock?: { relation: "after" | "before"; minutes: number };
     }
   | {
       status: "unverified";
@@ -1206,265 +1198,7 @@ function dayStartMs(ymd: Ymd, timeZone: string): number {
   return (zonedWallToUtc(ymd.y, ymd.m, ymd.d, 0, 0, timeZone) as Date).getTime();
 }
 
-function dayAtMs(ymd: Ymd, hour: number, timeZone: string): number {
-  return (zonedWallToUtc(ymd.y, ymd.m, ymd.d, hour, 0, timeZone) as Date).getTime();
-}
-
-function nextAnnualYmd(month: number, day: number, base: Ymd, relation: string): Ymd {
-  let ymd = { y: base.y, m: month, d: day };
-  const baseMs = Date.UTC(base.y, base.m - 1, base.d);
-  const dateMs = Date.UTC(ymd.y, ymd.m - 1, ymd.d);
-  if (relation === "before" ? dateMs <= baseMs : dateMs < baseMs) {
-    ymd = { y: base.y + 1, m: month, d: day };
-  }
-  return ymd;
-}
-
-function holidayYmd(lower: string, base: Ymd, relation: string): { ymd: Ymd; name: string } | null {
-  const named: Array<{ re: RegExp; month: number; day: number; name: string }> = [
-    { re: /\bchristmas eve\b/, month: 12, day: 24, name: "Christmas Eve" },
-    { re: /\bchristmas\b/, month: 12, day: 25, name: "Christmas" },
-    { re: /\bnew year'?s eve\b/, month: 12, day: 31, name: "New Year's Eve" },
-    { re: /\bnew year(?:'?s day)?\b/, month: 1, day: 1, name: "New Year's Day" },
-    { re: /\bhalloween\b/, month: 10, day: 31, name: "Halloween" },
-    { re: /\bindependence day\b|\bjuly fourth\b/, month: 7, day: 4, name: "Independence Day" },
-    { re: /\bvalentine'?s day\b/, month: 2, day: 14, name: "Valentine's Day" }
-  ];
-  for (const holiday of named) {
-    if (holiday.re.test(lower)) {
-      return {
-        ymd: nextAnnualYmd(holiday.month, holiday.day, base, relation),
-        name: holiday.name
-      };
-    }
-  }
-  if (/\bthanksgiving\b/.test(lower)) {
-    const thanksgiving = (year: number): Ymd => {
-      const first = new Date(Date.UTC(year, 10, 1));
-      const offset = (4 - first.getUTCDay() + 7) % 7;
-      return { y: year, m: 11, d: 1 + offset + 21 };
-    };
-    let ymd = thanksgiving(base.y);
-    const baseMs = Date.UTC(base.y, base.m - 1, base.d);
-    const dateMs = Date.UTC(ymd.y, ymd.m - 1, ymd.d);
-    if (relation === "before" ? dateMs <= baseMs : dateMs < baseMs) {
-      ymd = thanksgiving(base.y + 1);
-    }
-    return { ymd, name: "Thanksgiving" };
-  }
-  return null;
-}
-
-function explicitDateYmd(
-  lower: string,
-  base: Ymd,
-  relation: string
-): { ymd: Ymd; name: string } | null {
-  const monthDay = lower.match(
-    /\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s+(\d{4}))?\b/
-  );
-  const slash = lower.match(/\b(\d{1,2})\/(\d{1,2})(?:\/(\d{2,4}))?\b/);
-  const month = monthDay ? MONTHS[monthDay[1]] : slash ? Number(slash[1]) : 0;
-  const day = monthDay ? Number(monthDay[2]) : slash ? Number(slash[2]) : 0;
-  const rawYear = monthDay?.[3] ?? slash?.[3];
-  if (!month || day < 1 || day > 31) return null;
-  const probe = new Date(Date.UTC(2024, month - 1, day));
-  if (probe.getUTCMonth() !== month - 1 || probe.getUTCDate() !== day) return null;
-  let year = rawYear ? Number(rawYear) : base.y;
-  if (year < 100) year += 2000;
-  let ymd = { y: year, m: month, d: day };
-  if (!rawYear) ymd = nextAnnualYmd(month, day, base, relation);
-  const name = new Intl.DateTimeFormat("en-US", {
-    timeZone: "UTC",
-    month: "long",
-    day: "numeric"
-  }).format(new Date(Date.UTC(ymd.y, ymd.m - 1, ymd.d)));
-  return { ymd, name };
-}
-
-function relationBefore(lower: string, index: number): string {
-  const before = lower.slice(Math.max(0, index - 24), index);
-  // Modifiers may sit between the relation and the date: "before next
-  // Christmas", "before this Friday", "after the Thanksgiving" all name
-  // the same relation as the bare "before Christmas" (Bugbot, PR #2590).
-  const match = before.match(/\b(before|after|by)\s+(?:(?:next|this|the)\s+)*$/);
-  return match ? match[1] : "on";
-}
-
-function dateWindow(
-  ymd: Ymd,
-  name: string,
-  relation: string,
-  now: Date,
-  timeZone: string
-): AvailabilityQuestionWindow {
-  const start = dayStartMs(ymd, timeZone);
-  const end = dayStartMs(addDays(ymd, 1), timeZone);
-  const label =
-    relation === "before"
-      ? `before ${name}`
-      : relation === "after"
-        ? `after ${name}`
-        : relation === "by"
-          ? `by ${name}`
-          : `on ${name}`;
-  // "on" that date starts at that day's start, never at now: a slot
-  // earlier than the asked date is not open ON that date (lupe review,
-  // PR #2590). "before" and "by" run from now; "after" from day end.
-  const earliestMs =
-    relation === "after" ? end : relation === "on" ? start : now.getTime();
-  const latestMs = relation === "before" ? start : relation === "after" ? end + 7 * 86400000 : end;
-  if (latestMs <= now.getTime()) {
-    return { status: "unverified", detail: "window_past", label, timezone: timeZone };
-  }
-  return {
-    status: "ok",
-    earliestMs: Math.max(earliestMs, now.getTime()),
-    latestMs,
-    label,
-    timezone: timeZone
-  };
-}
-
-function segmentWindow(
-  ymd: Ymd,
-  dayLabel: string,
-  segment: string | null,
-  now: Date,
-  timeZone: string
-): AvailabilityQuestionWindow {
-  const bounds: Record<string, [number, number]> = {
-    morning: [5, 12],
-    afternoon: [12, 17],
-    evening: [17, 24],
-    tonight: [17, 24]
-  };
-  const [startHour, endHour] = segment ? bounds[segment] : [0, 24];
-  const earliestMs = Math.max(dayAtMs(ymd, startHour, timeZone), now.getTime());
-  const latestMs =
-    endHour === 24 ? dayStartMs(addDays(ymd, 1), timeZone) : dayAtMs(ymd, endHour, timeZone);
-  const label = segment ? `${dayLabel} ${segment}` : dayLabel;
-  if (latestMs <= now.getTime()) {
-    return { status: "unverified", detail: "window_past", label, timezone: timeZone };
-  }
-  return { status: "ok", earliestMs, latestMs, label, timezone: timeZone };
-}
-
-type ClockBound = { relation: "after" | "before"; minutes: number };
-
-/**
- * An "after 3pm" / "before 12:30pm" clock bound in the ask, or null.
- * "by 3pm" is a before bound ("anything tomorrow by 3pm" includes a
- * 10am slot), never the exact 3pm slot. "around 3pm" is not a bound
- * this parser reads completely, so it stays unverified rather than
- * narrowing to one slot and claiming nothing is open (lupe review,
- * PR #2590). A bare 1-12 hour with no am/pm after before/after/by/at/around is an
- * ambiguous clock bound and is never silently dropped: whatever
- * temporal phrase follows ("the day after tomorrow", "before
- * Christmas", "later today", "noon"), dropping it would widen the
- * window past the ask, so the caller stays unverified. Only a clearly
- * non-temporal quantity or unit ("after 3 people", "after 3 minutes")
- * is not a clock. A 24-hour clock ("after 15:00") needs no am/pm.
- * Two different bounds, or a bound no slot can satisfy, are ambiguous
- * for the same reason: this parser reads one bound completely or
- * stays unverified.
- * Every candidate is scanned, so a quantity or an explicit bound
- * earlier in the ask cannot hide a later ambiguous one (Bugbot,
- * PR #2590).
- */
-function clockBoundOf(lower: string): ClockBound | "ambiguous" | null {
-  let bound: ClockBound | null = null;
-  let multiple = false;
-  for (const match of lower.matchAll(
-    /\b(after|before|by|at|around)\s+(\d{1,2})(?::([0-5]\d))?\s*(a\.m\.|p\.m\.|am|pm)?\b/g
-  )) {
-    const rawHour = Number(match[2]);
-    if (!match[4] && rawHour <= 12) {
-      const suffix = lower.slice((match.index as number) + match[0].length);
-      if (!QUANTITY_AFTER_BARE_HOUR_RE.test(suffix)) return "ambiguous";
-      continue;
-    }
-    if (match[1] === "around") return "ambiguous";
-    if (match[1] === "at") continue;
-    if (!match[4] && !match[3]) continue;
-    const hour = to24(rawHour, match[4]);
-    if (hour === null) continue;
-    const candidate: ClockBound = {
-      relation: match[1] === "by" ? "before" : (match[1] as "after" | "before"),
-      minutes: hour * 60 + (match[3] ? Number(match[3]) : 0)
-    };
-    // Two different bounds ("after 3pm before 5pm") are a range this
-    // parser does not read completely: keeping only the first would
-    // count slots outside the ask as open, so the window stays
-    // unverified. Repeating the same bound is redundant, not a range.
-    if (
-      bound &&
-      (bound.relation !== candidate.relation || bound.minutes !== candidate.minutes)
-    ) {
-      multiple = true;
-    }
-    bound ??= candidate;
-  }
-  if (multiple) return "ambiguous";
-  // An impossible bound ("before 12am", "after 11:59pm") is one no
-  // slot start can satisfy on any day. It stays unverified in every
-  // context, never a proved-empty window (Bugbot, PR #2590).
-  if (
-    bound &&
-    ((bound.relation === "before" && bound.minutes === 0) ||
-      (bound.relation === "after" && bound.minutes >= 1439))
-  ) {
-    return "ambiguous";
-  }
-  return bound;
-}
-
-function clockBoundLabel(bound: ClockBound): string {
-  const hour24 = Math.floor(bound.minutes / 60);
-  const minute = bound.minutes % 60;
-  const suffix = hour24 >= 12 ? "PM" : "AM";
-  const hour12 = hour24 % 12 === 0 ? 12 : hour24 % 12;
-  return `${bound.relation} ${hour12}:${pad(minute)} ${suffix}`;
-}
-
-/**
- * Apply a clock bound inside a broader window ("this week after 3pm"
- * is the week, each day after 3pm, not one 30-minute slot; Bugbot,
- * PR #2590). The bound rides on the window as dailyClock for slot
- * filtering. A bound no instant in the window can satisfy ("tomorrow
- * morning after 5pm") is unverified, never "nothing is open".
- */
-function applyClockBound(
-  window: AvailabilityQuestionWindow,
-  bound: ClockBound | null,
-  timeZone: string
-): AvailabilityQuestionWindow {
-  if (!bound || window.status !== "ok") return window;
-  const hour = Math.floor(bound.minutes / 60);
-  const minute = bound.minutes % 60;
-  const first = zonedYmd(new Date(window.earliestMs), timeZone);
-  let ymd: Ymd = { y: first.y, m: first.m, d: first.d };
-  while (dayStartMs(ymd, timeZone) < window.latestMs) {
-    const dayStart = dayStartMs(ymd, timeZone);
-    const dayEnd = dayStartMs(addDays(ymd, 1), timeZone);
-    const boundMs = (
-      zonedWallToUtc(ymd.y, ymd.m, ymd.d, hour, minute, timeZone) as Date
-    ).getTime();
-    const start = Math.max(window.earliestMs, dayStart);
-    const end = Math.min(window.latestMs, dayEnd);
-    const satisfiable =
-      bound.relation === "after"
-        ? Math.max(start, boundMs) < end
-        : start < Math.min(end, boundMs);
-    if (satisfiable) {
-      return {
-        ...window,
-        label: `${window.label} ${clockBoundLabel(bound)}`,
-        dailyClock: bound
-      };
-    }
-    ymd = addDays(ymd, 1);
-  }
+function unclearWindow(timeZone: string): AvailabilityQuestionWindow {
   return {
     status: "unverified",
     detail: "window_unclear",
@@ -1473,128 +1207,80 @@ function applyClockBound(
   };
 }
 
+function explicitDateCandidates(
+  lower: string,
+  base: Ymd
+): { candidates: Array<{ ymd: Ymd; label: string; key: string }>; invalid: boolean } {
+  const candidates: Array<{ ymd: Ymd; label: string; key: string }> = [];
+  let invalid = false;
+  const add = (month: number, day: number, rawYear: string | undefined) => {
+    const probe = new Date(Date.UTC(2024, month - 1, day));
+    if (
+      month < 1 ||
+      month > 12 ||
+      day < 1 ||
+      day > 31 ||
+      probe.getUTCMonth() !== month - 1 ||
+      probe.getUTCDate() !== day
+    ) {
+      invalid = true;
+      return;
+    }
+    let year = rawYear ? Number(rawYear) : base.y;
+    if (year < 100) year += 2000;
+    if (!rawYear && Date.UTC(year, month - 1, day) < Date.UTC(base.y, base.m - 1, base.d)) {
+      year += 1;
+    }
+    const ymd = { y: year, m: month, d: day };
+    const name = new Intl.DateTimeFormat("en-US", {
+      timeZone: "UTC",
+      month: "long",
+      day: "numeric"
+    }).format(new Date(Date.UTC(ymd.y, ymd.m - 1, ymd.d)));
+    candidates.push({ ymd, label: `on ${name}`, key: `date-${ymd.y}-${ymd.m}-${ymd.d}` });
+  };
+  for (const match of lower.matchAll(
+    /\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s+(\d{4}))?\b/g
+  )) {
+    add(MONTHS[match[1]], Number(match[2]), match[3]);
+  }
+  for (const match of lower.matchAll(
+    /\b(\d{1,2})(?:st|nd|rd|th)?\s+(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)(?:,?\s+(\d{4}))?\b/g
+  )) {
+    add(MONTHS[match[2]], Number(match[1]), match[3]);
+  }
+  for (const match of lower.matchAll(/\b(\d{1,2})\/(\d{1,2})(?:\/(\d{2,4}))?\b/g)) {
+    add(Number(match[1]), Number(match[2]), match[3]);
+  }
+  return { candidates, invalid };
+}
+
 /**
- * True when a slot start falls inside the asked window, including a
- * daily clock bound: "this week after 3pm" excludes a 10am slot on a
- * later day even though the instant sits inside the week's interval.
+ * True when a slot start falls inside the asked clear-date window.
  */
 export function availabilityWindowIncludesSlot(
   window: Extract<AvailabilityQuestionWindow, { status: "ok" }>,
   slotMs: number
 ): boolean {
-  if (!Number.isFinite(slotMs) || slotMs < window.earliestMs || slotMs >= window.latestMs) {
-    return false;
-  }
-  if (!window.dailyClock) return true;
-  const parts = new Intl.DateTimeFormat("en-US", {
-    timeZone: window.timezone,
-    hourCycle: "h23",
-    hour: "2-digit",
-    minute: "2-digit"
-  }).formatToParts(new Date(slotMs));
-  /* c8 ignore next -- Intl always emits every requested part */
-  const get = (type: string) => Number(parts.find((p) => p.type === type)?.value ?? "0");
-  const minutes = get("hour") * 60 + get("minute");
-  return window.dailyClock.relation === "after"
-    ? minutes > window.dailyClock.minutes
-    : minutes < window.dailyClock.minutes;
+  return Number.isFinite(slotMs) && slotMs >= window.earliestMs && slotMs < window.latestMs;
 }
 
-/**
- * True when the ask names more than one distinct day cue. The window
- * parser below resolves one cue completely; picking the first of
- * several ("Friday or Saturday", "today or tomorrow") would judge only
- * part of the asked window and could claim nothing is open while the
- * other day has slots. The caller answers unverified instead. Phrases
- * are masked as they are counted so "this weekend" is one cue, not a
- * weekend plus a week, and "the day after tomorrow" is one cue, not
- * that day plus tomorrow.
- */
-function hasMultipleDistinctDayCues(lower: string): boolean {
-  const cues = new Set<string>();
-  lower
-    .replace(/\bday after tomorrow\b/g, () => {
-      cues.add("day-after-tomorrow");
-      return " ";
-    })
-    .replace(/\b(this|next)\s+weekend\b/g, (_match, which: string) => {
-      cues.add(`${which}-weekend`);
-      return " ";
-    })
-    .replace(/\bweekend\b/g, () => {
-      cues.add("weekend");
-      return " ";
-    })
-    .replace(/\b(this|next)\s+week\b/g, (_match, which: string) => {
-      cues.add(`${which}-week`);
-      return " ";
-    })
-    .replace(
-      /\b(next\s+)?(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b/g,
-      (_match, next: string | undefined, day: string) => {
-        cues.add(next ? `next-${day}` : day);
-        return " ";
-      }
-    )
-    .replace(/\b(today|tonight|tomorrow)\b/g, (_match, day: string) => {
-      cues.add(day === "tonight" ? "today" : day);
-      return " ";
-    });
-  return cues.size > 1;
-}
+const UNCLEAR_AVAILABILITY_WINDOW_RE =
+  /\b(?:christmas(?:\s+eve)?|new\s+years?(?:\s+(?:eve|day))?|new\s+year(?:'s\s+(?:eve|day))?|thanksgiving|halloween|independence\s+day|july\s+fourth|valentines?\s+day|valentine(?:'s\s+day)?|morning|afternoon|evening|tonight|noon|midnight|night|weekend|week|before|after|by|until|till|around|about|roughly|approximately|sometime|earlier|later)\b|\bish\b/;
 
-
-const SEGMENT_REFERENCE_RE =
-  "(?:day after tomorrow|today|tomorrow|tonight|(?:next\\s+)?(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)|christmas(?:\\s+eve)?|new\\s+year(?:'s\\s+(?:eve|day))?|thanksgiving|halloween|independence\\s+day|july\\s+fourth|valentine(?:'s\\s+day)?|(?:this|next)\\s+(?:week|weekend)|weekend|(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\\s+\\d{1,2}(?:st|nd|rd|th)?(?:,?\\s+\\d{4})?|\\d{1,2}/\\d{1,2}(?:/\\d{2,4})?)";
+const AVAILABILITY_CLOCK_RE =
+  /\b\d{1,2}(?::[0-5]\d|\s?(?:a\.m\.|p\.m\.|am|pm))\b|\b(?:at|before|after|by|until|till|around)\s+\d{1,2}\b|\b\d{1,2}\s*o'clock\b/;
 
 /**
- * The one segment word a window may use, or "unclear" when segment
- * words cannot be read completely. A segment applies only when it is
- * the sole segment word and sits beside its day or holiday reference
- * ("Friday morning", "morning of Christmas", "tomorrow in the
- * morning"), or names today by itself ("this evening", "in the
- * morning"). Two segment words ("Christmas morning or evening"), a
- * segment under a before/after/by relation ("after Friday
- * afternoon", "by Friday morning"), and an unattached greeting or
- * preference segment are not partly dropped or narrowed to the first
- * segment: the whole window stays unverified (Bugbot and lupe
- * review, PR #2590). A greeting beside an Eve holiday is another
- * segment cue beside that holiday's own evening, so it is unclear
- * too; an ordinary greeting beside a fully attached segment remains
- * a greeting.
- */
-function segmentOf(originalLower: string, lower: string): string | null | "unclear" {
-  const segments = [...lower.matchAll(/\b(morning|afternoon|evening|tonight)\b/g)];
-  if (segments.length === 0) {
-    return /\bgood\s+(?:morning|afternoon|evening)\b/.test(originalLower) &&
-      /\b(?:christmas|new\s+year(?:'s)?)\s+eve\b/.test(lower)
-      ? "unclear"
-      : null;
-  }
-  if (segments.length > 1) return "unclear";
-  const segment = segments[0][1];
-  if (
-    new RegExp(
-      `\\b(?:before|after|by)\\s+(?:(?:next|this|the)\\s+)?(?:${SEGMENT_REFERENCE_RE}|${segment})\\b`
-    ).test(lower.replace(/\bday after tomorrow\b/g, "day-after-tomorrow"))
-  ) {
-    return "unclear";
-  }
-  const attached =
-    segment === "tonight" ||
-    new RegExp(
-      `\\b${SEGMENT_REFERENCE_RE}(?:\\s+(?:day|in\\s+the|on))?\\s+${segment}\\b|\\b${segment}(?:\\s+(?:of|on|in\\s+the))?\\s+${SEGMENT_REFERENCE_RE}\\b`
-    ).test(lower) ||
-    (!new RegExp(`\\b${SEGMENT_REFERENCE_RE}\\b`).test(lower) &&
-      !/\b(?:prefer|preference|like|love|works best|person)\b/.test(lower));
-  return attached ? segment : "unclear";
-}
-
-/**
- * The exact window an availability question asks about. A named zone in
- * the text wins, then the caller supplied business or contact zone. With
- * no usable zone the result is unverified, never "nothing is open": a
- * day boundary cannot be placed honestly without one.
+ * The one clear date an availability question asks about, if any.
+ *
+ * Final narrow rule for PR #2590: the calendar is checked only for a
+ * single clear date named as today, tomorrow, one weekday, or one
+ * specific date, with no time of day, clock, range, relation, holiday,
+ * weekend, week, or second day. Every other ask is unverified, so the
+ * caller sends the booking link or a cannot-confirm handoff and never
+ * claims nothing is open. A greeting segment is not the asked time of
+ * day. The time-confirmation guard above is unchanged.
  */
 export function parseAvailabilityQuestionWindow(
   customerText: string,
@@ -1602,8 +1288,7 @@ export function parseAvailabilityQuestionWindow(
   now: Date
 ): AvailabilityQuestionWindow {
   const text = availabilityQuestionText(customerText);
-  const originalLower = text.toLowerCase();
-  const lower = stripGreetingSegment(originalLower);
+  const lower = stripGreetingSegment(text.toLowerCase());
   const explicitZone = zoneHits(text)[0]?.tz ?? null;
   const timeZone =
     explicitZone ??
@@ -1616,268 +1301,52 @@ export function parseAvailabilityQuestionWindow(
       timezone: null
     };
   }
-  if (/\bbefore\s+(?:then|that)\b|\bearlier\s+than\s+that\b/.test(lower)) {
-    return {
-      status: "unverified",
-      detail: "window_unclear",
-      label: "the window you asked about",
-      timezone: timeZone
-    };
+  if (
+    UNCLEAR_AVAILABILITY_WINDOW_RE.test(lower) ||
+    AVAILABILITY_CLOCK_RE.test(lower) ||
+    CLOCK_RANGE_RE.test(lower) ||
+    BARE_RANGE_RE.test(lower)
+  ) {
+    return unclearWindow(timeZone);
   }
-  if (CLOCK_RANGE_RE.test(lower) || BARE_RANGE_RE.test(lower)) {
-    return {
-      status: "unverified",
-      detail: "window_unclear",
-      label: "the window you asked about",
-      timezone: timeZone
-    };
-  }
+
   const base = zonedYmd(now, timeZone);
   const today = { y: base.y, m: base.m, d: base.d };
-  const segmentResult = segmentOf(originalLower, lower);
-  if (segmentResult === "unclear") {
-    return {
-      status: "unverified",
-      detail: "window_unclear",
-      label: "the window you asked about",
-      timezone: timeZone
-    };
-  }
-  const segment = segmentResult;
-  const boundResult = clockBoundOf(lower);
-  if (boundResult === "ambiguous") {
-    return {
-      status: "unverified",
-      detail: "window_unclear",
-      label: "the window you asked about",
-      timezone: timeZone
-    };
-  }
-  const bound = boundResult;
-  if (hasMultipleDistinctDayCues(lower)) {
-    return {
-      status: "unverified",
-      detail: "window_unclear",
-      label: "the window you asked about",
-      timezone: timeZone
-    };
-  }
-
-  const holidayProbe = holidayYmd(lower, today, "on");
-  const dateProbe = explicitDateYmd(lower, today, "on");
-  const parsedClock = parseRequestedInstants(text, timeZone, now);
-  // This parser reads a small set of clock forms completely: one
-  // after/before bound, or one exact clock on a day cue it resolves
-  // (today, tomorrow, a weekday). Anything else clock-shaped stays
-  // unverified rather than being partly dropped: an ambiguous clock
-  // beside a holiday or date, two exact clocks, or an exact clock
-  // whose day is a holiday, a date, a week or weekend, or a relation
-  // to a day ("before Christmas at 3pm", "this week at 3pm", "before
-  // Friday at 3pm"), none of which the exact-instant parse resolves
-  // to the asked day. The caller answers unverified with the booking
-  // link, never a claim that nothing is open.
-  const exactClockOutsideDayCue =
-    parsedClock.instants.length === 1 &&
-    !bound &&
-    (holidayProbe !== null ||
-      dateProbe !== null ||
-      /\b(?:this|next)\s+(?:week|weekend)\b|\bweekend\b/.test(lower) ||
-      /\b(?:before|after|by)\s+(?:(?:next|this|the)\s+)?(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|today|tomorrow)\b/.test(
-        lower
-      ));
-  if (parsedClock.ambiguous || parsedClock.instants.length > 1 || exactClockOutsideDayCue) {
-    return {
-      status: "unverified",
-      detail: "window_unclear",
-      label: "the window you asked about",
-      timezone: timeZone
-    };
-  }
-  if (holidayProbe) {
-    const index = lower.search(/\b(?:christmas|new year|thanksgiving|halloween|independence day|july fourth|valentine)/);
-    const relation = relationBefore(lower, Math.max(0, index));
-    const holiday = holidayYmd(lower, today, relation) as { ymd: Ymd; name: string };
-    if (segment) {
-      return applyClockBound(
-        segmentWindow(holiday.ymd, holiday.name, segment, now, timeZone),
-        bound,
-        timeZone
-      );
-    }
-    return applyClockBound(
-      dateWindow(holiday.ymd, holiday.name, relation, now, timeZone),
-      bound,
-      timeZone
-    );
-  }
-  if (dateProbe) {
-    const match = lower.match(
-      /\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+\d{1,2}|\b\d{1,2}\/\d{1,2}/
-    );
-    const relation = relationBefore(lower, (match as RegExpMatchArray).index as number);
-    const date = explicitDateYmd(lower, today, relation) as { ymd: Ymd; name: string };
-    if (segment && relation === "on") {
-      return applyClockBound(
-        segmentWindow(date.ymd, `on ${date.name}`, segment, now, timeZone),
-        bound,
-        timeZone
-      );
-    }
-    return applyClockBound(
-      dateWindow(date.ymd, date.name, relation, now, timeZone),
-      bound,
-      timeZone
-    );
-  }
-
-  const exactClockWindow = (): AvailabilityQuestionWindow => {
-    const earliestMs = Math.min(...parsedClock.instants);
-    const latestMs = Math.max(...parsedClock.instants) + 30 * 60000;
-    const label = formatSlot(new Date(earliestMs).toISOString(), timeZone);
-    if (latestMs <= now.getTime()) {
-      return { status: "unverified", detail: "window_past", label, timezone: timeZone };
-    }
-    return {
-      status: "ok",
-      earliestMs: Math.max(earliestMs, now.getTime()),
-      latestMs,
-      label,
-      timezone: timeZone
-    };
-  };
-  // A clock bound inside a broader window ("this week after 3pm",
-  // "tomorrow before 3pm") must not collapse to the single 30-minute
-  // slot at that clock: the broader branches below win and the bound
-  // applies on each of their days. With no clock bound, or no broader
-  // window at all ("after 3pm" alone), the exact instant stands.
-  if (!bound && parsedClock.instants.length > 0) return exactClockWindow();
-
-  if (/\bday after tomorrow\b/.test(lower)) {
-    return applyClockBound(
-      segmentWindow(addDays(today, 2), "the day after tomorrow", segment, now, timeZone),
-      bound,
-      timeZone
-    );
-  }
+  const candidates: Array<{ ymd: Ymd; label: string; key: string }> = [];
+  if (/\btoday\b/.test(lower)) candidates.push({ ymd: today, label: "today", key: "today" });
   if (/\btomorrow\b/.test(lower)) {
-    return applyClockBound(
-      segmentWindow(addDays(today, 1), "tomorrow", segment, now, timeZone),
-      bound,
-      timeZone
-    );
+    candidates.push({ ymd: addDays(today, 1), label: "tomorrow", key: "tomorrow" });
   }
-  if (/\btoday\b|\btonight\b/.test(lower)) {
-    return applyClockBound(
-      segmentWindow(today, "today", segment, now, timeZone),
-      bound,
-      timeZone
-    );
+  for (const match of lower.matchAll(
+    /\b(next|this)?\s*(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b/g
+  )) {
+    const weekday = WEEKDAYS.indexOf(match[2]);
+    let offset = (weekday - base.weekday + 7) % 7;
+    if (match[1] === "next" && offset === 0) offset = 7;
+    const name = match[2][0].toUpperCase() + match[2].slice(1);
+    candidates.push({
+      ymd: addDays(today, offset),
+      label: `on ${name}`,
+      key: `${match[1] ?? ""}-${match[2]}`
+    });
   }
-  const weekend = lower.match(/\b(this|next)\s+weekend\b|\bweekend\b/);
-  if (weekend && segment) {
-    return {
-      status: "unverified",
-      detail: "window_unclear",
-      label: "the window you asked about",
-      timezone: timeZone
-    };
+  const explicit = explicitDateCandidates(lower, today);
+  if (explicit.invalid) return unclearWindow(timeZone);
+  candidates.push(...explicit.candidates);
+
+  const distinct = new Map<string, { ymd: Ymd; label: string; key: string }>();
+  for (const candidate of candidates) {
+    if (!distinct.has(candidate.key)) distinct.set(candidate.key, candidate);
   }
-  if (weekend) {
-    let saturdayOffset = (6 - base.weekday + 7) % 7;
-    if (base.weekday === 0) saturdayOffset = -1;
-    if (weekend[1] === "next") saturdayOffset += 7;
-    const saturday = addDays(today, saturdayOffset);
-    const monday = addDays(saturday, 2);
-    const latestMs = dayStartMs(monday, timeZone);
-    const label = weekend[1] === "next" ? "next weekend" : "this weekend";
-    return applyClockBound(
-      {
-        status: "ok",
-        earliestMs: Math.max(dayStartMs(saturday, timeZone), now.getTime()),
-        latestMs,
-        label,
-        timezone: timeZone
-      },
-      bound,
-      timeZone
-    );
+  if (distinct.size !== 1) return unclearWindow(timeZone);
+
+  const [{ ymd, label }] = [...distinct.values()];
+  const earliestMs = Math.max(dayStartMs(ymd, timeZone), now.getTime());
+  const latestMs = dayStartMs(addDays(ymd, 1), timeZone);
+  if (latestMs <= now.getTime()) {
+    return { status: "unverified", detail: "window_past", label, timezone: timeZone };
   }
-  const week = lower.match(/\b(this|next)\s+week\b/);
-  if (week && segment) {
-    return {
-      status: "unverified",
-      detail: "window_unclear",
-      label: "the window you asked about",
-      timezone: timeZone
-    };
-  }
-  if (week) {
-    const mondayOffset = (1 - base.weekday + 7) % 7;
-    const thisMonday = addDays(today, base.weekday === 0 ? -6 : mondayOffset === 0 ? 0 : mondayOffset - 7);
-    const startYmd = week[1] === "next" ? addDays(thisMonday, 7) : today;
-    const endYmd = addDays(thisMonday, week[1] === "next" ? 14 : 7);
-    return applyClockBound(
-      {
-        status: "ok",
-        earliestMs: Math.max(dayStartMs(startYmd, timeZone), now.getTime()),
-        latestMs: dayStartMs(endYmd, timeZone),
-        label: week[1] === "next" ? "next week" : "this week",
-        timezone: timeZone
-      },
-      bound,
-      timeZone
-    );
-  }
-  for (let i = 0; i < WEEKDAYS.length; i += 1) {
-    const match = lower.match(new RegExp(`\\b(next\\s+)?${WEEKDAYS[i]}\\b`));
-    if (!match) continue;
-    let offset = (i - base.weekday + 7) % 7;
-    if (match[1] && offset === 0) offset = 7;
-    const name = WEEKDAYS[i][0].toUpperCase() + WEEKDAYS[i].slice(1);
-    // "before this Friday" / "after next Friday" name a relation to
-    // that weekday, not availability on it (Bugbot, PR #2590).
-    const relation = relationBefore(lower, match.index as number);
-    if (relation !== "on") {
-      return applyClockBound(
-        dateWindow(addDays(today, offset), name, relation, now, timeZone),
-        bound,
-        timeZone
-      );
-    }
-    return applyClockBound(
-      segmentWindow(addDays(today, offset), `on ${name}`, segment, now, timeZone),
-      bound,
-      timeZone
-    );
-  }
-  if (segment) {
-    return applyClockBound(
-      segmentWindow(today, "today", segment, now, timeZone),
-      bound,
-      timeZone
-    );
-  }
-  if (bound) {
-    // An open-ended bound with no day ("anything after 3pm?") is not
-    // the single 30-minute slot at that clock: later open slots count.
-    // The bound applies on each of the next 7 days, the same daily
-    // reading a broader window gets (lupe review, PR #2590).
-    return {
-      status: "ok",
-      earliestMs: now.getTime(),
-      latestMs: now.getTime() + 7 * 86400000,
-      label: clockBoundLabel(bound),
-      timezone: timeZone,
-      dailyClock: bound
-    };
-  }
-  return {
-    status: "ok",
-    earliestMs: now.getTime(),
-    latestMs: now.getTime() + 7 * 86400000,
-    label: "in the next 7 days",
-    timezone: timeZone
-  };
+  return { status: "ok", earliestMs, latestMs, label, timezone: timeZone };
 }
 
 /** True when the reply includes a booking page, including a short link. */
