@@ -32,18 +32,21 @@ import { assertCronAuth } from "../_shared/cron_auth.ts";
 import { telemetryRecord } from "../_shared/telemetry.ts";
 import { systemLog } from "../_shared/system_log.ts";
 import {
+  DUPLICATE_GATE_WINDOW_MS,
   acceptedPressDigits,
   callIntegrityAlertSubject,
   callerAmounts,
   amountsFromCallBrief,
   collectAllowedNumbers,
   detectCallIntegrity,
+  findDuplicateGateClearingCall,
   formatCallIntegrityAlert,
   kindPhrase,
   partitionBlockedFindings,
   spokenNumberForm,
   type CallIntegrityAlertItem,
   type CallIntegrityFinding,
+  type GateCallEvidence,
   type IntegrityTurn,
   type TelemetryPressRow
 } from "../_shared/call_integrity.ts";
@@ -70,6 +73,17 @@ const EVENT = "voice_call_integrity_failure";
  * while the daily count of ATTEMPTS stays on the record.
  */
 const BLOCKED_EVENT = "voice_call_integrity_blocked";
+
+/**
+ * A gate_never_cleared leg that turned out to be the duplicate of a claim
+ * call that DID clear the partner's accept menu (2026-12-30: two
+ * overlapping claim calls for one referral, one connected, one left on
+ * the menu, and the owner was told the referral was lost). Logged at
+ * `warn` under its own event, like BLOCKED_EVENT: the referral was not
+ * lost, so it must never page as a failure, but the duplicate stays on
+ * the record and its transcript_id joins the dedupe set below.
+ */
+const DUPLICATE_EVENT = "voice_call_integrity_duplicate_gate";
 
 serve(async (req: Request) => {
   if (req.method !== "POST") return new Response("Method not allowed", { status: 405 });
@@ -110,11 +124,14 @@ serve(async (req: Request) => {
     caller_e164: string | null;
     forwarded_to_e164: string | null;
     started_at: string | null;
+    ended_at: string | null;
   }> = [];
   for (let from = 0; ; from += PAGE) {
     const { data, error } = await supabase
       .from("voice_call_transcripts")
-      .select("id, business_id, call_control_id, caller_e164, forwarded_to_e164, started_at")
+      .select(
+        "id, business_id, call_control_id, caller_e164, forwarded_to_e164, started_at, ended_at"
+      )
       // Exclude only the non-terminal state, rather than allow-listing
       // "completed". A call still in progress can be mid-IVR with a couple of
       // greetings behind it, which scores as talked_to_recording right up
@@ -153,7 +170,7 @@ serve(async (req: Request) => {
     const { data } = await supabase
       .from("system_logs")
       .select("payload")
-      .in("event", [EVENT, BLOCKED_EVENT])
+      .in("event", [EVENT, BLOCKED_EVENT, DUPLICATE_EVENT])
       .gte("created_at", since)
       .limit(PAGE);
     for (const row of data ?? []) {
@@ -264,19 +281,18 @@ serve(async (req: Request) => {
     }
   }
 
-  let scanned = 0;
-  let blockedCount = 0;
-  const alerts: CallIntegrityAlertItem[] = [];
-  for (const call of calls) {
-    if (reported.has(call.id)) continue;
-    scanned++;
-
+  // Turn and press loading, shared by the scan loop and the duplicate-gate
+  // sibling check below so a sibling is judged on exactly the evidence the
+  // scan itself would use. A failed turns query returns what was read so
+  // far (possibly nothing); a failed press query returns no presses, which
+  // is the flag-don't-silence behaviour the gate rule requires.
+  const loadTurns = async (transcriptId: string): Promise<IntegrityTurn[]> => {
     const turns: IntegrityTurn[] = [];
     for (let from = 0; ; from += PAGE) {
       const { data, error } = await supabase
         .from("voice_call_transcript_turns")
         .select("role, content")
-        .eq("transcript_id", call.id)
+        .eq("transcript_id", transcriptId)
         .order("turn_index", { ascending: true })
         .order("id", { ascending: true })
         .range(from, from + PAGE - 1);
@@ -288,6 +304,27 @@ serve(async (req: Request) => {
       turns.push(...rows);
       if (rows.length < PAGE) break;
     }
+    return turns;
+  };
+  const loadPresses = async (callControlId: string | null): Promise<string[]> => {
+    if (!callControlId) return [];
+    const { data: pressRows } = await supabase
+      .from("telemetry_events")
+      .select("event_type, payload")
+      .eq("payload->>call_control_id", callControlId)
+      .in("event_type", ["voice_bridge_ivr_gate_pressed", "voice_bridge_ivr_gate_repressed"]);
+    return acceptedPressDigits((pressRows ?? []) as TelemetryPressRow[]);
+  };
+
+  let scanned = 0;
+  let blockedCount = 0;
+  let duplicateCount = 0;
+  const alerts: CallIntegrityAlertItem[] = [];
+  for (const call of calls) {
+    if (reported.has(call.id)) continue;
+    scanned++;
+
+    const turns = await loadTurns(call.id);
     if (turns.length === 0) continue;
 
     // Reading a party their OWN number back is explicitly allowed (PR #1612),
@@ -324,15 +361,7 @@ serve(async (req: Request) => {
     // shared extractor is the authority on which rows those are, so this
     // and the audit script cannot drift. A failed query leaves the list
     // empty, which is the pre-press behaviour (flag), never a silence.
-    let acceptedPresses: string[] = [];
-    if (call.call_control_id) {
-      const { data: pressRows } = await supabase
-        .from("telemetry_events")
-        .select("event_type, payload")
-        .eq("payload->>call_control_id", call.call_control_id)
-        .in("event_type", ["voice_bridge_ivr_gate_pressed", "voice_bridge_ivr_gate_repressed"]);
-      acceptedPresses = acceptedPressDigits((pressRows ?? []) as TelemetryPressRow[]);
-    }
+    const acceptedPresses = await loadPresses(call.call_control_id);
 
     const allFindings: CallIntegrityFinding[] = detectCallIntegrity(turns, {
       ...(allowedNumbers ? { allowedNumbers } : {}),
@@ -354,7 +383,90 @@ serve(async (req: Request) => {
         (briefContext as { suppressed_spoken_numbers?: unknown } | null)
           ?.suppressed_spoken_numbers ?? null;
     }
-    const { failures, blocked } = partitionBlockedFindings(allFindings, suppressed);
+    const { failures: unfilteredFailures, blocked } = partitionBlockedFindings(
+      allFindings,
+      suppressed
+    );
+
+    // Duplicate claim calls (2026-12-30): the partner placed two
+    // overlapping claim calls for one referral, one cleared the accept
+    // menu and connected, the other ended still on the menu. The uncleared
+    // leg alone reads as a lost referral, so before reporting it, look for
+    // a nearby call from the same partner number to the same business that
+    // cleared the gate. Candidates come from this run's call list (the
+    // 26h window holds both legs of a duplicate; a sibling already
+    // reported or not yet scanned is still in the list, only its turns
+    // and presses load on demand). The time pre-filter here only bounds
+    // that loading; findDuplicateGateClearingCall re-checks business,
+    // number, overlap/window, and gate evidence authoritatively, and
+    // anything unreadable leaves the finding standing.
+    let failures = unfilteredFailures;
+    const gateFinding = unfilteredFailures.find((f) => f.kind === "gate_never_cleared");
+    if (gateFinding && call.started_at) {
+      const subjectStart = Date.parse(call.started_at);
+      const subjectEnd = call.ended_at ? Date.parse(call.ended_at) : subjectStart;
+      const candidates = calls.filter((other) => {
+        if (other.id === call.id || other.business_id !== call.business_id) return false;
+        if (!other.started_at || Number.isNaN(subjectStart)) return false;
+        const otherStart = Date.parse(other.started_at);
+        const otherEnd = other.ended_at ? Date.parse(other.ended_at) : otherStart;
+        if (Number.isNaN(otherStart) || Number.isNaN(otherEnd)) return false;
+        return (
+          otherStart <= subjectEnd + DUPLICATE_GATE_WINDOW_MS &&
+          subjectStart <= otherEnd + DUPLICATE_GATE_WINDOW_MS
+        );
+      });
+      const siblings: GateCallEvidence[] = [];
+      for (const other of candidates) {
+        siblings.push({
+          transcriptId: other.id,
+          businessId: other.business_id,
+          callerE164: other.caller_e164,
+          startedAt: other.started_at,
+          endedAt: other.ended_at,
+          turns: await loadTurns(other.id),
+          acceptedPresses: await loadPresses(other.call_control_id)
+        });
+      }
+      const clearing = findDuplicateGateClearingCall(
+        {
+          transcriptId: call.id,
+          businessId: call.business_id,
+          callerE164: call.caller_e164,
+          startedAt: call.started_at,
+          endedAt: call.ended_at
+        },
+        siblings
+      );
+      if (clearing) {
+        duplicateCount++;
+        failures = unfilteredFailures.filter((f) => f !== gateFinding);
+        await systemLog(supabase, {
+          businessId: call.business_id,
+          source: "voice",
+          // `warn` under its own event, like BLOCKED_EVENT: the referral
+          // was claimed on the other leg, so this must never read as a
+          // failure on the fleet dashboard. The row keeps the duplicate
+          // countable and its transcript_id keeps the dedupe honest.
+          level: "warn",
+          event: DUPLICATE_EVENT,
+          message:
+            `A duplicate claim call from ${call.caller_e164 ?? "unknown caller"} never got ` +
+            `past the partner's accept menu, but another call from the same number cleared ` +
+            `it and connected (${clearing.transcriptId}), so the referral was not lost. ` +
+            gateFinding.detail,
+          payload: {
+            transcript_id: call.id,
+            kind: gateFinding.kind,
+            duplicate: true,
+            clearing_transcript_id: clearing.transcriptId,
+            caller_e164: call.caller_e164,
+            started_at: call.started_at,
+            detail: gateFinding.detail
+          }
+        });
+      }
+    }
     for (const finding of blocked) {
       blockedCount++;
       await systemLog(supabase, {
@@ -426,7 +538,8 @@ serve(async (req: Request) => {
     calls_in_window: calls.length,
     scanned,
     findings: alerts.length,
-    blocked: blockedCount
+    blocked: blockedCount,
+    duplicates: duplicateCount
   });
 
   // Email, so a finding reaches someone instead of waiting to be found. The
@@ -486,6 +599,7 @@ serve(async (req: Request) => {
       scanned,
       findings: alerts.length,
       blocked: blockedCount,
+      duplicates: duplicateCount,
       alert: alertResult,
       summary: formatCallIntegrityAlert(alerts)
     }),

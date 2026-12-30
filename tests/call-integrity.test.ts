@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   AMOUNT_MATCH_TOLERANCE,
   DEFAULT_MIN_ASSISTANT_TURNS,
+  DUPLICATE_GATE_WINDOW_MS,
   MIN_REPORTABLE_AMOUNT,
   acceptedPressDigits,
   amountIsSourced,
@@ -13,7 +14,9 @@ import {
   clipAlertDetail,
   clipOnWordBoundary,
   extractSpokenNumbers,
+  findDuplicateGateClearingCall,
   formatCallIntegrityAlert,
+  gateWasCleared,
   hasRoleLeak,
   isUnheardAssistantTurn,
   kindPhrase,
@@ -846,6 +849,211 @@ describe("detectCallIntegrity: the partner never let us in", () => {
       }
     ]);
     expect(body).toContain("the referral was lost");
+  });
+});
+
+/**
+ * Duplicate claim calls (2026-12-30, Amy Laidlaw): the partner placed two
+ * overlapping claim calls for the same referral. The first pressed 1 and
+ * was connected; the second never pressed and ended with the accept menu
+ * still repeating. Judged alone, the second call is gate_never_cleared,
+ * and the owner was emailed that the referral was lost when the partner's
+ * contact-release email proved the claim had succeeded. A gate finding is
+ * only a lost referral when NO nearby call from the same partner number
+ * to the same business cleared the gate.
+ */
+describe("findDuplicateGateClearingCall: the duplicate claim call", () => {
+  const ACCEPT =
+    "Press one to agree to our referral fee specified in the referral agreement " +
+    "and to be connected to the client on a recorded line.";
+  const PARTNER = "+14155550109";
+  const subject = {
+    transcriptId: "duplicate-leg",
+    businessId: "biz-a",
+    callerE164: PARTNER,
+    startedAt: "2026-12-30T01:03:00Z",
+    endedAt: "2026-12-30T01:04:30Z"
+  };
+  const clearedTurns = [
+    t("caller", ACCEPT),
+    t("caller", "Connecting you now. Say hi at the beep."),
+    t("caller", "Hi, this is Malinda, thanks for calling.")
+  ];
+  const unclearedTurns = [t("caller", ACCEPT), t("caller", ACCEPT)];
+  const sibling = (over: Record<string, unknown> = {}) => ({
+    transcriptId: "claim-leg",
+    businessId: "biz-a",
+    callerE164: PARTNER,
+    startedAt: "2026-12-30T01:03:05Z",
+    endedAt: "2026-12-30T01:09:00Z",
+    turns: clearedTurns,
+    ...over
+  });
+
+  it("suppresses the finding when an overlapping duplicate cleared the gate", () => {
+    // The Dec 30 shape: both legs live at once, one connected, one not.
+    expect(findDuplicateGateClearingCall(subject, [sibling()])?.transcriptId).toBe("claim-leg");
+  });
+
+  it("suppresses when the clearing call ran just before, inside the window", () => {
+    const before = sibling({
+      startedAt: "2026-12-30T00:58:00Z",
+      endedAt: "2026-12-30T01:00:00Z",
+      // Cleared on the c9fa14f7 shape: press plus connecting line in the
+      // same last turn, so the transcript alone still ends on the prompt.
+      turns: [t("caller", "Press one to agree Connecting you now. Say hi at the beep.")],
+      acceptedPresses: ["1"]
+    });
+    expect(findDuplicateGateClearingCall(subject, [before])?.transcriptId).toBe("claim-leg");
+  });
+
+  it("still alerts on a lone call that never cleared", () => {
+    expect(findDuplicateGateClearingCall(subject, [])).toBeNull();
+    const findings = detectCallIntegrity(unclearedTurns);
+    expect(findings.find((f) => f.kind === "gate_never_cleared")).toBeDefined();
+  });
+
+  it("does not suppress for a nearby call from a different number", () => {
+    expect(
+      findDuplicateGateClearingCall(subject, [sibling({ callerE164: "+14155550110" })])
+    ).toBeNull();
+  });
+
+  it("does not suppress for a nearby call to a different business", () => {
+    expect(findDuplicateGateClearingCall(subject, [sibling({ businessId: "biz-b" })])).toBeNull();
+  });
+
+  it("does not suppress when the nearby same-number call also never cleared", () => {
+    expect(findDuplicateGateClearingCall(subject, [sibling({ turns: unclearedTurns })])).toBeNull();
+    // A press alone is not proof the partner accepted, on the sibling either.
+    expect(
+      findDuplicateGateClearingCall(subject, [
+        sibling({ turns: unclearedTurns, acceptedPresses: ["1"] })
+      ])
+    ).toBeNull();
+  });
+
+  it("matches the partner number across +1 formatting", () => {
+    expect(
+      findDuplicateGateClearingCall(subject, [sibling({ callerE164: "4155550109" })])
+        ?.transcriptId
+    ).toBe("claim-leg");
+  });
+
+  it("never suppresses on an unidentifiable caller", () => {
+    expect(
+      findDuplicateGateClearingCall({ ...subject, callerE164: null }, [sibling()])
+    ).toBeNull();
+    expect(
+      findDuplicateGateClearingCall({ ...subject, callerE164: "anonymous" }, [
+        sibling({ callerE164: "anonymous" })
+      ])
+    ).toBeNull();
+  });
+
+  it("never treats the call itself as its own duplicate", () => {
+    expect(
+      findDuplicateGateClearingCall(subject, [sibling({ transcriptId: "duplicate-leg" })])
+    ).toBeNull();
+  });
+
+  it("suppresses on overlap even when the starts are more than a window apart", () => {
+    // A long connected claim call still running when the duplicate lands:
+    // the intervals overlap, so the start gap does not matter.
+    const long = sibling({
+      startedAt: "2026-12-30T00:40:00Z",
+      endedAt: "2026-12-30T01:20:00Z"
+    });
+    expect(findDuplicateGateClearingCall(subject, [long])?.transcriptId).toBe("claim-leg");
+  });
+
+  it("holds the window boundary: a gap of exactly the window suppresses, past it does not", () => {
+    const subjectStart = Date.parse(subject.startedAt);
+    const endAt = (ms: number) => new Date(ms).toISOString();
+    const atBoundary = sibling({
+      startedAt: endAt(subjectStart - DUPLICATE_GATE_WINDOW_MS - 60_000),
+      endedAt: endAt(subjectStart - DUPLICATE_GATE_WINDOW_MS)
+    });
+    expect(findDuplicateGateClearingCall(subject, [atBoundary])?.transcriptId).toBe("claim-leg");
+    const pastBoundary = sibling({
+      startedAt: endAt(subjectStart - DUPLICATE_GATE_WINDOW_MS - 60_001),
+      endedAt: endAt(subjectStart - DUPLICATE_GATE_WINDOW_MS - 1)
+    });
+    expect(findDuplicateGateClearingCall(subject, [pastBoundary])).toBeNull();
+    // Same boundary on the other side: a clearing call after the subject.
+    const subjectEnd = Date.parse(subject.endedAt);
+    const afterBoundary = sibling({
+      startedAt: endAt(subjectEnd + DUPLICATE_GATE_WINDOW_MS),
+      endedAt: endAt(subjectEnd + DUPLICATE_GATE_WINDOW_MS + 60_000)
+    });
+    expect(findDuplicateGateClearingCall(subject, [afterBoundary])?.transcriptId).toBe(
+      "claim-leg"
+    );
+    const afterPast = sibling({
+      startedAt: endAt(subjectEnd + DUPLICATE_GATE_WINDOW_MS + 1),
+      endedAt: endAt(subjectEnd + DUPLICATE_GATE_WINDOW_MS + 60_001)
+    });
+    expect(findDuplicateGateClearingCall(subject, [afterPast])).toBeNull();
+  });
+
+  it("fails toward alerting when timestamps are missing or unparsable", () => {
+    expect(findDuplicateGateClearingCall({ ...subject, startedAt: null }, [sibling()])).toBeNull();
+    expect(findDuplicateGateClearingCall(subject, [sibling({ startedAt: null })])).toBeNull();
+    expect(
+      findDuplicateGateClearingCall({ ...subject, startedAt: "not-a-time" }, [sibling()])
+    ).toBeNull();
+    expect(
+      findDuplicateGateClearingCall(subject, [sibling({ startedAt: "not-a-time" })])
+    ).toBeNull();
+  });
+
+  it("treats a missing end time as ending at the start", () => {
+    const noEnd = sibling({
+      startedAt: "2026-12-30T01:06:00Z",
+      endedAt: null
+    });
+    expect(findDuplicateGateClearingCall(subject, [noEnd])?.transcriptId).toBe("claim-leg");
+    const noEndFar = sibling({
+      startedAt: "2026-12-30T01:30:00Z",
+      endedAt: undefined
+    });
+    expect(findDuplicateGateClearingCall(subject, [noEndFar])).toBeNull();
+    // An end before the start (clock skew in the row) cannot widen the call.
+    const skewed = sibling({
+      startedAt: "2026-12-30T01:30:00Z",
+      endedAt: "2026-12-30T01:03:30Z"
+    });
+    expect(findDuplicateGateClearingCall(subject, [skewed])).toBeNull();
+  });
+});
+
+describe("gateWasCleared", () => {
+  const ACCEPT =
+    "Press one to agree to our referral fee specified in the referral agreement " +
+    "and to be connected to the client on a recorded line.";
+
+  it("is true when the prompt was followed by the connected party", () => {
+    expect(gateWasCleared([t("caller", ACCEPT), t("caller", "Hello, speaking.")])).toBe(true);
+  });
+
+  it("is true on press plus connecting line in the same last turn", () => {
+    expect(
+      gateWasCleared([t("caller", "Press one to agree Connecting you now.")], ["1"])
+    ).toBe(true);
+  });
+
+  it("is false when the call ended still asking, press or not", () => {
+    expect(gateWasCleared([t("caller", ACCEPT), t("caller", ACCEPT)])).toBe(false);
+    expect(gateWasCleared([t("caller", ACCEPT)], ["1"])).toBe(false);
+    expect(gateWasCleared([t("caller", "Press one to agree Connecting you now.")], ["2"])).toBe(
+      false
+    );
+  });
+
+  it("is false without an accept prompt, so an ordinary nearby call cannot suppress", () => {
+    expect(gateWasCleared([t("caller", "Connecting you now. Say hi at the beep.")])).toBe(false);
+    expect(gateWasCleared([t("assistant", "Hi, how can I help?")])).toBe(false);
+    expect(gateWasCleared([])).toBe(false);
   });
 });
 
