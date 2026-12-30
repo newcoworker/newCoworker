@@ -19,11 +19,11 @@
  * A row can name an optional `registryPackage` when the locked package is
  * an npm alias: the lock key stays `node_modules/<package>`, but the
  * registry lookup uses `registryPackage`. That is how the TypeScript 7
- * side-by-side aliases are watched: `package` is `@typescript/native`
- * (the locked name) while the registry lookup asks for `typescript`, the
- * package Dependabot never bumps because the alias hides it. Without the
- * alias indirection the row would watch a package name npm never
- * publishes a new version under.
+ * side-by-side alias was watched until the 7.1 interim bump consumed the
+ * row: `package` was `@typescript/native` (the locked name) while the
+ * registry lookup asked for `typescript`, the package Dependabot never
+ * bumps because the alias hides it. Without the alias indirection the
+ * row would watch a package name npm never publishes a new version under.
  *
  * Usage:
  *   node scripts/unpatched-release-watch.mjs

@@ -223,38 +223,18 @@ describe("wiring", () => {
     expect(Array.isArray(watch)).toBe(true);
   });
 
-  it("watches the TypeScript 7 flip-back under the alias row", () => {
+  it("has no TypeScript alias row left after the 7.1 interim bump", () => {
+    // The @typescript/native row (minRelease 7.1.0) fired its purpose when
+    // the #2550 interim step bumped the lockfile to 7.1.2 and moved the
+    // residency scanner to the standalone parser APIs. A leftover row
+    // would classify stale and fail the Monday watch. The remaining
+    // flip-back is gated on typescript-eslint, not a TypeScript release,
+    // so issue #2550 tracks it instead of this waitlist.
     const watch = JSON.parse(
       readFileSync(join(root, ".github/unpatched-release-watch.json"), "utf8")
-    ) as {
-      package: string;
-      registryPackage?: string;
-      dir: string;
-      minRelease: string;
-    }[];
+    ) as { package: string }[];
     const row = watch.find((entry) => entry.package === "@typescript/native");
-    expect(row, "@typescript/native must be in the waitlist").toBeTruthy();
-    expect(row!.registryPackage).toBe("typescript");
-    expect(row!.dir).toBe(".");
-    expect(row!.minRelease).toBe("7.1.0");
-  });
-
-  it("evaluates the live alias row as waiting without touching npm view", () => {
-    const watch = JSON.parse(
-      readFileSync(join(root, ".github/unpatched-release-watch.json"), "utf8")
-    ) as {
-      package: string;
-      registryPackage?: string;
-      dir: string;
-      minRelease: string;
-      advisory: string;
-      reason: string;
-    }[];
-    const row = watch.find((entry) => entry.package === "@typescript/native");
-    const rows = evaluateWatch([row!], () => "7.0.2", root);
-    expect(rows[0].lockedVersion).toBe("7.0.2");
-    expect(rows[0].status).toBe("waiting");
-    expect(exitCodeFor(rows)).toBe(0);
+    expect(row, "@typescript/native row must be deleted once locked").toBeUndefined();
   });
 
   it("wires the Monday workflow to the script and waitlist", () => {

@@ -23,25 +23,51 @@
  * calls that file clean. `email_log` is a PURGED table, so those two are
  * exactly the silent-incomplete reads the guard exists to find.
  *
- * Syntactic parse only (ts.createSourceFile). No ts.createProgram: it needs
- * a tsconfig, the root tsconfig EXCLUDES supabase/functions, and it costs
- * tens of seconds. This runs over the whole tree in about a second.
+ * Syntactic parse only (the TS 7.1 standalone parser: `API` from
+ * `typescript/sync`, node guards from `typescript/ast`). No program: it
+ * needs a tsconfig, the root tsconfig EXCLUDES supabase/functions, and it
+ * costs tens of seconds. This runs over the whole tree in about a second.
  *
- * The parser is the `typescript` package, which this repo currently pins
- * to the TypeScript 6 API through an npm alias
- * (`typescript: npm:@typescript/typescript6`, with the native TS 7 compiler
- * under `@typescript/native`). TypeScript 7 ships no compiler API: the
- * real `typescript@7` package only re-exports the version string, so
- * importing it here makes `ts.ScriptTarget` undefined at runtime and
- * `ts.Node` unresolvable at typecheck time. typescript-eslint tracks TS 7
- * support in typescript-eslint#10940 (TS 7.1). When it lands and this
- * helper can move to the new TS 7 API, flip the alias back to real
- * TypeScript and drop `@typescript/native` in the same PR.
+ * The parser is `@typescript/native`, the npm alias this repo uses for
+ * the real TypeScript 7 package, so the imports below are the alias form
+ * of `typescript/sync` and `typescript/ast`. The `typescript` package
+ * itself still resolves to the TypeScript 6 API through its own alias
+ * (`typescript: npm:@typescript/typescript6`), but only for ESLint now:
+ * typescript-eslint (upstream typescript-eslint#13496) and
+ * eslint-config-next 16.5.3 still require `typescript <6.1.0`. When they
+ * support TS 7, flip the alias back to real TypeScript, drop
+ * `@typescript/native`, and point these imports at `typescript/sync` and
+ * `typescript/ast` in the same PR. Issue #2550 tracks that final flip.
  */
 
 import { readFileSync, readdirSync } from "node:fs";
 import { join, relative, sep } from "node:path";
-import ts from "typescript";
+import {
+  getLeadingCommentRanges,
+  isArrowFunction,
+  isAsExpression,
+  isBlock,
+  isCallExpression,
+  isFunctionDeclaration,
+  isFunctionExpression,
+  isIdentifier,
+  isMethodDeclaration,
+  isNoSubstitutionTemplateLiteral,
+  isParenthesizedExpression,
+  isPropertyAccessExpression,
+  isPropertyAssignment,
+  isStatement,
+  isStringLiteral,
+  isTypeAssertion,
+  isVariableDeclaration,
+  ScriptKind,
+  type CallExpression,
+  type Expression,
+  type Node,
+  type PropertyAccessExpression,
+  type SourceFile
+} from "@typescript/native/ast";
+import { API } from "@typescript/native/sync";
 
 import { RESIDENCY_MOVED_TABLES, type ResidencyMovedTable } from "@/lib/residency/tables";
 
@@ -145,15 +171,15 @@ function sourceFilesUnder(root: string, dir: string): string[] {
 }
 
 /** Nearest enclosing named function-ish declaration. */
-function enclosingFunctionName(node: ts.Node): string {
-  for (let n: ts.Node | undefined = node; n; n = n.parent) {
-    if (ts.isFunctionDeclaration(n) && n.name) return n.name.text;
-    if (ts.isMethodDeclaration(n) && ts.isIdentifier(n.name)) return n.name.text;
+function enclosingFunctionName(node: Node): string {
+  for (let n: Node | undefined = node; n; n = n.parent) {
+    if (isFunctionDeclaration(n) && n.name) return n.name.text;
+    if (isMethodDeclaration(n) && isIdentifier(n.name)) return n.name.text;
     if (
-      (ts.isFunctionExpression(n) || ts.isArrowFunction(n)) &&
+      (isFunctionExpression(n) || isArrowFunction(n)) &&
       n.parent &&
-      ts.isVariableDeclaration(n.parent) &&
-      ts.isIdentifier(n.parent.name)
+      isVariableDeclaration(n.parent) &&
+      isIdentifier(n.parent.name)
     ) {
       return n.parent.name.text;
     }
@@ -167,14 +193,14 @@ function enclosingFunctionName(node: ts.Node): string {
  * around it, so the routed check walks outward rather than stopping at the
  * nearest one.
  */
-function enclosingFunctionNodes(node: ts.Node): ts.Node[] {
-  const out: ts.Node[] = [];
-  for (let n: ts.Node | undefined = node; n; n = n.parent) {
+function enclosingFunctionNodes(node: Node): Node[] {
+  const out: Node[] = [];
+  for (let n: Node | undefined = node; n; n = n.parent) {
     if (
-      ts.isFunctionDeclaration(n) ||
-      ts.isMethodDeclaration(n) ||
-      ts.isFunctionExpression(n) ||
-      ts.isArrowFunction(n)
+      isFunctionDeclaration(n) ||
+      isMethodDeclaration(n) ||
+      isFunctionExpression(n) ||
+      isArrowFunction(n)
     ) {
       out.push(n);
     }
@@ -187,18 +213,18 @@ function enclosingFunctionNodes(node: ts.Node): ts.Node[] {
  * `db.from(t).select(...)` parses as PropertyAccess(Call(from), "select"),
  * so walking parents finds the verbs in call order.
  */
-function firstChainVerb(fromCall: ts.CallExpression): string | undefined {
-  let cur: ts.Node = fromCall;
+function firstChainVerb(fromCall: CallExpression): string | undefined {
+  let cur: Node = fromCall;
   for (let hops = 0; hops < 8; hops++) {
     const parent = cur.parent;
     if (!parent) return undefined;
-    if (ts.isPropertyAccessExpression(parent) && parent.expression === cur) {
+    if (isPropertyAccessExpression(parent) && parent.expression === cur) {
       const name = parent.name.text;
       if (READ_VERBS.has(name) || WRITE_VERBS.has(name)) return name;
-      cur = parent.parent && ts.isCallExpression(parent.parent) ? parent.parent : parent;
+      cur = parent.parent && isCallExpression(parent.parent) ? parent.parent : parent;
       continue;
     }
-    if (ts.isCallExpression(parent) && parent.expression === cur) {
+    if (isCallExpression(parent) && parent.expression === cur) {
       cur = parent;
       continue;
     }
@@ -228,17 +254,17 @@ const NON_TABLE_FROM_RECEIVERS = new Set([
   "Number"
 ]);
 
-function isNonTableFrom(callee: ts.PropertyAccessExpression): boolean {
+function isNonTableFrom(callee: PropertyAccessExpression): boolean {
   const obj = callee.expression;
-  if (ts.isPropertyAccessExpression(obj) && obj.name.text === "storage") return true;
-  if (ts.isIdentifier(obj) && NON_TABLE_FROM_RECEIVERS.has(obj.text)) return true;
+  if (isPropertyAccessExpression(obj) && obj.name.text === "storage") return true;
+  if (isIdentifier(obj) && NON_TABLE_FROM_RECEIVERS.has(obj.text)) return true;
   return false;
 }
 
 /** Unwrap `x as const` / `x as T` so a literal behind an assertion still reads as one. */
-function unwrapAssertions(node: ts.Expression): ts.Expression {
-  let cur: ts.Expression = node;
-  while (ts.isAsExpression(cur) || ts.isTypeAssertionExpression(cur) || ts.isParenthesizedExpression(cur)) {
+function unwrapAssertions(node: Expression): Expression {
+  let cur: Expression = node;
+  while (isAsExpression(cur) || isTypeAssertion(cur) || isParenthesizedExpression(cur)) {
     cur = cur.expression;
   }
   return cur;
@@ -260,46 +286,46 @@ function unwrapAssertions(node: ts.Expression): ts.Expression {
  * Checked per function and per table, never per file: a file that routes one
  * reader tells you nothing about the reader next to it.
  */
-function functionRoutesTable(fnNode: ts.Node | undefined, table: string): boolean {
+function functionRoutesTable(fnNode: Node | undefined, table: string): boolean {
   if (!fnNode) return false;
   let callsHelper = false;
   let namesTable = false;
-  const visit = (n: ts.Node): void => {
+  const visit = (n: Node): void => {
     if (callsHelper && namesTable) return;
-    if (ts.isCallExpression(n)) {
-      const name = ts.isPropertyAccessExpression(n.expression)
+    if (isCallExpression(n)) {
+      const name = isPropertyAccessExpression(n.expression)
         ? n.expression.name.text
-        : ts.isIdentifier(n.expression)
+        : isIdentifier(n.expression)
           ? n.expression.text
           : "";
       if (ROUTING_HELPERS.has(name)) callsHelper = true;
     }
-    if (ts.isPropertyAssignment(n)) {
-      const key = ts.isIdentifier(n.name)
+    if (isPropertyAssignment(n)) {
+      const key = isIdentifier(n.name)
         ? n.name.text
-        : ts.isStringLiteral(n.name)
+        : isStringLiteral(n.name)
           ? n.name.text
           : "";
       if (key === "table") {
         const init = unwrapAssertions(n.initializer);
-        if (ts.isStringLiteral(init) && init.text === table) namesTable = true;
+        if (isStringLiteral(init) && init.text === table) namesTable = true;
       }
     }
-    ts.forEachChild(n, visit);
+    n.forEachChild(visit);
   };
   visit(fnNode);
   return callsHelper && namesTable;
 }
 
 /** `// residency: routed` on the statement containing the site. */
-function hasRoutedMarker(sf: ts.SourceFile, node: ts.Node): boolean {
-  for (let n: ts.Node | undefined = node; n; n = n.parent) {
-    if (!ts.isStatement(n)) continue;
-    const ranges = ts.getLeadingCommentRanges(sf.text, n.getFullStart()) ?? [];
+function hasRoutedMarker(sf: SourceFile, node: Node): boolean {
+  for (let n: Node | undefined = node; n; n = n.parent) {
+    if (!isStatement(n)) continue;
+    const ranges = getLeadingCommentRanges(sf.text, n.getFullStart()) ?? [];
     for (const r of ranges) {
       if (sf.text.slice(r.pos, r.end).includes(ROUTED_MARKER)) return true;
     }
-    if (ts.isBlock(n.parent ?? n)) break;
+    if (isBlock(n.parent ?? n)) break;
   }
   return false;
 }
@@ -311,68 +337,85 @@ export function scanResidencyReads(root: string): ScanResult {
   let writeSites = 0;
   let filesParsed = 0;
 
-  for (const dir of SCAN_ROOTS) {
-    for (const rel of sourceFilesUnder(root, dir)) {
-      const text = readFileSync(join(root, rel), "utf8");
-      // Cheap prefilter: a file with no `.from(` cannot contribute.
-      if (!text.includes(".from(")) continue;
-      const sf = ts.createSourceFile(
-        rel,
-        text,
-        ts.ScriptTarget.Latest,
-        /* setParentNodes */ true,
-        rel.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS
-      );
-      filesParsed++;
+  // One standalone-parser session for the whole scan. Each parsed file is
+  // a retained lease on that session, disposed as soon as its sites are
+  // recorded, and the session itself is closed even if a file throws.
+  const api = new API();
+  try {
+    for (const dir of SCAN_ROOTS) {
+      for (const rel of sourceFilesUnder(root, dir)) {
+        const text = readFileSync(join(root, rel), "utf8");
+        // Cheap prefilter: a file with no `.from(` cannot contribute.
+        if (!text.includes(".from(")) continue;
+        const retained = api.createSourceFile(join(root, rel), text, {
+          scriptKind: rel.endsWith(".tsx") ? ScriptKind.TSX : ScriptKind.TS
+        });
+        try {
+          const sf = retained.sourceFile;
+          filesParsed++;
 
-      const visit = (node: ts.Node): void => {
-        if (
-          ts.isCallExpression(node) &&
-          ts.isPropertyAccessExpression(node.expression) &&
-          node.expression.name.text === "from" &&
-          node.arguments.length === 1 &&
-          !isNonTableFrom(node.expression)
-        ) {
-          const arg = node.arguments[0];
-          const verb = firstChainVerb(node);
-          const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
-          const fn = enclosingFunctionName(node);
-          const literal =
-            ts.isStringLiteral(arg) || ts.isNoSubstitutionTemplateLiteral(arg)
-              ? arg.text
-              : undefined;
+          const visit = (node: Node): void => {
+            if (
+              isCallExpression(node) &&
+              isPropertyAccessExpression(node.expression) &&
+              node.expression.name.text === "from" &&
+              node.arguments.length === 1 &&
+              !isNonTableFrom(node.expression)
+            ) {
+              const arg = node.arguments[0];
+              const verb = firstChainVerb(node);
+              const line =
+                sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+              const fn = enclosingFunctionName(node);
+              const literal =
+                isStringLiteral(arg) || isNoSubstitutionTemplateLiteral(arg)
+                  ? arg.text
+                  : undefined;
 
-          if (literal === undefined) {
-            // Unknown table, so the name proves nothing and a PostgREST verb
-            // is the only evidence this is a table call at all. Without one
-            // it is some other `.from()` and recording it would bury the
-            // handful of real dynamic reads in noise.
-            if (verb) {
-              dynamic.push({ file: rel, fn, line, argText: arg.getText(sf), verb });
+              if (literal === undefined) {
+                // Unknown table, so the name proves nothing and a PostgREST
+                // verb is the only evidence this is a table call at all.
+                // Without one it is some other `.from()` and recording it
+                // would bury the handful of real dynamic reads in noise.
+                if (verb) {
+                  dynamic.push({
+                    file: rel,
+                    fn,
+                    line,
+                    argText: arg.getText(sf),
+                    verb
+                  });
+                }
+              } else if (movedTables.has(literal)) {
+                if (verb && WRITE_VERBS.has(verb)) {
+                  writeSites++;
+                } else {
+                  // No verb found counts as a READ: an unrecognized call
+                  // shape must demand a decision, not slip through as a
+                  // write.
+                  const fnNodes = enclosingFunctionNodes(node);
+                  sites.push({
+                    file: rel,
+                    fn,
+                    table: literal as ResidencyMovedTable,
+                    line,
+                    routed:
+                      fnNodes.some((f) => functionRoutesTable(f, literal)) ||
+                      hasRoutedMarker(sf, node)
+                  });
+                }
+              }
             }
-          } else if (movedTables.has(literal)) {
-            if (verb && WRITE_VERBS.has(verb)) {
-              writeSites++;
-            } else {
-              // No verb found counts as a READ: an unrecognized call shape
-              // must demand a decision, not slip through as a write.
-              const fnNodes = enclosingFunctionNodes(node);
-              sites.push({
-                file: rel,
-                fn,
-                table: literal as ResidencyMovedTable,
-                line,
-                routed:
-                  fnNodes.some((f) => functionRoutesTable(f, literal)) ||
-                  hasRoutedMarker(sf, node)
-              });
-            }
-          }
+            node.forEachChild(visit);
+          };
+          visit(sf);
+        } finally {
+          retained.dispose();
         }
-        ts.forEachChild(node, visit);
-      };
-      visit(sf);
+      }
     }
+  } finally {
+    api.close();
   }
 
   sites.sort((a, b) => siteKey(a).localeCompare(siteKey(b)) || a.line - b.line);
