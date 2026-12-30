@@ -1443,3 +1443,47 @@ describe("PR #2590 round 7: greeting, relation ranges, by/around bounds", () => 
     expect(injected.notifyAvailabilityQuestion).not.toHaveBeenCalled();
   });
 });
+
+describe("PR #2590 round 8: multiple distinct day cues", () => {
+  it("does not pick one day when the ask names more than one", async () => {
+    for (const text of [
+      "Anything Friday or Saturday?",
+      "Anything today or tomorrow?",
+      "Anything this weekend or next week?",
+      "Anything next weekend or this week?",
+      "Anything this weekend or Monday?",
+      "Anything next Friday or Friday?",
+      "Anything the day after tomorrow or tomorrow?",
+      "Anything tonight or tomorrow?"
+    ]) {
+      expect(customerTurnAsksAvailability(text), text).toBe(true);
+      expect(parseAvailabilityQuestionWindow(text, "America/Phoenix", NOW), text).toMatchObject({
+        status: "unverified",
+        detail: "window_unclear"
+      });
+    }
+
+    const { result, injected } = await run({
+      customerText: "Anything Friday or Saturday?"
+    });
+    expect(result.availabilityQuestionOutcome).toBe("unverified");
+    expect(result.reply).toContain("can't confirm availability");
+    expect(result.reply.toLowerCase()).not.toContain("do not see an open");
+    expect(injected.findSlots).not.toHaveBeenCalled();
+    expect(injected.notifyAvailabilityQuestion).not.toHaveBeenCalled();
+  });
+
+  it("keeps a single distinct day cue as a clear window", () => {
+    for (const [text, label] of [
+      ["Anything Friday?", "on Friday"],
+      ["Anything tomorrow?", "tomorrow"],
+      ["Anything the day after tomorrow?", "the day after tomorrow"],
+      ["Anything this weekend?", "this weekend"]
+    ] as const) {
+      expect(parseAvailabilityQuestionWindow(text, "America/Phoenix", NOW), text).toMatchObject({
+        status: "ok",
+        label
+      });
+    }
+  });
+});

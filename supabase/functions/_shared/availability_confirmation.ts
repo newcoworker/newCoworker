@@ -1448,6 +1448,49 @@ export function availabilityWindowIncludesSlot(
 }
 
 /**
+ * True when the ask names more than one distinct day cue. The window
+ * parser below resolves one cue completely; picking the first of
+ * several ("Friday or Saturday", "today or tomorrow") would judge only
+ * part of the asked window and could claim nothing is open while the
+ * other day has slots. The caller answers unverified instead. Phrases
+ * are masked as they are counted so "this weekend" is one cue, not a
+ * weekend plus a week, and "the day after tomorrow" is one cue, not
+ * that day plus tomorrow.
+ */
+function hasMultipleDistinctDayCues(lower: string): boolean {
+  const cues = new Set<string>();
+  lower
+    .replace(/\bday after tomorrow\b/g, () => {
+      cues.add("day-after-tomorrow");
+      return " ";
+    })
+    .replace(/\b(this|next)\s+weekend\b/g, (_match, which: string) => {
+      cues.add(`${which}-weekend`);
+      return " ";
+    })
+    .replace(/\bweekend\b/g, () => {
+      cues.add("weekend");
+      return " ";
+    })
+    .replace(/\b(this|next)\s+week\b/g, (_match, which: string) => {
+      cues.add(`${which}-week`);
+      return " ";
+    })
+    .replace(
+      /\b(next\s+)?(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b/g,
+      (_match, next: string | undefined, day: string) => {
+        cues.add(next ? `next-${day}` : day);
+        return " ";
+      }
+    )
+    .replace(/\b(today|tonight|tomorrow)\b/g, (_match, day: string) => {
+      cues.add(day === "tonight" ? "today" : day);
+      return " ";
+    });
+  return cues.size > 1;
+}
+
+/**
  * The exact window an availability question asks about. A named zone in
  * the text wins, then the caller supplied business or contact zone. With
  * no usable zone the result is unverified, never "nothing is open": a
@@ -1502,6 +1545,14 @@ export function parseAvailabilityQuestionWindow(
     };
   }
   const bound = boundResult;
+  if (hasMultipleDistinctDayCues(lower)) {
+    return {
+      status: "unverified",
+      detail: "window_unclear",
+      label: "the window you asked about",
+      timezone: timeZone
+    };
+  }
 
   const holidayProbe = holidayYmd(lower, today, "on");
   const dateProbe = explicitDateYmd(lower, today, "on");
