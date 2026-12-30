@@ -54,11 +54,20 @@ The script:
 
 1. Lists every `gemini-*` id on the key (`models.list`, paginated).
 2. Diffs that list against `GEMINI_MODEL_PINS` (`findNewerCandidates`).
+   Deprecated ids still returned by Google are reported with their
+   replacements, never probed as candidates and never pinned:
+   `gemini-4-argon` was deprecated 2026-12-15, with `gemini-4-carbon`
+   and `gemini-4-neon` named as replacements.
 3. Probes each newer GA id: `:generateContent`, OpenAI-compat,
-   `thinkingLevel` minimal and low.
+   `thinkingLevel` minimal and low. Failed probes save Google's error
+   message, not only the HTTP status.
 4. Resolves a post-intro list price: our meter table, else Google's
-   pricing page (intro rates that undercut the current pin are ignored),
-   else the newest older same-family pin.
+   pricing page Standard rows (intro rates that undercut the current pin
+   are ignored; Priority, cached-input, and grounding figures are not
+   Standard token rates), else the newest older same-family pin.
+   `gemini-4-helium` is the listed alias for the priced `gemini-helium`
+   id. Helium and `gemini-4-hydrogen` are both $1.50/$7.50 per 1M on
+   Standard, verified 2026-12-30.
 5. Prints adopt / wait / skip / already per worker.
 
 Exit 0: nothing newer. Exit 2: at least one adopt or wait. Exit 1: crash
