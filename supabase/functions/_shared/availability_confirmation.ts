@@ -1543,6 +1543,53 @@ function hasMultipleDistinctDayCues(lower: string): boolean {
   return cues.size > 1;
 }
 
+
+const SEGMENT_REFERENCE_RE =
+  "(?:day after tomorrow|today|tomorrow|tonight|(?:next\\s+)?(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)|christmas(?:\\s+eve)?|new\\s+year(?:'s\\s+(?:eve|day))?|thanksgiving|halloween|independence\\s+day|july\\s+fourth|valentine(?:'s\\s+day)?|(?:this|next)\\s+(?:week|weekend)|weekend|(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\\s+\\d{1,2}(?:st|nd|rd|th)?(?:,?\\s+\\d{4})?|\\d{1,2}/\\d{1,2}(?:/\\d{2,4})?)";
+
+/**
+ * The one segment word a window may use, or "unclear" when segment
+ * words cannot be read completely. A segment applies only when it is
+ * the sole segment word and sits beside its day or holiday reference
+ * ("Friday morning", "morning of Christmas", "tomorrow in the
+ * morning"), or names today by itself ("this evening", "in the
+ * morning"). Two segment words ("Christmas morning or evening"), a
+ * segment under a before/after/by relation ("after Friday
+ * afternoon", "by Friday morning"), and an unattached greeting or
+ * preference segment are not partly dropped or narrowed to the first
+ * segment: the whole window stays unverified (Bugbot and lupe
+ * review, PR #2590). A greeting beside an Eve holiday is another
+ * segment cue beside that holiday's own evening, so it is unclear
+ * too; an ordinary greeting beside a fully attached segment remains
+ * a greeting.
+ */
+function segmentOf(originalLower: string, lower: string): string | null | "unclear" {
+  const segments = [...lower.matchAll(/\b(morning|afternoon|evening|tonight)\b/g)];
+  if (segments.length === 0) {
+    return /\bgood\s+(?:morning|afternoon|evening)\b/.test(originalLower) &&
+      /\b(?:christmas|new\s+year(?:'s)?)\s+eve\b/.test(lower)
+      ? "unclear"
+      : null;
+  }
+  if (segments.length > 1) return "unclear";
+  const segment = segments[0][1];
+  if (
+    new RegExp(
+      `\\b(?:before|after|by)\\s+(?:(?:next|this|the)\\s+)?(?:${SEGMENT_REFERENCE_RE}|${segment})\\b`
+    ).test(lower.replace(/\bday after tomorrow\b/g, "day-after-tomorrow"))
+  ) {
+    return "unclear";
+  }
+  const attached =
+    segment === "tonight" ||
+    new RegExp(
+      `\\b${SEGMENT_REFERENCE_RE}(?:\\s+(?:day|in\\s+the|on))?\\s+${segment}\\b|\\b${segment}(?:\\s+(?:of|on|in\\s+the))?\\s+${SEGMENT_REFERENCE_RE}\\b`
+    ).test(lower) ||
+    (!new RegExp(`\\b${SEGMENT_REFERENCE_RE}\\b`).test(lower) &&
+      !/\b(?:prefer|preference|like|love|works best|person)\b/.test(lower));
+  return attached ? segment : "unclear";
+}
+
 /**
  * The exact window an availability question asks about. A named zone in
  * the text wins, then the caller supplied business or contact zone. With
@@ -1555,7 +1602,8 @@ export function parseAvailabilityQuestionWindow(
   now: Date
 ): AvailabilityQuestionWindow {
   const text = availabilityQuestionText(customerText);
-  const lower = stripGreetingSegment(text.toLowerCase());
+  const originalLower = text.toLowerCase();
+  const lower = stripGreetingSegment(originalLower);
   const explicitZone = zoneHits(text)[0]?.tz ?? null;
   const timeZone =
     explicitZone ??
@@ -1586,8 +1634,16 @@ export function parseAvailabilityQuestionWindow(
   }
   const base = zonedYmd(now, timeZone);
   const today = { y: base.y, m: base.m, d: base.d };
-  const segmentMatch = lower.match(/\b(morning|afternoon|evening|tonight)\b/);
-  const segment = segmentMatch?.[1] ?? null;
+  const segmentResult = segmentOf(originalLower, lower);
+  if (segmentResult === "unclear") {
+    return {
+      status: "unverified",
+      detail: "window_unclear",
+      label: "the window you asked about",
+      timezone: timeZone
+    };
+  }
+  const segment = segmentResult;
   const boundResult = clockBoundOf(lower);
   if (boundResult === "ambiguous") {
     return {
@@ -1641,14 +1697,6 @@ export function parseAvailabilityQuestionWindow(
     const index = lower.search(/\b(?:christmas|new year|thanksgiving|halloween|independence day|july fourth|valentine)/);
     const relation = relationBefore(lower, Math.max(0, index));
     const holiday = holidayYmd(lower, today, relation) as { ymd: Ymd; name: string };
-    if (segment && relation !== "on") {
-      return {
-        status: "unverified",
-        detail: "window_unclear",
-        label: "the window you asked about",
-        timezone: timeZone
-      };
-    }
     if (segment) {
       return applyClockBound(
         segmentWindow(holiday.ymd, holiday.name, segment, now, timeZone),

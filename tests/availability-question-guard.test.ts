@@ -1602,3 +1602,40 @@ describe("PR #2590 round 10: narrow standalone asks and segment windows", () => 
     }
   });
 });
+
+describe("PR #2590 round 11: conservative segment windows", () => {
+  it("leaves greeting, multiple, and relation segment asks unverified", () => {
+    for (const text of [
+      "Good morning, anything Christmas Eve?",
+      "Anything Christmas morning or evening?",
+      "Anything after Friday afternoon?",
+      "Anything by Friday morning?",
+      "Anything before tomorrow morning?",
+      "I prefer morning, anything Friday?",
+      "I prefer morning, anything open?"
+    ]) {
+      expect(parseAvailabilityQuestionWindow(text, "America/Phoenix", NOW), text).toMatchObject({
+        status: "unverified",
+        detail: "window_unclear"
+      });
+    }
+  });
+});
+
+describe("PR #2590 round 11 segment controls", () => {
+  it("keeps one attached segment and standalone segment windows", () => {
+    for (const [text, label] of [
+      ["Anything on Friday morning?", "on Friday morning"],
+      ["Anything morning of Christmas?", "Christmas morning"],
+      ["Anything tomorrow in the morning?", "tomorrow morning"],
+      ["Anything in the morning tomorrow?", "tomorrow morning"],
+      ["Anything this evening?", "today evening"],
+      ["Anything in the evening?", "today evening"]
+    ] as const) {
+      expect(parseAvailabilityQuestionWindow(text, "America/Phoenix", NOW), text).toMatchObject({
+        status: "ok",
+        label
+      });
+    }
+  });
+});
