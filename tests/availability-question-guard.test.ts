@@ -240,23 +240,47 @@ describe("availability question guard", () => {
     expect(linked.injected.findSlots).not.toHaveBeenCalled();
   });
 
-  it("free-text tenant instructions alone never suppress a reply", async () => {
+  it("blanket never-auto-reply instructions suppress, qualified rules do not", async () => {
+    // Brian, Dec 30 2026: KYP's RULE ZERO stays exactly as James set
+    // it; the booking-link behavior must not start replying there.
     for (const tenantInstructionText of [
       "Inbound texts get no AI reply. James answers them himself.",
-      "After 9pm, do not reply to inbound texts unless the owner is away.",
+      "RULE ZERO: inbound texts get no AI reply.",
+      "Inbound texts never get an AI reply.",
+      "No replies for inbound texts.",
       "Do not auto-reply to leads."
     ]) {
       const { result, injected } = await run({ tenantInstructionText });
-      expect(result.availabilityQuestionOutcome, tenantInstructionText).toBe("open");
-      expect(result.reply, tenantInstructionText).toContain(LINK);
-      expect(injected.findSlots, tenantInstructionText).toHaveBeenCalledTimes(1);
+      expect(result.suppressReply, tenantInstructionText).toBe(true);
+      expect(result.reply, tenantInstructionText).toBe("");
+      expect(result.availabilityQuestionOutcome, tenantInstructionText).toBe(
+        "tenant_no_auto_reply"
+      );
+      expect(injected.findSlots, tenantInstructionText).not.toHaveBeenCalled();
     }
+    // Even a model draft that already carries the booking link is
+    // suppressed: the tenant said no auto-reply at all.
     const linked = await run({
       reply: `Book here: ${LINK}`,
       tenantInstructionText: "Inbound texts get no AI reply."
     });
-    expect(linked.result.reply).toContain(LINK);
+    expect(linked.result.suppressReply).toBe(true);
+    expect(linked.result.reply).toBe("");
     expect(linked.injected.findSlots).not.toHaveBeenCalled();
+    // Qualified rules never suppress: a time, topic, or condition
+    // qualifier means the guard answers normally.
+    for (const tenantInstructionText of [
+      "After 9pm, do not reply to inbound texts unless the owner is away.",
+      "Do not reply to inbound texts after 9pm.",
+      "Do not reply to inbound texts about pricing.",
+      "If customer texts are not clear, reply politely."
+    ]) {
+      const { result, injected } = await run({ tenantInstructionText });
+      expect(result.suppressReply, tenantInstructionText).toBeUndefined();
+      expect(result.availabilityQuestionOutcome, tenantInstructionText).toBe("open");
+      expect(result.reply, tenantInstructionText).toContain(LINK);
+      expect(injected.findSlots, tenantInstructionText).toHaveBeenCalledTimes(1);
+    }
   });
 
   it("reschedule context prefers the per-booking link", async () => {
@@ -310,8 +334,8 @@ describe("sms worker wiring", () => {
 
   it("handled availability questions suppress reasoning escalation", () => {
     expect(worker).toContain("!availabilityQuestionHandled");
-    expect(worker).not.toContain("tenant_no_auto_reply");
-    expect(worker).not.toContain("tenantInstructionsForbidAutoReply");
+    expect(worker).toContain("tenant_no_auto_reply_availability_question");
+    expect(worker).toContain("tenantInstructionsForbidAutoReply");
     expect(worker).toContain("replyNeedsAvailabilityQuestionCheck(reply, userText)");
   });
 });

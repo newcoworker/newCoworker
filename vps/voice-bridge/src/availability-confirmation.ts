@@ -1043,6 +1043,39 @@ export function customerTurnAsksAvailability(customerText: string): boolean {
   return bookAsk && temporal;
 }
 
+/**
+ * A tenant's blanket never-auto-reply instruction, in the small set of
+ * unqualified forms tenants actually write ("Inbound texts get no AI
+ * reply. James answers them himself."). Brian, Dec 30 2026: the
+ * booking-link behavior must not start replying on a tenant whose
+ * instructions say not to, exactly as the owner set it. This is not a
+ * general free-text parser: a clause carrying any qualifier (a time,
+ * topic, or condition: "after 9pm", "unless", "about pricing") never
+ * matches, so a qualified rule cannot silently drop a lead reply, and
+ * platform settings plus flow/contact suppression upstream still decide
+ * every other case. Scoped by callers to availability questions only.
+ */
+const TENANT_NO_AUTO_REPLY_CLAUSE_RE =
+  /^(?:inbound texts? (?:get|receive) no (?:ai )?repl(?:y|ies)|inbound texts? never get an? (?:ai )?reply|no (?:ai )?repl(?:y|ies) (?:to|for) inbound texts?|(?:do not|never|don't) (?:auto[- ]?)?reply to inbound texts?|(?:do not|never) auto[- ]?reply to (?:leads|customers|inbound texts?)|ai (?:must not|should not|does not) reply to inbound texts?)\b/;
+const TENANT_NO_AUTO_REPLY_QUALIFIER_RE =
+  /\b(?:if|when|whenever|unless|except|after|before|during|while|about|containing|regarding)\b/;
+
+export function tenantInstructionsForbidAutoReply(instructionText: string): boolean {
+  const normalized = instructionText
+    .replace(/[\u2018\u2019\u02BC]/g, "'")
+    .toLowerCase();
+  for (const rawClause of normalized.split(/[.;\n]+/)) {
+    const clause = rawClause
+      .replace(/^[\s#>*\-]+/, "")
+      .replace(/^rule zero\s*[:\-]?\s*/, "")
+      .trim();
+    if (!TENANT_NO_AUTO_REPLY_CLAUSE_RE.test(clause)) continue;
+    if (TENANT_NO_AUTO_REPLY_QUALIFIER_RE.test(clause)) continue;
+    return true;
+  }
+  return false;
+}
+
 const AVAILABILITY_HANDOFF_RE =
   /\b(?:will|we'll|i'll|he'll|she'll|they'll)\s+(?:follow up|get back|reach out|be in touch|let you know|check|ask|find out|contact you|call you back|text you back)\b|\b(?:follow up|reach out|get back to you|be in touch)\b|\blet me\s+(?:check|ask|find out|look)\b|\bsomeone\b[^.?!]{0,50}\b(?:will|can)\s+(?:follow up|reach out|contact|call|text|check)\b|\b(?:team|owner)\b[^.?!]{0,50}\b(?:will|can)\s+(?:follow up|reach out|contact|call|text|check)\b/i;
 

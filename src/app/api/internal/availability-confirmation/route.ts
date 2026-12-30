@@ -37,7 +37,7 @@ const bodySchema = z.object({
   audience: z.enum(["lead", "owner"]).nullish(),
   // Availability-question guard context from the SMS worker: the lead's
   // per-booking reschedule link, tenant identity and soul text (link
-  // rules only), the lead label for the one owner alert, and
+  // rules and the blanket never-auto-reply check), the lead label for the one owner alert, and
   // the inbound job arrival used to dedupe an alert already sent.
   rescheduleUrl: z.string().trim().max(2048).nullish(),
   tenantInstructionText: z.string().max(40_000).nullish(),
