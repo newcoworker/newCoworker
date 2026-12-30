@@ -99,13 +99,21 @@ const CLOCK_RANGE_RE = new RegExp(
 );
 
 /**
- * A bare dash range with no clock marker ("tomorrow 3-5"). Inside an
- * availability window parse it is still a range this parser does not
- * read completely, so the window stays unverified; a quantity suffix
- * ("3-5 people") is a count and does not count.
+ * A bare dash range with no clock marker counts as an unread clock
+ * range only when a time relation word sits right before it ("at
+ * 3-5", "from 3-5", "between 3-5", "from 3 to 5", "between 3 and
+ * 5"); CLOCK_RANGE_RE above covers the
+ * am/pm and HH:MM forms and the after/before/at/by forms. Any other
+ * bare dash range is not read as a clock at all: a party size or
+ * other count in the same turn ("tomorrow, party of 4-6", "tomorrow
+ * for 2-3 kids", a bare "tomorrow 3-5") must not turn a clear day
+ * window unverified and skip the calendar read (Bugbot, PR #2590).
+ * A quantity suffix ("between 2-3 kids") is a count even after a
+ * relation word and does not count.
  */
 const BARE_RANGE_RE = new RegExp(
-  "\\b\\d{1,2}\\s?(?:-|\\u2013|\\u2014)\\s?\\d{1,2}\\b(?!" +
+  "\\b(?:at|from|between)\\s+\\d{1,2}(?:\\s?(?:-|\\u2013|\\u2014)\\s?|\\s+(?:to|and)\\s+)" +
+    "\\d{1,2}\\b(?!" +
     QUANTITY_AFTER_BARE_HOUR_RE.source.slice(1) +
     ")"
 );
@@ -963,7 +971,13 @@ function availabilityQuestionText(customerText: string): string {
  * tomorrow?" asks about tomorrow, not tomorrow morning, and a
  * greeting alone never makes "anything" an availability ask. A real
  * segment later in the turn ("good morning, anything tomorrow
- * afternoon?") still counts (lupe review, PR #2590).
+ * afternoon?") still counts (lupe review, PR #2590). The strip is
+ * only for picking the segment/window and for that "anything" check:
+ * deciding whether the turn asks about availability at all reads the
+ * unstripped text, because the greeting was often the only temporal
+ * context beside an explicit ask ("Good morning, any openings?",
+ * "Good morning, what times are open?") and stripping it first let a
+ * handoff reply skip the calendar check (Bugbot, PR #2590).
  */
 function stripGreetingSegment(lower: string): string {
   return lower.replace(/\bgood\s+(?:morning|afternoon|evening)\b/g, "good");
@@ -977,7 +991,7 @@ function stripGreetingSegment(lower: string): string {
  */
 export function customerTurnAsksAvailability(customerText: string): boolean {
   const text = availabilityQuestionText(customerText);
-  const lower = stripGreetingSegment(text.toLowerCase());
+  const lower = text.toLowerCase();
   if (!lower) return false;
   if (/\b(?:in stock|available to (?:buy|purchase|order)|availability of (?:the|this|that) (?:product|item))\b/.test(lower)) {
     return false;
@@ -985,7 +999,9 @@ export function customerTurnAsksAvailability(customerText: string): boolean {
   const temporal = AVAILABILITY_TEMPORAL_RE.test(lower) || hasClock(text);
   const bookingContext =
     temporal ||
-    /\b(?:calendar|schedule|appointment|booking|book|slot|opening|call|meeting|session|visit)\b/.test(lower) ||
+    /\b(?:calendar|schedule|appointment|booking|book|slot|openings?|call|meeting|session|visit)\b/.test(lower) ||
+    /\b(?:open|free)\s+(?:times?|slots?|days?)\b/.test(lower) ||
+    /\bwhat\s+(?:times?|days?)\b[^.?!]{0,60}\b(?:open|available|free)\b/.test(lower) ||
     /\bwhen\s+(?:are|is)\b[^.?!]{0,60}\b(?:open|available|free)\b/.test(lower);
   const explicit =
     /\b(?:availability|available|openings?|open\s+(?:times?|slots?|days?)|free\s+(?:times?|slots?|days?))\b/.test(lower) ||
@@ -1015,7 +1031,10 @@ export function customerTurnAsksAvailability(customerText: string): boolean {
         ")"
     ).test(lower) ||
     /\b\d{1,2}(?::[0-5]\d|\s?(?:a\.m\.|p\.m\.|am|pm))\b/.test(lower);
-  if (anything && (AVAILABILITY_ANYTHING_RE.test(lower) || clockBoundAsk)) {
+  // "Anything" still reads the greeting-stripped text: a greeting
+  // segment alone ("Good morning! Anything?") is not the asked
+  // window, so it never makes "anything" an ask by itself.
+  if (anything && (AVAILABILITY_ANYTHING_RE.test(stripGreetingSegment(lower)) || clockBoundAsk)) {
     return true;
   }
   const bookAsk =

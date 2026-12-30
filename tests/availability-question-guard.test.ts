@@ -1138,7 +1138,6 @@ describe("PR #2590 round 5: structural simplification", () => {
       "Anything tomorrow 3\u20135pm?",
       "Anything tomorrow 3\u20145pm?",
       "Anything tomorrow 15:00\u201316:00?",
-      "Anything tomorrow 3-5?",
       "Anything after 3-5?"
     ]) {
       expect(customerTurnAsksAvailability(text), text).toBe(true);
@@ -1227,5 +1226,81 @@ describe("PR #2590 round 5: structural simplification", () => {
     expect(
       parseRequestedInstants("the 3:30pm appointment", "America/Phoenix", NOW).instants
     ).toHaveLength(1);
+  });
+});
+
+describe("PR #2590 round 6: greeting context and non-time ranges", () => {
+  it("a greeting supplies context for an explicit ask, not a segment", () => {
+    for (const greeting of ["Good morning", "Good afternoon", "Good evening"]) {
+      for (const ask of ["any openings?", "what times are open?"]) {
+        const text = `${greeting}, ${ask}`;
+        expect(customerTurnAsksAvailability(text), text).toBe(true);
+        expect(replyNeedsAvailabilityQuestionCheck(HANDOFF, text), text).toBe(true);
+      }
+      // The greeting alone still does not make "anything" an ask, and
+      // it never narrows the window to that time of day.
+      expect(customerTurnAsksAvailability(`${greeting}! Anything?`), greeting).toBe(false);
+      expect(
+        parseAvailabilityQuestionWindow(`${greeting}, any openings tomorrow?`, "America/Phoenix", NOW),
+        greeting
+      ).toMatchObject({ status: "ok", label: "tomorrow" });
+      expect(
+        parseAvailabilityQuestionWindow(`${greeting}, any openings?`, "America/Phoenix", NOW),
+        greeting
+      ).toMatchObject({ status: "ok", label: "in the next 7 days" });
+    }
+    expect(customerTurnAsksAvailability("Any openings?")).toBe(true);
+    expect(customerTurnAsksAvailability("What times are open?")).toBe(true);
+  });
+
+  it("a non-time dash range keeps the clear day window", async () => {
+    for (const text of [
+      "Anything tomorrow for 4-6 people?",
+      "Anything tomorrow for 2-3 kids?",
+      "Anything tomorrow, party of 4-6?",
+      "Anything tomorrow for 4-6?",
+      "Anything tomorrow 3-5?",
+      "Anything tomorrow between 2-3 kids?",
+      "Anything tomorrow from 2 to 3 kids?",
+      "Anything tomorrow for 4\u20136?"
+    ]) {
+      expect(customerTurnAsksAvailability(text), text).toBe(true);
+      expect(parseAvailabilityQuestionWindow(text, "America/Phoenix", NOW), text).toMatchObject({
+        status: "ok",
+        label: "tomorrow"
+      });
+    }
+    const { result, injected } = await run({
+      customerText: "Anything tomorrow for 4-6 people?"
+    });
+    expect(result.availabilityQuestionOutcome).toBe("open");
+    expect(injected.findSlots).toHaveBeenCalled();
+  });
+
+  it("a time-looking dash range stays unverified, never none", async () => {
+    for (const text of [
+      "Anything tomorrow at 3-5?",
+      "Anything tomorrow from 3-5?",
+      "Anything tomorrow between 3-5?",
+      "Anything tomorrow from 3 to 5?",
+      "Anything tomorrow between 3 and 5?",
+      "Anything tomorrow 3-5pm?",
+      "Anything tomorrow 3pm-5?",
+      "Anything tomorrow 15:00-16:00?",
+      "Anything tomorrow 3:00-5:00?"
+    ]) {
+      expect(customerTurnAsksAvailability(text), text).toBe(true);
+      expect(parseAvailabilityQuestionWindow(text, "America/Phoenix", NOW), text).toMatchObject({
+        status: "unverified",
+        detail: "window_unclear"
+      });
+    }
+    const { result, injected } = await run({
+      customerText: "Anything tomorrow between 3-5?"
+    });
+    expect(result.availabilityQuestionOutcome).toBe("unverified");
+    expect(result.reply).toContain("can't confirm availability");
+    expect(result.reply.toLowerCase()).not.toContain("do not see an open");
+    expect(injected.findSlots).not.toHaveBeenCalled();
   });
 });
