@@ -497,37 +497,47 @@ function mentionsName(text: string, name: string | null | undefined): boolean {
   if (groups.length === 0) return false;
   // A possessive 's in the message is not a word of its own either, so
   // "Today's Homes" tokenizes as [today, homes] and the two common
-  // words stay next to each other.
-  const textTokens = nameTokens(text.replace(/['\u2019]s(?![\p{L}\p{N}])/giu, ""));
-  const textSet = new Set(textTokens);
-  return groups.some((parts) => {
-    if (parts.length > 1) {
-      for (let i = 0; i + parts.length <= textTokens.length; i++) {
-        let consecutive = true;
-        for (let j = 0; j < parts.length; j++) {
-          if (textTokens[i + j] !== parts[j]) {
-            consecutive = false;
-            break;
+  // words stay next to each other. But a name group can still require
+  // that s: a multi-part word keeps a non-final s ("Joe's-Diner" is
+  // [joe, s, diner]), and a name whose apostrophe is outside the
+  // name-side check above keeps its final s part. Deleting every
+  // possessive 's from the message made those names fail to match a
+  // message containing the full name, so the message is compared both
+  // with and without the stripping (PR #2594 review).
+  const strippedTokens = nameTokens(text.replace(/['\u2019]s(?![\p{L}\p{N}])/giu, ""));
+  const rawTokens = nameTokens(text);
+  const matchesTokens = (textTokens: string[]): boolean => {
+    const textSet = new Set(textTokens);
+    return groups.some((parts) => {
+      if (parts.length > 1) {
+        for (let i = 0; i + parts.length <= textTokens.length; i++) {
+          let consecutive = true;
+          for (let j = 0; j < parts.length; j++) {
+            if (textTokens[i + j] !== parts[j]) {
+              consecutive = false;
+              break;
+            }
           }
+          if (consecutive) return true;
         }
-        if (consecutive) return true;
+        return false;
       }
-      return false;
-    }
-    const word = parts[0];
-    if (!COMMON_NAME_WORDS.has(word) || rawGroups.length === 1) {
-      return textSet.has(word);
-    }
-    const neighbors = new Set(
-      rawGroups.filter((other) => other !== parts).flatMap((other) => other)
-    );
-    return textTokens.some(
-      (token, i) =>
-        token === word &&
-        ((i > 0 && neighbors.has(textTokens[i - 1])) ||
-          (i + 1 < textTokens.length && neighbors.has(textTokens[i + 1])))
-    );
-  });
+      const word = parts[0];
+      if (!COMMON_NAME_WORDS.has(word) || rawGroups.length === 1) {
+        return textSet.has(word);
+      }
+      const neighbors = new Set(
+        rawGroups.filter((other) => other !== parts).flatMap((other) => other)
+      );
+      return textTokens.some(
+        (token, i) =>
+          token === word &&
+          ((i > 0 && neighbors.has(textTokens[i - 1])) ||
+            (i + 1 < textTokens.length && neighbors.has(textTokens[i + 1])))
+      );
+    });
+  };
+  return matchesTokens(strippedTokens) || matchesTokens(rawTokens);
 }
 
 function hasIdentityVar(text: string): boolean {

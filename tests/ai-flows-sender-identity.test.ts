@@ -462,6 +462,38 @@ describe("findSenderIdentityWarnings", () => {
     ).toEqual([]);
   });
 
+  it("matches a multi-part name whose possessive s is not the final part", () => {
+    // Bugbot on PR #2594 (PRRT_kwDOOKLE_c7KlYh3): the message side
+    // deleted every possessive 's before tokenizing, but a multi-part
+    // name word keeps a non-final s ("Joe's-Diner" is [joe, s, diner]),
+    // so a message with the full name no longer matched. The message
+    // is now also compared without the possessive stripping.
+    expect(
+      findSenderIdentityWarnings(defWithSteps([SMS("s1", "Hi from Joe's-Diner.")]), {
+        businessName: "Joe's-Diner"
+      })
+    ).toEqual([]);
+    // Dropping the s from the message still does not identify it: the
+    // group requires all three parts in a row.
+    expect(
+      findSenderIdentityWarnings(defWithSteps([SMS("s1", "Hi from Joe Diner.")]), {
+        businessName: "Joe's-Diner"
+      })
+    ).toHaveLength(1);
+  });
+
+  it("matches a name whose apostrophe is outside the name-side possessive check", () => {
+    // Same thread: a left single quote (U+2018) before the s is not
+    // one of the apostrophes the name-side check recognizes, so the
+    // name keeps its final s part ([mcdonald, s]) while the message
+    // side stripped the regular possessive and the full name failed.
+    expect(
+      findSenderIdentityWarnings(defWithSteps([SMS("s1", "Hi from McDonald's.")]), {
+        businessName: "McDonald\u2018s"
+      })
+    ).toEqual([]);
+  });
+
   it("does not match Lane inside plane", () => {
     expect(
       findSenderIdentityWarnings(
