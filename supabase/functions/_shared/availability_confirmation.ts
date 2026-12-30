@@ -65,6 +65,14 @@ const ZONE_PATTERNS: Array<{ re: RegExp; tz: string }> = [
 ];
 
 const CLOCK_RE = /\b(\d{1,2})(?::([0-5]\d))?\s*(a\.m\.|p\.m\.|am|pm)?\b/gi;
+/**
+ * A following quantity or unit makes a bare number a count, not a
+ * clock: "after 3 people", "after 3 minutes", "after 3%". Anything
+ * else after a bare hour is treated as temporal, never guessed at.
+ */
+const QUANTITY_AFTER_BARE_HOUR_RE =
+  /^\s*(?:%|\.\d|-\d|\/\d|(?:people|persons?|guests?|kids?|children|child|adults?|dollars?|bucks?|cents?|percent|minutes?|mins?|seconds?|secs?|hours?|hrs?|days?|weeks?|months?|years?|times?|items?|units?|seats?|spots?|tables?|cars?|rooms?|beds?|baths?|miles?|pounds?|lbs|pages?|questions?|messages?|texts?|calls?|appointments?|sessions?|visits?|classes|lessons?|tickets?|members?|clients?|customers?|leads?|employees?|students?|patients?|dogs?|cats?|pets?|more|other|of)\b)/;
+
 const WEEKDAYS = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"];
 const BOOKING_URL_RE =
   /https?:\/\/[^\s)]*(?:calendly\.com|cal\.com|setmore\.com|acuityscheduling\.com|vagaro\.com|newcoworker\.com\/s\/|\/book\/)/i; // pragma: allowlist secret
@@ -268,6 +276,9 @@ export function parseRequestedInstants(
     const minutes = match[2] !== undefined ? Number(match[2]) : 0;
     const ampm = match[3];
     const raw = match[0];
+    // A bare number before a quantity or unit is a count, not a
+    // clock, even after at/by: "by 3 minutes" names no time.
+    if (!ampm && QUANTITY_AFTER_BARE_HOUR_RE.test(text.slice(index + raw.length))) continue;
     if (!ampm && match[2] === undefined && !bareHourIsTime(text, index, raw)) continue;
     const hour = to24(rawHour, ampm);
     if (hour === null) continue;
@@ -887,6 +898,14 @@ export type AvailabilityQuestionWindow =
 const AVAILABILITY_TEMPORAL_RE =
   /\b(?:today|tonight|tomorrow|this\s+(?:morning|afternoon|evening|week|weekend)|next\s+(?:week|weekend|monday|tuesday|wednesday|thursday|friday|saturday|sunday)|monday|tuesday|wednesday|thursday|friday|saturday|sunday|before|after|by|on|christmas|new\s+year|thanksgiving|halloween|morning|afternoon|evening)\b|\b\d{1,2}\/\d{1,2}(?:\/\d{2,4})?\b|\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+\d{1,2}(?:st|nd|rd|th)?\b/i;
 
+// "Anything" alone is not an availability ask: "anything on the
+// pricing?" and "anything by the pool?" carry only a bare relation
+// word, no date or time. It counts only beside a real date/time token
+// the window parser honors (a day, segment, holiday, or date form) or
+// an explicit availability/booking term (lupe review, PR #2590).
+const AVAILABILITY_ANYTHING_RE =
+  /\b(?:today|tonight|tomorrow|week|weekend|monday|tuesday|wednesday|thursday|friday|saturday|sunday|christmas|new\s+year|thanksgiving|halloween|independence\s+day|july\s+fourth|valentine|morning|afternoon|evening|noon|midnight|open|available|availability|openings?|slots?|book(?:ing|ed)?|appointments?|schedul(?:e|ed|ing)|times?)\b|\b\d{1,2}\/\d{1,2}(?:\/\d{2,4})?\b|\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+\d{1,2}(?:st|nd|rd|th)?\b/i;
+
 function availabilityQuestionText(customerText: string): string {
   return currentCustomerTurn(customerText)
     .replace(/[\u2018\u2019\u02BC]/g, "'")
@@ -920,7 +939,7 @@ export function customerTurnAsksAvailability(customerText: string): boolean {
     /\b(?:earliest|next)\s+(?:opening|available|slot|appointment)\b/.test(lower);
   if (explicit && bookingContext) return true;
   const anything = /\banything\b/.test(lower);
-  if (anything && temporal) return true;
+  if (anything && (AVAILABILITY_ANYTHING_RE.test(lower) || hasClock(text))) return true;
   const bookAsk =
     /\b(?:can|could|may)\s+i\s+(?:book|schedule|get in|come in)\b/.test(lower) ||
     /\b(?:looking|hoping|need|want|trying)\b[^.?!]{0,60}\b(?:book|schedule|appointment|opening|slot)\b/.test(lower);
@@ -955,19 +974,35 @@ export function replyNeedsAvailabilityQuestionCheck(
 
 
 /**
- * True only for an explicit tenant rule that inbound customer texts get
+ * True only for a blanket tenant rule that inbound customer texts get
  * no AI or automatic reply, or that the owner answers them personally.
- * Topic-specific bans ("do not reply to spam") do not match.
+ * Topic- or condition-specific bans do not match: a clause carrying a
+ * qualifier ("if ...", "after 9pm", "containing profanity", "about
+ * pricing", "unless ...") is never a blanket rule, and suppressing on
+ * one would drop the reply with no alert (lupe review, PR #2590).
+ * Each clause is judged on its own, so a qualified clause elsewhere in
+ * the instructions does not hide a blanket rule in another clause.
  */
+const TENANT_NO_REPLY_QUALIFIER_RE =
+  /\b(?:if|when|whenever|after|before|containing|contains|about|unless|except|during|while|regarding)\b/;
+const TENANT_NO_REPLY_RES = [
+  /\b(?:inbound|customer|lead|client)\s+(?:texts?|messages?|sms)\b[^,;]{0,40}\b(?:no|never)\s+(?:ai\s+|automatic\s+|auto\s+)?(?:reply|replies|response|responses)\b/,
+  /\b(?:inbound|customer|lead|client)\s+(?:texts?|messages?|sms)\b[^,;]{0,40}\bnot\s+(?:(?:get|receive|have)\s+(?:an?\s+)?(?:ai\s+|automatic\s+|auto\s+)?(?:reply|replies|response|responses)|(?:be\s+)?(?:replied|answered|responded))\b/,
+  /\b(?:no|never|do not|don't|must not|should not)\s+(?:ever\s+)?(?:(?:send|give|provide)\s+(?:an?\s+)?)?(?:automatically\s+)?(?:ai\s+|automatic\s+|auto-?)?(?:reply|replies|respond|response|responses)\s+(?:to\s+)?(?:any\s+|all\s+|an?\s+)?(?:inbound|customer|lead|client)\s+(?:texts?|messages?|sms)\b/,
+  /\b(?:do not|don't|never|must not|should not)\s+(?:auto-?reply|automatically\s+(?:reply|respond)|(?:reply|respond)\s+automatically)(?:\s+to\s+(?:any\s+|all\s+|an?\s+)?(?:(?:inbound|customer|lead|client)\s+)?(?:texts?|messages?|sms|leads?|customers?|clients?))?\s*(?:,|$)/,
+  /\bonly\s+(?:the\s+)?(?:owner|[a-z]+)\s+(?:answers|replies to|responds to)\s+(?:inbound\s+)?(?:texts?|messages?|sms)\b/,
+  /\b(?:owner|[a-z]+)\s+answers\s+(?:inbound\s+)?(?:texts?|messages?|sms)\s+(?:himself|herself|themselves|personally)\b/
+];
+
 export function tenantInstructionsForbidAutoReply(text: string): boolean {
   const lower = text.replace(/[\u2018\u2019\u02BC]/g, "'").toLowerCase();
-  return (
-    /\b(?:inbound|customer|lead|client)\s+(?:texts?|messages?|sms)\b[^.\n]{0,80}\b(?:no|never|not)\b[^.\n]{0,40}\b(?:ai|automatic|auto)?\s*(?:reply|replies|response|responses)\b/.test(lower) ||
-    /\b(?:no|never|do not|don't|must not|should not)\b[^.\n]{0,50}\b(?:ai|automatic|auto)?\s*(?:reply|replies|respond|response)\b[^.\n]{0,60}\b(?:inbound|customer|lead|client)\s+(?:texts?|messages?|sms)\b/.test(lower) ||
-    /\b(?:do not|don't|never|must not|should not)\s+(?:auto-?reply|automatically reply|reply automatically)\b/.test(lower) ||
-    /\bonly\s+(?:the\s+)?(?:owner|[a-z]+)\s+(?:answers|replies to|responds to)\s+(?:inbound\s+)?(?:texts?|messages?|sms)\b/.test(lower) ||
-    /\b(?:owner|[a-z]+)\s+answers\s+(?:inbound\s+)?(?:texts?|messages?|sms)\s+(?:himself|herself|themselves|personally)\b/.test(lower)
-  );
+  return lower
+    .split(/[.\n;]+/)
+    .some(
+      (clause) =>
+        !TENANT_NO_REPLY_QUALIFIER_RE.test(clause) &&
+        TENANT_NO_REPLY_RES.some((re) => re.test(clause))
+    );
 }
 
 const MONTHS: Record<string, number> = {
@@ -1149,37 +1184,38 @@ type ClockBound = { relation: "after" | "before"; minutes: number };
 
 /**
  * An "after 3pm" / "before 12:30pm" clock bound in the ask, or null. A
- * bare 1-12 hour with no am/pm is ambiguous and never a bound here;
- * parseRequestedInstants flags it and the caller stays unverified. A
- * 24-hour clock ("after 15:00") needs no am/pm.
+ * bare 1-12 hour with no am/pm after before/after/by/at/around is an
+ * ambiguous clock bound and is never silently dropped: whatever
+ * temporal phrase follows ("the day after tomorrow", "before
+ * Christmas", "later today", "noon"), dropping it would widen the
+ * window past the ask, so the caller stays unverified. Only a clearly
+ * non-temporal quantity or unit ("after 3 people", "after 3 minutes")
+ * is not a clock. A 24-hour clock ("after 15:00") needs no am/pm.
+ * Every candidate is scanned, so a quantity or an explicit bound
+ * earlier in the ask cannot hide a later ambiguous one (Bugbot,
+ * PR #2590).
  */
 function clockBoundOf(lower: string): ClockBound | "ambiguous" | null {
-  const match = lower.match(
-    /\b(after|before)\s+(\d{1,2})(?::([0-5]\d))?\s*(a\.m\.|p\.m\.|am|pm)?\b/
-  );
-  if (!match) return null;
-  const rawHour = Number(match[2]);
-  if (!match[4] && rawHour <= 12) {
-    // A bare "after 3" is an ambiguous clock bound, never a bound to
-    // silently ignore, whether the ask ends there or a temporal word
-    // follows ("after 3 tomorrow", "after 3 this week", "after 3
-    // o'clock"). A following count noun ("after 3 kids") is not a
-    // clock. Ambiguous stays unverified rather than widening the
-    // window to the whole day or week (Bugbot, PR #2590).
-    const suffix = lower.slice((match.index as number) + match[0].length);
-    return /^\s*(?:[?.!,]|$|o['\u2019]?clock\b|\d{1,2}\/\d{1,2}\b|in\s+the\s+(?:morning|afternoon|evening)\b|at\s+(?:night|noon)\b|\b(?:pst|pdt|est|edt|cst|cdt|mst|mdt|utc|gmt|today|tomorrow|tonight|this|next|morning|afternoon|evening|week|weekend|monday|tuesday|wednesday|thursday|friday|saturday|sunday|jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?|on)\b)/.test(
-      suffix
-    )
-      ? "ambiguous"
-      : null;
+  let bound: ClockBound | null = null;
+  for (const match of lower.matchAll(
+    /\b(after|before|by|at|around)\s+(\d{1,2})(?::([0-5]\d))?\s*(a\.m\.|p\.m\.|am|pm)?\b/g
+  )) {
+    const rawHour = Number(match[2]);
+    if (!match[4] && rawHour <= 12) {
+      const suffix = lower.slice((match.index as number) + match[0].length);
+      if (!QUANTITY_AFTER_BARE_HOUR_RE.test(suffix)) return "ambiguous";
+      continue;
+    }
+    if (match[1] !== "after" && match[1] !== "before") continue;
+    if (!match[4] && !match[3]) continue;
+    const hour = to24(rawHour, match[4]);
+    if (hour === null) continue;
+    bound ??= {
+      relation: match[1] as "after" | "before",
+      minutes: hour * 60 + (match[3] ? Number(match[3]) : 0)
+    };
   }
-  if (!match[4] && !match[3]) return null;
-  const hour = to24(rawHour, match[4]);
-  if (hour === null) return null;
-  return {
-    relation: match[1] as "after" | "before",
-    minutes: hour * 60 + (match[3] ? Number(match[3]) : 0)
-  };
+  return bound;
 }
 
 function clockBoundLabel(bound: ClockBound): string {

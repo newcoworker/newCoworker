@@ -893,3 +893,132 @@ describe("PR #2590 review fixes", () => {
     expect(moveNoLink.result.reply).toContain("do not have a booking link");
   });
 });
+
+describe("PR #2590 round: bare bounds, anything, tenant qualifiers", () => {
+  it("a bare hour bound is never dropped for a temporal phrase", () => {
+    for (const text of [
+      "Anything after 3 the day after tomorrow?",
+      "Anything after 3 before Christmas?",
+      "Anything after 3 by December 29?",
+      "Anything by 3 on December 29?",
+      "Anything after 3 Christmas?",
+      "Anything before 3 Thanksgiving?",
+      "Anything after 3 later today?",
+      "Anything after 3 noon?",
+      "Anything before 3 noon tomorrow?",
+      "Anything by 3 tomorrow?",
+      "Anything at 3 before Christmas?",
+      "Anything around 3 on December 29?",
+      "Anything around 3 tomorrow?",
+      "Anything tomorrow after 4pm, before 3 the day after tomorrow?",
+      "Anything tomorrow 3:30?"
+    ]) {
+      expect(parseAvailabilityQuestionWindow(text, "America/Phoenix", NOW), text).toMatchObject({
+        status: "unverified",
+        detail: "window_unclear"
+      });
+    }
+  });
+
+  it("a bare hour before a quantity or unit is not a clock", () => {
+    for (const text of [
+      "Anything tomorrow after 3 people?",
+      "Anything tomorrow after 3 minutes?",
+      "Anything tomorrow after 3 guests?",
+      "Anything tomorrow after 3 dollars?",
+      "Anything tomorrow after 3%?",
+      "Anything tomorrow after 3.5 hours?",
+      "Anything tomorrow by 3 minutes?"
+    ]) {
+      expect(parseAvailabilityQuestionWindow(text, "America/Phoenix", NOW), text).toMatchObject({
+        status: "ok",
+        label: "tomorrow"
+      });
+    }
+    expect(
+      parseAvailabilityQuestionWindow(
+        "Anything tomorrow after 3 people, after 4pm?",
+        "America/Phoenix",
+        NOW
+      )
+    ).toMatchObject({
+      status: "ok",
+      label: "tomorrow after 4:00 PM",
+      dailyClock: { relation: "after", minutes: 960 }
+    });
+    expect(
+      parseAvailabilityQuestionWindow(
+        "Anything tomorrow after 3pm before 5pm?",
+        "America/Phoenix",
+        NOW
+      )
+    ).toMatchObject({
+      status: "ok",
+      label: "tomorrow after 3:00 PM",
+      dailyClock: { relation: "after", minutes: 900 }
+    });
+    expect(
+      parseAvailabilityQuestionWindow("Anything before Christmas at 3pm?", "America/Phoenix", NOW)
+    ).toMatchObject({ status: "ok", label: "before Christmas" });
+  });
+
+  it("anything needs a real date/time or booking term", () => {
+    for (const text of [
+      "Can you do anything on the pricing?",
+      "Is there anything by the pool?",
+      "Anything on the menu?",
+      "Anything before lunch?",
+      "Anything after dinner?"
+    ]) {
+      expect(customerTurnAsksAvailability(text), text).toBe(false);
+    }
+    for (const text of [
+      "Anything open tomorrow?",
+      "Anything available?",
+      "Anything open?",
+      "Do you have anything tomorrow?",
+      "Anything before Christmas?",
+      "Anything on Friday?",
+      "Anything by Friday?",
+      "Anything after 3pm?",
+      "Anything in the morning?",
+      "Anything this weekend?",
+      "Do you have anything at 3?",
+      "Anything with a slot?",
+      "Anything to book?",
+      "Anything on the schedule?",
+      "Any appointment time, anything?"
+    ]) {
+      expect(customerTurnAsksAvailability(text), text).toBe(true);
+    }
+  });
+
+  it("qualified tenant no-reply rules do not suppress replies", () => {
+    for (const text of [
+      "If customer texts are not clear, reply politely.",
+      "Never reply to inbound texts after 9pm.",
+      "Do not reply to customer texts containing profanity.",
+      "Do not auto-reply to spam.",
+      "Customer texts are not clear, reply politely.",
+      "Do not reply to customer texts about pricing.",
+      "Never reply to inbound texts unless the owner is away.",
+      "If a lead texts, do not reply to inbound texts.",
+      "Do not reply to inbound texts when the owner is in."
+    ]) {
+      expect(tenantInstructionsForbidAutoReply(text), text).toBe(false);
+    }
+    for (const text of [
+      "Inbound texts get no AI reply.",
+      "Do not reply to inbound texts.",
+      "Do not reply to any inbound texts.",
+      "Never send an AI reply to inbound texts.",
+      "Inbound texts should not receive an AI reply.",
+      "Inbound texts are not replied to.",
+      "Do not auto-reply.",
+      "Never reply automatically to customer texts.",
+      "If customer texts contain profanity, flag them. Inbound texts get no AI reply."
+    ]) {
+      expect(tenantInstructionsForbidAutoReply(text), text).toBe(true);
+    }
+  });
+});
