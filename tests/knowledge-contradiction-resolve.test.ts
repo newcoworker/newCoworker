@@ -9216,6 +9216,129 @@ describe("knowledge-contradiction resolve", () => {
     expect(harness.state.identityDoc).toBe("holidays 9am-5pm.");
     const identityEdit = result.edits.find((edit) => edit.ref.kind === "identity");
     expect(identityEdit?.status).toBe("failed");
+    // Issue #2348: the source did not move, so the failure says the
+    // hours cannot be edited automatically instead.
+    expect(identityEdit?.reason).toBe(
+      "The hours sit in a range that can't be edited automatically, so this spot was left unchanged."
+    );
+    expect(harness.deps.markResolved).not.toHaveBeenCalled();
+  });
+
+  it("names the uneditable range when a document excerpt only sits in a skipped range", async () => {
+    // Issue #2348, document path: the stale hours in memory.md occur
+    // only as a lunch range, so nothing is rewritten and the failure
+    // does not claim the text moved.
+    const conflict: KnowledgeConflictRow = {
+      ...kypConflict(),
+      fact_key: "hours",
+      kind: "hours",
+      values: [
+        {
+          displayValue: "9am-5pm",
+          displayValues: ["9am-5pm"],
+          normalized: "540-1020",
+          locations: [
+            { source: "memory", location: "memory.md", excerpt: "9am-5pm", ref: { kind: "memory" } }
+          ]
+        },
+        {
+          displayValue: "6am-7am",
+          displayValues: ["6am-7am"],
+          normalized: "360-420",
+          locations: [
+            { source: "identity", location: "identity.md", excerpt: "6am-7am", ref: { kind: "identity" } }
+          ]
+        }
+      ]
+    };
+    const harness = makeHarness({ getConflict: vi.fn(async () => conflict) });
+    harness.state.identityDoc = "Open 6am-7am.";
+    harness.state.memoryDoc = "Closed for lunch 9am-5pm.";
+    const result = await resolveConflict(BIZ, "conflict-1", "6am-7am", ACTOR, harness.deps);
+    expect(result.ok).toBe(false);
+    expect(harness.state.memoryDoc).toBe("Closed for lunch 9am-5pm.");
+    const memoryEdit = result.edits.find((edit) => edit.ref.kind === "memory");
+    expect(memoryEdit?.status).toBe("failed");
+    expect(memoryEdit?.reason).toBe(
+      "The hours sit in a range that can't be edited automatically, so this spot was left unchanged."
+    );
+    expect(harness.deps.markResolved).not.toHaveBeenCalled();
+  });
+
+  it("names the uneditable range when a flow excerpt only sits in a skipped range", async () => {
+    // Issue #2348, flow path: the stale hours in the step occur only
+    // as by-appointment hours, so the step is left alone and the
+    // failure does not claim the text moved.
+    const conflict: KnowledgeConflictRow = {
+      ...kypConflict(),
+      fact_key: "hours",
+      kind: "hours",
+      values: [
+        {
+          displayValue: "9am-5pm",
+          displayValues: ["9am-5pm"],
+          normalized: "540-1020",
+          locations: [
+            {
+              source: "flow",
+              location: "flow KYP Leads, step send_sms (send_sms)",
+              excerpt: "9am-5pm",
+              ref: {
+                kind: "flow",
+                flowId: FLOW_ID,
+                flowName: "KYP Leads",
+                stepId: "send_sms",
+                field: "body"
+              }
+            }
+          ]
+        },
+        {
+          displayValue: "6am-7am",
+          displayValues: ["6am-7am"],
+          normalized: "360-420",
+          locations: [
+            { source: "identity", location: "identity.md", excerpt: "6am-7am", ref: { kind: "identity" } }
+          ]
+        }
+      ]
+    };
+    const harness = makeHarness({ getConflict: vi.fn(async () => conflict) });
+    harness.state.identityDoc = "Open 6am-7am.";
+    harness.state.memoryDoc = "Open 6am-7am.";
+    (harness.state.flowDef.steps as Array<Record<string, unknown>>)[0]!.body =
+      "Visits by appointment 9am-5pm.";
+    const result = await resolveConflict(BIZ, "conflict-1", "6am-7am", ACTOR, harness.deps);
+    expect(result.ok).toBe(false);
+    const step = (harness.state.flowDef.steps as Array<Record<string, unknown>>)[0] as Record<
+      string,
+      unknown
+    >;
+    expect(step.body).toBe("Visits by appointment 9am-5pm.");
+    expect(harness.deps.persistFlow).not.toHaveBeenCalled();
+    const flowEdit = result.edits.find((edit) => edit.ref.kind === "flow");
+    expect(flowEdit?.status).toBe("failed");
+    expect(flowEdit?.reason).toBe(
+      "The hours sit in a range that can't be edited automatically, so this spot was left unchanged."
+    );
+    expect(harness.deps.markResolved).not.toHaveBeenCalled();
+  });
+
+  it("keeps the moved message when the stale hours are really gone", async () => {
+    // Issue #2348 guard: an excerpt that no longer appears anywhere
+    // really did move, so it keeps the moved message instead of the
+    // uneditable-range one.
+    const harness = makeHarness({ getConflict: vi.fn(async () => hoursConflict("hours")) });
+    harness.state.identityDoc = "Open 10am-4pm.";
+    harness.state.memoryDoc = "Open 8am-6pm.";
+    const result = await resolveConflict(BIZ, "conflict-1", "8am-6pm", ACTOR, harness.deps);
+    expect(result.ok).toBe(false);
+    expect(harness.state.identityDoc).toBe("Open 10am-4pm.");
+    const identityEdit = result.edits.find((edit) => edit.ref.kind === "identity");
+    expect(identityEdit?.status).toBe("failed");
+    expect(identityEdit?.reason).toBe(
+      "The source sentence moved since detection, so this edit couldn't apply automatically and the spot was left unchanged."
+    );
     expect(harness.deps.markResolved).not.toHaveBeenCalled();
   });
 

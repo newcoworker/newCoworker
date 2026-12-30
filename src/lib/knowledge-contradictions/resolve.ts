@@ -1003,6 +1003,34 @@ function staleCopyFailureReason(
   return "A stale copy of the old value remains, so this spot was left unchanged.";
 }
 
+/**
+ * The failure reason when a rewrite finds no target at all (issue
+ * #2348): when every occurrence of an hours excerpt sits in a range
+ * the editor skips (holidays, lunch, by appointment, and the like),
+ * the source did not move, so say those hours cannot be edited
+ * automatically instead of claiming the text moved. A really-moved
+ * excerpt (no occurrence left), a mix that includes a non-skipped
+ * occurrence, and a non-hours excerpt keep the caller's moved
+ * message. Occurrences classify against the full document when a
+ * context is given, exactly as the stale-spelling search did, so an
+ * amenity occurrence made secondary by main hours elsewhere still
+ * counts as skipped.
+ */
+function noTargetFailureReason(
+  texts: Array<{ text: string; context?: HoursOccurrenceContext }>,
+  location: ConflictLocation,
+  movedReason: string
+): string {
+  if (excerptFact(location)?.kind !== "hours") return movedReason;
+  const occurrences = texts.flatMap(({ text, context }) =>
+    plainHoursOccurrences(text, location.excerpt, context)
+  );
+  if (occurrences.length > 0 && occurrences.every((found) => found.skipped)) {
+    return "The hours sit in a range that can't be edited automatically, so this spot was left unchanged.";
+  }
+  return movedReason;
+}
+
 function skippedEdit(location: ConflictLocation, reason: string): ConflictEditRecord {
   return {
     location: location.location,
@@ -1073,7 +1101,19 @@ async function rewriteIdentityLocation(
   if (targets.length === 0) {
     const already = sections.find((section) => section.content.includes(confirmedValue));
     if (already) return [alreadyConfirmedEdit(location, already.content)];
-    return [failedEdit(location, "The source sentence moved since detection, so this edit couldn't apply automatically and the spot was left unchanged.")];
+    return [
+      failedEdit(
+        location,
+        noTargetFailureReason(
+          sections.map((section, index) => ({
+            text: section.content,
+            context: { fullText, offset: bodyOffsets[index] }
+          })),
+          location,
+          "The source sentence moved since detection, so this edit couldn't apply automatically and the spot was left unchanged."
+        )
+      )
+    ];
   }
   // Round 8 (lmSG): the cluster already agrees, and a target section
   // proves the live text still carries the excerpt, so this spot states
@@ -1215,7 +1255,19 @@ async function rewriteDocLocation(
     if (already) {
       return [alreadyConfirmedEdit(location, sectionBody(already))];
     }
-    return [failedEdit(location, "The text moved since detection, so this spot was left unchanged.")];
+    return [
+      failedEdit(
+        location,
+        noTargetFailureReason(
+          sections.map((section, index) => ({
+            text: sectionBody(section),
+            context: { fullText, offset: bodyOffsets[index] }
+          })),
+          location,
+          "The text moved since detection, so this spot was left unchanged."
+        )
+      )
+    ];
   }
   // Round 8 (lmSG): the cluster already agrees, and a target section
   // proves the live text still carries the excerpt, so this spot states
@@ -1337,7 +1389,16 @@ async function rewriteFlowLocation(
     if (before.includes(confirmedValue)) {
       return [alreadyConfirmedEdit(location, before)];
     }
-    return [failedEdit(location, "The text moved since detection, so this spot was left unchanged.")];
+    return [
+      failedEdit(
+        location,
+        noTargetFailureReason(
+          [{ text: before }],
+          location,
+          "The text moved since detection, so this spot was left unchanged."
+        )
+      )
+    ];
   }
   // Round 8 (lmSG): the cluster already agrees, and a stale spelling
   // proves the live step still carries the excerpt, so this spot states
