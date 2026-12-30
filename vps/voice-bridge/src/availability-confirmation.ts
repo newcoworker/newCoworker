@@ -71,7 +71,16 @@ const CLOCK_RE = /\b(\d{1,2})(?::([0-5]\d))?\s*(a\.m\.|p\.m\.|am|pm)?\b/gi;
  * else after a bare hour is treated as temporal, never guessed at.
  */
 const QUANTITY_AFTER_BARE_HOUR_RE =
-  /^\s*(?:%|\.\d|-\d|\/\d|(?:people|persons?|guests?|kids?|children|child|adults?|dollars?|bucks?|cents?|percent|minutes?|mins?|seconds?|secs?|hours?|hrs?|days?|weeks?|months?|years?|times?|items?|units?|seats?|spots?|tables?|cars?|rooms?|beds?|baths?|miles?|pounds?|lbs|pages?|questions?|messages?|texts?|calls?|appointments?|sessions?|visits?|classes|lessons?|tickets?|members?|clients?|customers?|leads?|employees?|students?|patients?|dogs?|cats?|pets?|more|other|of)\b)/;
+  /^\s*(?:%|\.\d|\/\d|(?:people|persons?|guests?|kids?|children|child|adults?|dollars?|bucks?|cents?|percent|minutes?|mins?|seconds?|secs?|hours?|hrs?|days?|weeks?|months?|years?|times?|items?|units?|seats?|spots?|tables?|cars?|rooms?|beds?|baths?|miles?|pounds?|lbs|pages?|questions?|messages?|texts?|calls?|appointments?|sessions?|visits?|classes|lessons?|tickets?|members?|clients?|customers?|leads?|employees?|students?|patients?|dogs?|cats?|pets?|more|other|of)\b)/;
+
+/**
+ * A clock range ("3-5pm", "9am-5pm"). The start hour carries no am/pm
+ * of its own, so the range cannot be read as one exact instant; an
+ * availability question naming one stays unverified rather than
+ * dropping the start hour and narrowing to the end (Bugbot, PR #2590).
+ */
+const CLOCK_RANGE_RE =
+  /\b\d{1,2}(?::[0-5]\d)?\s?(?:a\.m\.|p\.m\.|am|pm)?\s?-\s?\d{1,2}(?::[0-5]\d)?\s?(?:a\.m\.|p\.m\.|am|pm)\b/;
 
 const WEEKDAYS = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"];
 const BOOKING_URL_RE =
@@ -276,9 +285,17 @@ export function parseRequestedInstants(
     const minutes = match[2] !== undefined ? Number(match[2]) : 0;
     const ampm = match[3];
     const raw = match[0];
-    // A bare number before a quantity or unit is a count, not a
-    // clock, even after at/by: "by 3 minutes" names no time.
-    if (!ampm && QUANTITY_AFTER_BARE_HOUR_RE.test(text.slice(index + raw.length))) continue;
+    // A bare hour before a quantity or unit is a count, not a
+    // clock, even after at/by: "by 3 minutes" names no time. An
+    // explicit HH:MM is a clock even before a count noun: "the 3:30
+    // appointment" must not be dropped (lupe review, PR #2590).
+    if (
+      !ampm &&
+      match[2] === undefined &&
+      QUANTITY_AFTER_BARE_HOUR_RE.test(text.slice(index + raw.length))
+    ) {
+      continue;
+    }
     if (!ampm && match[2] === undefined && !bareHourIsTime(text, index, raw)) continue;
     const hour = to24(rawHour, ampm);
     if (hour === null) continue;
@@ -939,7 +956,15 @@ export function customerTurnAsksAvailability(customerText: string): boolean {
     /\b(?:earliest|next)\s+(?:opening|available|slot|appointment)\b/.test(lower);
   if (explicit && bookingContext) return true;
   const anything = /\banything\b/.test(lower);
-  if (anything && (AVAILABILITY_ANYTHING_RE.test(lower) || hasClock(text))) return true;
+  // A clock bound is a real time token even when the hour is bare or
+  // HH:MM with no am/pm: "anything after 3" and "anything after 3:30"
+  // ask about open times (Bugbot, PR #2590). A clock range counts too.
+  const clockBoundAsk =
+    /\b(?:before|after|by|at)\s+\d{1,2}(?::[0-5]\d)?\b/.test(lower) ||
+    CLOCK_RANGE_RE.test(lower);
+  if (anything && (AVAILABILITY_ANYTHING_RE.test(lower) || hasClock(text) || clockBoundAsk)) {
+    return true;
+  }
   const bookAsk =
     /\b(?:can|could|may)\s+i\s+(?:book|schedule|get in|come in)\b/.test(lower) ||
     /\b(?:looking|hoping|need|want|trying)\b[^.?!]{0,60}\b(?:book|schedule|appointment|opening|slot)\b/.test(lower);
@@ -987,7 +1012,8 @@ const TENANT_NO_REPLY_QUALIFIER_RE =
   /\b(?:if|when|whenever|after|before|containing|contains|about|unless|except|during|while|regarding)\b/;
 const TENANT_NO_REPLY_RES = [
   /\b(?:inbound|customer|lead|client)\s+(?:texts?|messages?|sms)\b[^,;]{0,40}\b(?:no|never)\s+(?:ai\s+|automatic\s+|auto\s+)?(?:reply|replies|response|responses)\b/,
-  /\b(?:inbound|customer|lead|client)\s+(?:texts?|messages?|sms)\b[^,;]{0,40}\bnot\s+(?:(?:get|receive|have)\s+(?:an?\s+)?(?:ai\s+|automatic\s+|auto\s+)?(?:reply|replies|response|responses)|(?:be\s+)?(?:replied|answered|responded))\b/,
+  /\b(?:inbound|customer|lead|client)\s+(?:texts?|messages?|sms)\b[^,;]{0,40}\b(?:never|not)\s+(?:(?:get|receive|have)\s+(?:an?\s+)?(?:ai\s+|automatic\s+|auto\s+)?(?:reply|replies|response|responses)|(?:be\s+)?(?:replied|answered|responded))\b/,
+  /\bno\s+(?:ai\s+|automatic\s+|auto\s+)?(?:reply|replies|response|responses)\s+(?:for|to)\s+(?:any\s+|all\s+)?(?:inbound|customer|lead|client)\s+(?:texts?|messages?|sms)\b/,
   /\b(?:no|never|do not|don't|must not|should not)\s+(?:ever\s+)?(?:(?:send|give|provide)\s+(?:an?\s+)?)?(?:automatically\s+)?(?:ai\s+|automatic\s+|auto-?)?(?:reply|replies|respond|response|responses)\s+(?:to\s+)?(?:any\s+|all\s+|an?\s+)?(?:inbound|customer|lead|client)\s+(?:texts?|messages?|sms)\b/,
   /\b(?:do not|don't|never|must not|should not)\s+(?:auto-?reply|automatically\s+(?:reply|respond)|(?:reply|respond)\s+automatically)(?:\s+to\s+(?:any\s+|all\s+|an?\s+)?(?:(?:inbound|customer|lead|client)\s+)?(?:texts?|messages?|sms|leads?|customers?|clients?))?\s*(?:,|$)/,
   /\bonly\s+(?:the\s+)?(?:owner|[a-z]+)\s+(?:answers|replies to|responds to)\s+(?:inbound\s+)?(?:texts?|messages?|sms)\b/,
@@ -996,13 +1022,21 @@ const TENANT_NO_REPLY_RES = [
 
 export function tenantInstructionsForbidAutoReply(text: string): boolean {
   const lower = text.replace(/[\u2018\u2019\u02BC]/g, "'").toLowerCase();
-  return lower
-    .split(/[.\n;]+/)
-    .some(
-      (clause) =>
-        !TENANT_NO_REPLY_QUALIFIER_RE.test(clause) &&
-        TENANT_NO_REPLY_RES.some((re) => re.test(clause))
-    );
+  // Judge each sub-clause on its own: a blanket ban joined by a comma
+  // or "and"/"but" to another instruction is still a blanket ban
+  // (Bugbot, PR #2590). A ban immediately qualified by a following
+  // "unless"/"except" sub-clause is not blanket and never matches.
+  const clauses = lower
+    .split(/[.\n;,]+|\b(?:and|but)\b/)
+    .map((clause) => clause.trim())
+    .filter((clause) => clause.length > 0);
+  return clauses.some(
+    (clause, index) =>
+      !TENANT_NO_REPLY_QUALIFIER_RE.test(clause) &&
+      !/^\s*(?:unless|except)\b/.test(clauses[index + 1] ?? "") &&
+      !/^\s*(?:if|when|whenever)\b/.test(clauses[index - 1] ?? "") &&
+      TENANT_NO_REPLY_RES.some((re) => re.test(clause))
+  );
 }
 
 const MONTHS: Record<string, number> = {
@@ -1332,6 +1366,14 @@ export function parseAvailabilityQuestionWindow(
       timezone: timeZone
     };
   }
+  if (CLOCK_RANGE_RE.test(lower)) {
+    return {
+      status: "unverified",
+      detail: "window_unclear",
+      label: "the window you asked about",
+      timezone: timeZone
+    };
+  }
   const base = zonedYmd(now, timeZone);
   const today = { y: base.y, m: base.m, d: base.d };
   const segmentMatch = lower.match(/\b(morning|afternoon|evening|tonight)\b/);
@@ -1499,7 +1541,20 @@ export function parseAvailabilityQuestionWindow(
       timeZone
     );
   }
-  if (bound && parsedClock.instants.length > 0) return exactClockWindow();
+  if (bound) {
+    // An open-ended bound with no day ("anything after 3pm?") is not
+    // the single 30-minute slot at that clock: later open slots count.
+    // The bound applies on each of the next 7 days, the same daily
+    // reading a broader window gets (lupe review, PR #2590).
+    return {
+      status: "ok",
+      earliestMs: now.getTime(),
+      latestMs: now.getTime() + 7 * 86400000,
+      label: clockBoundLabel(bound),
+      timezone: timeZone,
+      dailyClock: bound
+    };
+  }
   return {
     status: "ok",
     earliestMs: now.getTime(),

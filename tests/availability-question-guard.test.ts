@@ -6,6 +6,7 @@ import {
   availabilityWindowIncludesSlot,
   customerTurnAsksAvailability,
   parseAvailabilityQuestionWindow,
+  parseRequestedInstants,
   replyNeedsAvailabilityQuestionCheck,
   tenantInstructionsForbidAutoReply
 } from "../supabase/functions/_shared/availability_confirmation";
@@ -700,7 +701,7 @@ describe("PR #2590 review fixes", () => {
   });
 
   it("exact clocks stay exact with no broader bound, and bad bounds stay safe", () => {
-    for (const text of ["Anything tomorrow at 3pm?", "Anything after 3pm?"]) {
+    for (const text of ["Anything tomorrow at 3pm?"]) {
       const window = parseAvailabilityQuestionWindow(text, "America/Phoenix", NOW);
       expect(window.status, text).toBe("ok");
       if (window.status === "ok") {
@@ -1019,6 +1020,97 @@ describe("PR #2590 round: bare bounds, anything, tenant qualifiers", () => {
       "If customer texts contain profanity, flag them. Inbound texts get no AI reply."
     ]) {
       expect(tenantInstructionsForbidAutoReply(text), text).toBe(true);
+    }
+  });
+});
+
+describe("PR #2590 round 4: fail-safe clock and no-reply parsing", () => {
+  it("an open-ended clock bound with no day is not one 30-minute slot", () => {
+    const after = parseAvailabilityQuestionWindow("Anything after 3pm?", "America/Phoenix", NOW);
+    expect(after).toMatchObject({
+      status: "ok",
+      label: "after 3:00 PM",
+      dailyClock: { relation: "after", minutes: 900 }
+    });
+    if (after.status === "ok") {
+      expect(after.latestMs - after.earliestMs).toBe(7 * 86400000);
+      // Tomorrow 4pm Phoenix counts; tomorrow 10am does not.
+      expect(availabilityWindowIncludesSlot(after, Date.parse("2026-12-24T23:00:00.000Z"))).toBe(true);
+      expect(availabilityWindowIncludesSlot(after, Date.parse("2026-12-24T17:00:00.000Z"))).toBe(false);
+    }
+    const before = parseAvailabilityQuestionWindow("Anything before 3pm?", "America/Phoenix", NOW);
+    expect(before).toMatchObject({
+      status: "ok",
+      label: "before 3:00 PM",
+      dailyClock: { relation: "before", minutes: 900 }
+    });
+    if (before.status === "ok") {
+      expect(before.earliestMs).toBe(NOW.getTime());
+      expect(availabilityWindowIncludesSlot(before, Date.parse("2026-12-24T17:00:00.000Z"))).toBe(true);
+      expect(availabilityWindowIncludesSlot(before, Date.parse("2026-12-24T23:00:00.000Z"))).toBe(false);
+    }
+  });
+
+  it("an explicit HH:MM before a count noun is still a clock", () => {
+    for (const text of ["the 3:30 appointment", "2:30 call", "10:00 session"]) {
+      expect(parseRequestedInstants(text, "America/Phoenix", NOW).ambiguous, text).toBe(true);
+    }
+    expect(
+      parseRequestedInstants("the 3:30pm appointment", "America/Phoenix", NOW).instants
+    ).toHaveLength(1);
+    expect(parseRequestedInstants("3 appointments", "America/Phoenix", NOW)).toMatchObject({
+      ambiguous: false,
+      instants: []
+    });
+  });
+
+  it("anything beside a bare or HH:MM clock bound is an availability ask", () => {
+    for (const text of [
+      "Anything after 3?",
+      "Anything after 3:30?",
+      "Anything before 3?",
+      "Anything by 3?",
+      "Anything at 3:30?",
+      "Anything 3-5pm?"
+    ]) {
+      expect(customerTurnAsksAvailability(text), text).toBe(true);
+    }
+    expect(customerTurnAsksAvailability("Can you do anything on the pricing?")).toBe(false);
+  });
+
+  it("a clock range is unverified, never a dropped start hour", () => {
+    for (const text of [
+      "Anything at 3-5pm?",
+      "Anything after 3-5pm?",
+      "Anything tomorrow 3-5pm?",
+      "Anything 9am-5pm?"
+    ]) {
+      expect(parseAvailabilityQuestionWindow(text, "America/Phoenix", NOW), text).toMatchObject({
+        status: "unverified",
+        detail: "window_unclear"
+      });
+    }
+  });
+
+  it("blanket no-reply phrasings match per sub-clause", () => {
+    for (const text of [
+      "Inbound texts never get an AI reply.",
+      "No replies for inbound texts.",
+      "No AI reply for customer texts.",
+      "If customer texts contain profanity, flag them, inbound texts get no AI reply.",
+      "Inbound texts get no AI reply, and send the booking link instead.",
+      "Do not reply to inbound texts but send the booking link.",
+      "No replies for inbound texts, James answers them himself."
+    ]) {
+      expect(tenantInstructionsForbidAutoReply(text), text).toBe(true);
+    }
+    for (const text of [
+      "Do not reply to inbound texts, unless the owner is away.",
+      "Never reply to inbound texts after 9pm, send the booking link.",
+      "If customer texts are not clear, reply politely.",
+      "Do not reply to customer texts containing profanity."
+    ]) {
+      expect(tenantInstructionsForbidAutoReply(text), text).toBe(false);
     }
   });
 });
