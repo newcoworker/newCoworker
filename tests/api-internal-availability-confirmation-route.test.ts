@@ -194,4 +194,36 @@ describe("api/internal/availability-confirmation route", () => {
         .status
     ).toBe(400);
   });
+
+  it("forwards availability question context", async () => {
+    vi.mocked(guardOutgoingTimeConfirmation).mockResolvedValue({
+      reply: "Yes, there are open times before Christmas.",
+      rewritten: true,
+      reason: "availability_question_open",
+      availabilityQuestionOutcome: "open"
+    } as never);
+    const res = await POST(
+      req({
+        businessId: BIZ,
+        reply: "James will follow up.",
+        customerText: "Anything available before Christmas?",
+        customerPhone: "+16025550123",
+        rescheduleUrl: "https://calendly.com/reschedulings/example",
+        tenantInstructionText: "Send the booking link instead of promising follow-up.",
+        leadLabel: "Example Lead",
+        alertSinceIso: "2026-12-23T20:40:00.000Z"
+      })
+    );
+    expect(res.status).toBe(200);
+    expect(guardOutgoingTimeConfirmation).toHaveBeenCalledWith(
+      expect.objectContaining({
+        rescheduleUrl: "https://calendly.com/reschedulings/example",
+        tenantInstructionText: "Send the booking link instead of promising follow-up.",
+        leadLabel: "Example Lead",
+        alertSinceIso: "2026-12-23T20:40:00.000Z"
+      })
+    );
+    const body = await res.json();
+    expect(body.data.availabilityQuestionOutcome).toBe("open");
+  });
 });

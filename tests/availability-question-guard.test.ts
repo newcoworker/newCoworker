@@ -1,0 +1,567 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { describe, expect, it, vi } from "vitest";
+import {
+  customerTurnAsksAvailability,
+  parseAvailabilityQuestionWindow,
+  replyNeedsAvailabilityQuestionCheck,
+  tenantInstructionsForbidAutoReply
+} from "../supabase/functions/_shared/availability_confirmation";
+import { guardOutgoingTimeConfirmation } from "@/lib/calendar-tools/availability-guard";
+
+const BIZ = "11111111-1111-4111-8111-111111111111";
+const PHONE = "+16025550123";
+const NOW = new Date("2026-12-23T20:40:00-07:00");
+const ASK = "Thank you and I didn't see it in your schedule but you don't have anything available before Christmas?";
+const HANDOFF = "James will follow up with you on the schedule.";
+const LINK = "https://calendly.com/example/intro";
+const RESCHEDULE = "https://calendly.com/reschedulings/example";
+
+function deps(overrides: Record<string, unknown> = {}) {
+  return {
+    findSlots: vi.fn(async () => ({
+      ok: true,
+      data: {
+        provider: "calendly",
+        schedulingUrl: LINK,
+        slots: [{ startIso: "2026-12-24T17:00:00.000Z" }]
+      }
+    })),
+    nativeSlots: vi.fn(async () => ({ ok: true, slots: [], timezone: "America/Phoenix" })),
+    businessTimezone: vi.fn(async () => "America/Phoenix"),
+    schedulingLink: vi.fn(async () => ({ url: LINK })),
+    notifyAvailabilityQuestion: vi.fn(async () => true),
+    notifyTeam: vi.fn(async () => undefined),
+    ...overrides
+  };
+}
+
+async function run(
+  overrides: Record<string, unknown> = {},
+  depOverrides: Record<string, unknown> = {}
+) {
+  const injected = deps(depOverrides);
+  const result = await guardOutgoingTimeConfirmation(
+    {
+      businessId: BIZ,
+      reply: HANDOFF,
+      customerText: ASK,
+      now: NOW,
+      timezone: "America/Phoenix",
+      customerPhone: PHONE,
+      leadLabel: "Example Lead",
+      alertSinceIso: NOW.toISOString(),
+      ...overrides
+    } as never,
+    injected as never
+  );
+  return { result, injected };
+}
+
+describe("availability question detection and windows", () => {
+  it("recognizes the incident and ordinary availability asks", () => {
+    expect(customerTurnAsksAvailability(ASK)).toBe(true);
+    expect(customerTurnAsksAvailability("Do you have anything tomorrow?")).toBe(true);
+    expect(customerTurnAsksAvailability("What times are open Friday?")).toBe(true);
+    expect(customerTurnAsksAvailability("When is James available?")).toBe(true);
+    expect(customerTurnAsksAvailability("Can I book something next week?")).toBe(true);
+    expect(replyNeedsAvailabilityQuestionCheck(HANDOFF, ASK)).toBe(true);
+    expect(replyNeedsAvailabilityQuestionCheck(`Book here: ${LINK}`, ASK)).toBe(false);
+  });
+
+  it("leaves non-availability messages alone", () => {
+    expect(customerTurnAsksAvailability("Is this product available in stock?")).toBe(false);
+    expect(customerTurnAsksAvailability("Thanks, that sounds good")).toBe(false);
+    expect(customerTurnAsksAvailability("")).toBe(false);
+    expect(replyNeedsAvailabilityQuestionCheck(HANDOFF, "What is the price?")).toBe(false);
+    expect(replyNeedsAvailabilityQuestionCheck("Happy to help.", ASK)).toBe(false);
+  });
+
+  it("parses before Christmas in the business zone", () => {
+    const window = parseAvailabilityQuestionWindow(ASK, "America/Phoenix", NOW);
+    expect(window).toMatchObject({ status: "ok", label: "before Christmas", timezone: "America/Phoenix" });
+    if (window.status === "ok") {
+      expect(new Date(window.latestMs).toISOString()).toBe("2026-12-25T07:00:00.000Z");
+      expect(window.earliestMs).toBe(NOW.getTime());
+    }
+  });
+
+  it("parses tomorrow, weekday segments, weekends, weeks, and explicit dates", () => {
+    const cases: Array<[string, string]> = [
+      ["Anything tomorrow afternoon?", "tomorrow afternoon"],
+      ["Any openings Friday morning?", "on Friday morning"],
+      ["Anything this weekend?", "this weekend"],
+      ["Anything next weekend?", "next weekend"],
+      ["Anything this week?", "this week"],
+      ["Anything next week?", "next week"],
+      ["Anything on December 29?", "on December 29"],
+      ["Anything by 12/29?", "by December 29"],
+      ["Anything after Christmas?", "after Christmas"],
+      ["Anything on Thanksgiving?", "on Thanksgiving"],
+      ["Anything in the next few days?", "in the next 7 days"]
+    ];
+    for (const [text, label] of cases) {
+      expect(parseAvailabilityQuestionWindow(text, "America/Phoenix", NOW), text).toMatchObject({
+        status: "ok",
+        label
+      });
+    }
+  });
+
+  it("uses an explicit zone and fails unverified without one", () => {
+    expect(
+      parseAvailabilityQuestionWindow("Anything tomorrow at 3pm PST?", null, NOW)
+    ).toMatchObject({ status: "ok", timezone: "America/Los_Angeles" });
+    expect(parseAvailabilityQuestionWindow("Anything tomorrow?", null, NOW)).toMatchObject({
+      status: "unverified",
+      detail: "timezone_unclear"
+    });
+    expect(
+      parseAvailabilityQuestionWindow("Anything tomorrow at 3?", "America/Phoenix", NOW)
+    ).toMatchObject({ status: "unverified", detail: "window_unclear" });
+    expect(
+      parseAvailabilityQuestionWindow("Anything before then?", "America/Phoenix", NOW)
+    ).toMatchObject({ status: "unverified", detail: "window_unclear" });
+  });
+
+  it("recognizes explicit tenant no-auto-reply rules only", () => {
+    expect(
+      tenantInstructionsForbidAutoReply("RULE ZERO: inbound texts get no AI reply. James answers them himself.")
+    ).toBe(true);
+    expect(tenantInstructionsForbidAutoReply("Do not auto-reply to leads.")).toBe(true);
+    expect(tenantInstructionsForbidAutoReply("Do not reply to spam.")).toBe(false);
+    expect(tenantInstructionsForbidAutoReply("Send the booking link instead of promising follow-up.")).toBe(false);
+  });
+});
+
+describe("availability question guard", () => {
+  it("open slots before Christmas send the link, no promise, no alert", async () => {
+    const { result, injected } = await run();
+    expect(result.availabilityQuestionOutcome).toBe("open");
+    expect(result.reply).toContain(LINK);
+    expect(result.reply.toLowerCase()).not.toContain("follow up");
+    expect(injected.findSlots).toHaveBeenCalledWith(
+      BIZ,
+      expect.objectContaining({
+        earliest: NOW.toISOString(),
+        latest: "2026-12-25T07:00:00.000Z",
+        timezone: "America/Phoenix"
+      })
+    );
+    expect(injected.notifyAvailabilityQuestion).not.toHaveBeenCalled();
+  });
+
+  it("no open slots sends owner reach-out and exactly one alert", async () => {
+    const { result, injected } = await run(
+      {},
+      {
+        findSlots: vi.fn(async () => ({
+          ok: true,
+          data: { provider: "calendly", schedulingUrl: LINK, slots: [] }
+        }))
+      }
+    );
+    expect(result.availabilityQuestionOutcome).toBe("none");
+    expect(result.reply).toContain("owner will reach out");
+    expect(result.availabilityQuestionAlertSent).toBe(true);
+    expect(injected.notifyAvailabilityQuestion).toHaveBeenCalledTimes(1);
+    expect(injected.notifyAvailabilityQuestion).toHaveBeenCalledWith(
+      expect.objectContaining({
+        leadLabel: "Example Lead",
+        customerPhone: PHONE,
+        windowLabel: "before Christmas"
+      })
+    );
+  });
+
+  it("lookup failure and no calendar never claim nothing is open", async () => {
+    const failed = await run(
+      {},
+      { findSlots: vi.fn(async () => ({ ok: false, detail: "calendar_lookup_failed" })) }
+    );
+    expect(failed.result.availabilityQuestionOutcome).toBe("unverified");
+    expect(failed.result.reply).toContain("can't confirm availability");
+    expect(failed.result.reply).toContain(LINK);
+    expect(failed.result.reply.toLowerCase()).not.toContain("do not see an open");
+
+    const noCalendar = await run(
+      {},
+      {
+        findSlots: vi.fn(async () => ({ ok: false, detail: "calendar_not_connected" })),
+        nativeSlots: vi.fn(async () => ({ ok: false, detail: "native_unavailable" }))
+      }
+    );
+    expect(noCalendar.result.availabilityQuestionOutcome).toBe("unverified");
+    expect(noCalendar.result.reply).toContain(LINK);
+  });
+
+  it("native booking page slots can prove open and none inside its horizon", async () => {
+    const open = await run(
+      {},
+      {
+        findSlots: vi.fn(async () => ({ ok: false, detail: "calendar_not_connected" })),
+        nativeSlots: vi.fn(async () => ({
+          ok: true,
+          timezone: "America/Phoenix",
+          slots: [{ startIso: "2026-12-24T17:00:00.000Z" }]
+        }))
+      }
+    );
+    expect(open.result.availabilityQuestionOutcome).toBe("open");
+
+    const none = await run(
+      {},
+      {
+        findSlots: vi.fn(async () => ({ ok: false, detail: "calendar_not_connected" })),
+        nativeSlots: vi.fn(async () => ({ ok: true, timezone: "America/Phoenix", slots: [] }))
+      }
+    );
+    expect(none.result.availabilityQuestionOutcome).toBe("none");
+  });
+
+  it("unclear timezone is unverified with a link", async () => {
+    const { result, injected } = await run(
+      { timezone: null },
+      { businessTimezone: vi.fn(async () => null) }
+    );
+    expect(result.availabilityQuestionOutcome).toBe("unverified");
+    expect(result.reason).toContain("timezone_unclear");
+    expect(result.reply).toContain(LINK);
+    expect(injected.findSlots).not.toHaveBeenCalled();
+  });
+
+  it("model handoff without a check is forced through the calendar", async () => {
+    const { result, injected } = await run({ reply: "Let me check and James will follow up." });
+    expect(injected.findSlots).toHaveBeenCalledTimes(1);
+    expect(result.reply).toContain(LINK);
+  });
+
+  it("non-availability and already-linked replies are unchanged", async () => {
+    const nonAvail = await run({ customerText: "What is the price?", reply: HANDOFF });
+    expect(nonAvail.result.reply).toBe(HANDOFF);
+    expect(nonAvail.injected.findSlots).not.toHaveBeenCalled();
+
+    const linked = await run({ reply: `You can book here: ${LINK}` });
+    expect(linked.result.reply).toContain(LINK);
+    expect(linked.injected.findSlots).not.toHaveBeenCalled();
+  });
+
+  it("tenant no-auto-reply suppresses even a linked reply", async () => {
+    const { result, injected } = await run({
+      reply: `Book here: ${LINK}`,
+      tenantInstructionText: "Inbound texts get no AI reply. James answers them himself."
+    });
+    expect(result.suppressReply).toBe(true);
+    expect(result.reply).toBe("");
+    expect(injected.findSlots).not.toHaveBeenCalled();
+  });
+
+  it("reschedule context prefers the per-booking link", async () => {
+    const { result } = await run({
+      customerText: `I need to reschedule. ${ASK}`,
+      rescheduleUrl: RESCHEDULE
+    });
+    expect(result.reply).toContain(RESCHEDULE);
+    expect(result.reply).not.toContain(LINK);
+  });
+
+  it("explicit tenant link preference wins over the provider link", async () => {
+    const tenantLink = "https://calendly.com/example/preferred";
+    const { result } = await run({
+      tenantInstructionText: `Always send this booking link: ${tenantLink}`
+    });
+    expect(result.reply).toContain(tenantLink);
+  });
+
+  it("specific times are named only from returned slots when no link exists", async () => {
+    const { result } = await run(
+      {},
+      {
+        findSlots: vi.fn(async () => ({
+          ok: true,
+          data: { provider: "google", slots: [{ startIso: "2026-12-24T17:00:00.000Z" }] }
+        })),
+        schedulingLink: vi.fn(async () => null)
+      }
+    );
+    expect(result.reply).toContain("Dec 24");
+    expect(result.reply).toContain("10:00 AM");
+    expect(result.reply).not.toContain("Dec 23");
+  });
+});
+
+describe("sms worker wiring", () => {
+  const worker = readFileSync(
+    join(__dirname, "..", "supabase/functions/sms-inbound-worker/index.ts"),
+    "utf8"
+  );
+
+  it("configured no-reply branches run before the guard", () => {
+    expect(worker.indexOf("if (job.suppress_reply) {")).toBeLessThan(
+      worker.indexOf("const guardedReply = await guardSmsReply")
+    );
+    expect(worker.indexOf("sms_reply_mode")).toBeLessThan(
+      worker.indexOf("const guardedReply = await guardSmsReply")
+    );
+  });
+
+  it("handled availability questions suppress reasoning escalation", () => {
+    expect(worker).toContain("!availabilityQuestionHandled");
+    expect(worker).toContain("tenant_no_auto_reply_availability_question");
+    expect(worker).toContain("replyNeedsAvailabilityQuestionCheck(reply, userText)");
+  });
+});
+
+describe("availability question edge cases", () => {
+  it("parses holidays, explicit years, segments, and past windows", () => {
+    const texts = [
+      "Anything before Christmas Eve?",
+      "Anything on New Year's Eve?",
+      "Anything on New Year's Day?",
+      "Anything on Halloween?",
+      "Anything on Independence Day?",
+      "Anything on Valentine's Day?",
+      "Anything before Thanksgiving?",
+      "Anything on December 29, 2026 morning?",
+      "Anything on 12/29/26?",
+      "Anything on February 30?",
+      "Anything the day after tomorrow evening?",
+      "Anything tonight?",
+      "Anything this evening?",
+      "Anything next Wednesday?"
+    ];
+    for (const text of texts) {
+      expect(parseAvailabilityQuestionWindow(text, "America/Phoenix", NOW).status, text).toBe("ok");
+    }
+    expect(
+      parseAvailabilityQuestionWindow("Anything on December 20, 2026?", "America/Phoenix", NOW)
+    ).toMatchObject({ status: "unverified", detail: "window_past" });
+    expect(
+      parseAvailabilityQuestionWindow("Anything today at 9am?", "America/Phoenix", NOW)
+    ).toMatchObject({ status: "unverified", detail: "window_past" });
+    expect(
+      parseAvailabilityQuestionWindow("Anything this morning?", "America/Phoenix", NOW)
+    ).toMatchObject({ status: "unverified", detail: "window_past" });
+  });
+
+  it("parses weekend and week boundaries from Sunday and Saturday", () => {
+    const sunday = new Date("2026-12-27T12:00:00-07:00");
+    const saturday = new Date("2026-12-26T12:00:00-07:00");
+    expect(parseAvailabilityQuestionWindow("Anything this weekend?", "America/Phoenix", sunday)).toMatchObject({ status: "ok", label: "this weekend" });
+    expect(parseAvailabilityQuestionWindow("Anything next weekend?", "America/Phoenix", saturday)).toMatchObject({ status: "ok", label: "next weekend" });
+    expect(parseAvailabilityQuestionWindow("Anything this week?", "America/Phoenix", sunday)).toMatchObject({ status: "ok", label: "this week" });
+    expect(parseAvailabilityQuestionWindow("Anything next week?", "America/Phoenix", sunday)).toMatchObject({ status: "ok", label: "next week" });
+  });
+
+  it("recognizes each tenant no-auto-reply phrasing", () => {
+    const rules = [
+      "No AI replies to inbound messages.",
+      "Never respond to customer texts.",
+      "Only the owner answers inbound texts.",
+      "James answers texts personally."
+    ];
+    for (const rule of rules) expect(tenantInstructionsForbidAutoReply(rule), rule).toBe(true);
+  });
+
+  it("link-only, business-hours, thrown, and native-thrown reads are unverified", async () => {
+    for (const detail of ["setmore_link_only", "business_hours_only"]) {
+      const { result } = await run(
+        {},
+        { findSlots: vi.fn(async () => ({ ok: true, detail, data: { bookingLink: LINK } })) }
+      );
+      expect(result.availabilityQuestionOutcome).toBe("unverified");
+      expect(result.reply).toContain(LINK);
+    }
+    const thrown = await run(
+      {},
+      { findSlots: vi.fn(async () => { throw new Error("down"); }) }
+    );
+    expect(thrown.result.reason).toContain("lookup_threw");
+    const nativeThrown = await run(
+      {},
+      {
+        findSlots: vi.fn(async () => ({ ok: false, detail: "calendar_not_connected" })),
+        nativeSlots: vi.fn(async () => { throw new Error("down"); })
+      }
+    );
+    expect(nativeThrown.result.reason).toContain("native_lookup_threw");
+  });
+
+  it("truncated broad and native-horizon empty reads never claim none", async () => {
+    const broad = await run(
+      { now: new Date("2026-12-26T12:00:00-07:00") },
+      { findSlots: vi.fn(async () => ({ ok: true, data: { slots: [] } })) }
+    );
+    expect(broad.result.availabilityQuestionOutcome).toBe("unverified");
+    expect(broad.result.reason).toContain("window_truncated");
+
+    const native = await run(
+      { customerText: "Anything on January 29?" },
+      {
+        findSlots: vi.fn(async () => ({ ok: false, detail: "calendar_not_connected" })),
+        nativeSlots: vi.fn(async () => ({ ok: true, slots: [] }))
+      }
+    );
+    expect(native.result.availabilityQuestionOutcome).toBe("unverified");
+  });
+
+  it("falls back to a tenant named link and survives link and alert failures", async () => {
+    const tenantLink = "https://calendly.com/example/named";
+    const named = await run(
+      { tenantInstructionText: `Booking link: ${tenantLink}` },
+      {
+        findSlots: vi.fn(async () => ({ ok: false, detail: "lookup_failed" })),
+        schedulingLink: vi.fn(async () => { throw new Error("down"); })
+      }
+    );
+    expect(named.result.reply).toContain(tenantLink);
+
+    const noLink = await run(
+      {},
+      {
+        findSlots: vi.fn(async () => ({ ok: false, detail: "lookup_failed" })),
+        schedulingLink: vi.fn(async () => null)
+      }
+    );
+    expect(noLink.result.reply).toContain("do not have a booking link");
+
+    const alertFailed = await run(
+      {},
+      {
+        findSlots: vi.fn(async () => ({ ok: true, data: { slots: [] } })),
+        notifyAvailabilityQuestion: vi.fn(async () => { throw new Error("down"); })
+      }
+    );
+    expect(alertFailed.result.availabilityQuestionOutcome).toBe("none");
+    expect(alertFailed.result.availabilityQuestionAlertSent).toBe(false);
+  });
+
+  it("business timezone load failure is unverified, and slots sort", async () => {
+    const noZone = await run(
+      { timezone: null },
+      { businessTimezone: vi.fn(async () => { throw new Error("down"); }) }
+    );
+    expect(noZone.result.reason).toContain("timezone_unclear");
+
+    const sorted = await run(
+      {},
+      {
+        findSlots: vi.fn(async () => ({
+          ok: true,
+          data: {
+            slots: [
+              { startIso: "2026-12-24T19:00:00.000Z" },
+              { startIso: "2026-12-24T17:00:00.000Z" },
+              { startIso: "not-a-date" }
+            ]
+          }
+        })),
+        schedulingLink: vi.fn(async () => null)
+      }
+    );
+    expect(sorted.result.reply.indexOf("10:00 AM")).toBeLessThan(sorted.result.reply.indexOf("12:00 PM"));
+  });
+});
+
+describe("availability question branch coverage", () => {
+  it("generic booking links count and tenant link parsing ignores noise", async () => {
+    expect(replyNeedsAvailabilityQuestionCheck("Book: https://example.com/schedule", ASK)).toBe(false);
+    const tenantLink = "https://calendly.com/example/named";
+    const { result } = await run(
+      {
+        tenantInstructionText: [
+          "Website: https://example.com/about",
+          `Booking link: ${tenantLink}`,
+          `Again: ${tenantLink}`
+        ].join("\n")
+      },
+      {
+        findSlots: vi.fn(async () => ({ ok: false })),
+        schedulingLink: vi.fn(async () => { throw "down"; })
+      }
+    );
+    expect(result.reply).toContain(tenantLink);
+  });
+
+  it("default clock, native detail, and non-Error alert failure", async () => {
+    const future = await guardOutgoingTimeConfirmation(
+      {
+        businessId: BIZ,
+        reply: HANDOFF,
+        customerText: "Anything on January 1, 2099?",
+        timezone: "America/Phoenix",
+        customerPhone: PHONE
+      },
+      deps({
+        findSlots: vi.fn(async () => ({
+          ok: true,
+          data: { schedulingUrl: LINK, slots: [{ startIso: "2099-01-01T17:00:00.000Z" }] }
+        }))
+      }) as never
+    );
+    expect(future.availabilityQuestionOutcome).toBe("open");
+
+    const native = await run(
+      {},
+      {
+        findSlots: vi.fn(async () => ({ ok: false, detail: "calendar_not_connected" })),
+        nativeSlots: vi.fn(async () => ({ ok: false }))
+      }
+    );
+    expect(native.result.reason).toContain("native_unavailable");
+
+    const alert = await run(
+      {},
+      {
+        findSlots: vi.fn(async () => ({ ok: true, data: { slots: [] } })),
+        notifyAvailabilityQuestion: vi.fn(async () => { throw "down"; })
+      }
+    );
+    expect(alert.result.availabilityQuestionAlertSent).toBe(false);
+  });
+
+  it("default timezone and scheduling link dependencies fail unverified", async () => {
+    const result = await guardOutgoingTimeConfirmation(
+      {
+        businessId: BIZ,
+        reply: HANDOFF,
+        customerText: ASK,
+        now: NOW,
+        customerPhone: PHONE
+      },
+      {
+        findSlots: vi.fn(async () => ({ ok: false, detail: "lookup_failed" }))
+      } as never
+    );
+    expect(result.availabilityQuestionOutcome).toBe("unverified");
+  });
+
+  it("past weekend, Monday week, and Thanksgiving rollover", () => {
+    const monday = new Date("2026-12-28T12:00:00-07:00");
+    expect(parseAvailabilityQuestionWindow("Anything this weekend?", "America/Phoenix", monday)).toMatchObject({
+      status: "ok",
+      label: "this weekend"
+    });
+    expect(parseAvailabilityQuestionWindow("Anything this week?", "America/Phoenix", monday)).toMatchObject({
+      status: "ok",
+      label: "this week"
+    });
+    expect(parseAvailabilityQuestionWindow("Anything on Thanksgiving?", "America/Phoenix", NOW)).toMatchObject({
+      status: "ok",
+      label: "on Thanksgiving"
+    });
+  });
+});
+
+describe("availability question final branches", () => {
+  it("handoff with a known booking link does not trigger", () => {
+    expect(replyNeedsAvailabilityQuestionCheck(`James will follow up. Book here: ${LINK}`, ASK)).toBe(false);
+  });
+
+  it("before Thanksgiving in October stays in the same year", () => {
+    const october = new Date("2026-10-01T12:00:00-07:00");
+    expect(
+      parseAvailabilityQuestionWindow("Anything before Thanksgiving?", "America/Phoenix", october)
+    ).toMatchObject({ status: "ok", label: "before Thanksgiving" });
+  });
+});

@@ -34,7 +34,15 @@ const bodySchema = z.object({
   // Who the reply goes to. The box chat worker passes "owner" for
   // dashboard owner-chat jobs: owner chat never fires the "lead accepted
   // a time" alert, and a pasted staff schedule never runs the check.
-  audience: z.enum(["lead", "owner"]).nullish()
+  audience: z.enum(["lead", "owner"]).nullish(),
+  // Availability-question guard context from the SMS worker: the lead's
+  // per-booking reschedule link, tenant identity and soul text (no-auto-
+  // reply and link rules), the lead label for the one owner alert, and
+  // the inbound job arrival used to dedupe an alert already sent.
+  rescheduleUrl: z.string().trim().max(2048).nullish(),
+  tenantInstructionText: z.string().max(40_000).nullish(),
+  leadLabel: z.string().trim().max(200).nullish(),
+  alertSinceIso: z.string().trim().max(64).nullish()
 });
 
 export async function POST(request: Request): Promise<Response> {
@@ -51,7 +59,13 @@ export async function POST(request: Request): Promise<Response> {
       ...(body.customerPhone ? { customerPhone: body.customerPhone } : {}),
       ...(body.customerEmail ? { customerEmail: body.customerEmail } : {}),
       ...(body.currentTurnText ? { currentTurnText: body.currentTurnText } : {}),
-      ...(body.audience ? { audience: body.audience } : {})
+      ...(body.audience ? { audience: body.audience } : {}),
+      ...(body.rescheduleUrl ? { rescheduleUrl: body.rescheduleUrl } : {}),
+      ...(body.tenantInstructionText
+        ? { tenantInstructionText: body.tenantInstructionText }
+        : {}),
+      ...(body.leadLabel ? { leadLabel: body.leadLabel } : {}),
+      ...(body.alertSinceIso ? { alertSinceIso: body.alertSinceIso } : {})
     });
     return successResponse(result);
   } catch (err) {

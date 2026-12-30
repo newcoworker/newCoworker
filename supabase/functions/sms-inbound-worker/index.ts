@@ -107,10 +107,13 @@ import {
 import {
   applyAvailabilityEvidence,
   availabilityCustomerText,
+  customerTurnAsksAvailability,
   replyAssertsExistingBooking,
   replyMentionsBookingPage,
   replyNeedsAvailabilityCheck,
-  smsGuardCustomerPhone
+  replyNeedsAvailabilityQuestionCheck,
+  smsGuardCustomerPhone,
+  tenantInstructionsForbidAutoReply
 } from "../_shared/availability_confirmation.ts";
 import {
   lateJoinNeedsCalendarCheck,
@@ -530,6 +533,37 @@ function unverifiedSmsReply(
  * with no lead phone to check against (staff and owner-fallback turns)
  * skips the route entirely: there is no identity to look up.
  */
+type GuardedSmsReply = {
+  reply: string;
+  suppressReply?: boolean;
+  availabilityQuestionOutcome?: string;
+};
+
+function availabilityQuestionFallback(args: {
+  reply: string;
+  customerText: string;
+  rescheduleUrl?: string | null;
+  tenantInstructionText?: string | null;
+}): GuardedSmsReply | null {
+  if (!customerTurnAsksAvailability(args.customerText)) return null;
+  if (tenantInstructionsForbidAutoReply(args.tenantInstructionText ?? "")) {
+    return { reply: "", suppressReply: true, availabilityQuestionOutcome: "tenant_no_auto_reply" };
+  }
+  if (!replyNeedsAvailabilityQuestionCheck(args.reply, args.customerText)) return null;
+  const tenantUrl = (args.tenantInstructionText ?? "")
+    .match(/https:\/\/[^\s)]+/gi)
+    ?.map((url) => url.replace(/[.,;]+$/, ""))
+    .find((url) => /(?:calendly\.com|cal\.com|setmore\.com|acuityscheduling\.com|vagaro\.com|\/book\/|book|schedule|reschedul)/i.test(url));
+  const link = args.rescheduleUrl?.trim() || tenantUrl;
+  return {
+    reply: link
+      ? "I can't confirm availability from the calendar right now. " +
+        `Please use this booking link, which only shows times that are actually open: ${link}`
+      : "I can't confirm availability from the calendar right now, and I do not have a booking link to send here.",
+    availabilityQuestionOutcome: "unverified"
+  };
+}
+
 async function guardSmsReply(args: {
   businessId: string;
   reply: string;
@@ -539,22 +573,35 @@ async function guardSmsReply(args: {
   // booked even when the slot read cannot see it. Omitted on staff and
   // owner-fallback turns, where the sender is not the lead.
   customerPhone?: string;
-}): Promise<string> {
+  rescheduleUrl?: string | null;
+  tenantInstructionText?: string | null;
+  leadLabel?: string | null;
+  alertSinceIso?: string | null;
+}): Promise<GuardedSmsReply> {
   const mentionsBookingPage = replyMentionsBookingPage(args.reply);
+  const availabilityQuestion =
+    replyNeedsAvailabilityQuestionCheck(args.reply, args.customerText) ||
+    (customerTurnAsksAvailability(args.customerText) &&
+      tenantInstructionsForbidAutoReply(args.tenantInstructionText ?? ""));
   // An asserted booking time is not an availability affirmation, so
   // replyNeedsAvailabilityCheck stays silent on it (fix brief 1: the
   // voice path must not change). The SMS-only trigger lives here: an
   // asserted time still routes to the platform guard, where it is
   // verified against live bookings instead of slots.
   const needsRoute =
+    availabilityQuestion ||
     replyNeedsAvailabilityCheck(args.reply, args.customerText) ||
     replyAssertsExistingBooking(args.reply) ||
     lateJoinNeedsCalendarCheck({ customerText: args.customerText, reply: args.reply }) ||
     (mentionsBookingPage && Boolean(args.customerPhone?.trim()));
-  if (!needsRoute) return args.reply;
+  if (!needsRoute) return { reply: args.reply };
+  const fallback = (): GuardedSmsReply =>
+    availabilityQuestionFallback(args) ?? {
+      reply: unverifiedSmsReply(args.reply, args.customerText, args.timezone)
+    };
   const base = platformBaseUrl();
   const secret = Deno.env.get("INTERNAL_CRON_SECRET") ?? "";
-  if (!base || !secret) return unverifiedSmsReply(args.reply, args.customerText, args.timezone);
+  if (!base || !secret) return fallback();
   try {
     const res = await fetch(`${base}/api/internal/availability-confirmation`, {
       method: "POST",
@@ -567,24 +614,40 @@ async function guardSmsReply(args: {
         reply: args.reply,
         customerText: args.customerText,
         timezone: args.timezone,
-        ...(args.customerPhone ? { customerPhone: args.customerPhone } : {})
+        ...(args.customerPhone ? { customerPhone: args.customerPhone } : {}),
+        ...(args.rescheduleUrl ? { rescheduleUrl: args.rescheduleUrl } : {}),
+        ...(args.tenantInstructionText
+          ? { tenantInstructionText: args.tenantInstructionText.slice(0, 40000) }
+          : {}),
+        ...(args.leadLabel ? { leadLabel: args.leadLabel } : {}),
+        ...(args.alertSinceIso ? { alertSinceIso: args.alertSinceIso } : {})
       }),
       signal: AbortSignal.timeout(AVAILABILITY_GUARD_TIMEOUT_MS)
     });
     if (!res.ok) {
       console.error("availability confirmation answered", res.status);
       await res.body?.cancel();
-      return unverifiedSmsReply(args.reply, args.customerText, args.timezone);
+      return fallback();
     }
     const payload = (await res.json().catch(() => null)) as {
-      data?: { reply?: string };
+      data?: {
+        reply?: string;
+        suppressReply?: boolean;
+        availabilityQuestionOutcome?: string;
+      };
     } | null;
     const next = payload?.data?.reply;
-    if (typeof next !== "string") return unverifiedSmsReply(args.reply, args.customerText, args.timezone);
-    return next;
+    if (typeof next !== "string") return fallback();
+    return {
+      reply: next,
+      ...(payload?.data?.suppressReply ? { suppressReply: true } : {}),
+      ...(payload?.data?.availabilityQuestionOutcome
+        ? { availabilityQuestionOutcome: payload.data.availabilityQuestionOutcome }
+        : {})
+    };
   } catch (e) {
     console.error("availability confirmation unreachable", e);
-    return unverifiedSmsReply(args.reply, args.customerText, args.timezone);
+    return fallback();
   }
 }
 
@@ -606,6 +669,7 @@ async function customerTextForAvailability(
 ): Promise<string> {
   if (
     !replyNeedsAvailabilityCheck(reply, userText) &&
+    !replyNeedsAvailabilityQuestionCheck(reply, userText) &&
     !replyAssertsExistingBooking(reply) &&
     !lateJoinNeedsCalendarCheck({ customerText: userText, reply }) &&
     !replyMentionsBookingPage(reply)
@@ -3608,6 +3672,10 @@ serve(async (req: Request) => {
     // A knowledge document that forbids short booking links keeps calendly.com
     // raw on this reply. Staff turns and cached re-sends leave it false.
     let keepCalendlyRaw = false;
+    let availabilityRescheduleUrl: string | null = null;
+    let tenantInstructionText = "";
+    let availabilityLeadLabel: string | null = null;
+    let availabilityQuestionHandled = false;
     // Set only on customer turns: an automation just texted this contact and
     // no Rowboat thread exists yet, and/or the inbound is a reaction we let
     // through (see the block below).
@@ -3720,6 +3788,9 @@ serve(async (req: Request) => {
       const contactRow = memoryRow as { timezone?: unknown } | null;
       const contactTimezone =
         typeof contactRow?.timezone === "string" ? contactRow.timezone : null;
+      const displayName = (memoryRow as { display_name?: unknown } | null)?.display_name;
+      availabilityLeadLabel =
+        typeof displayName === "string" && displayName.trim() ? displayName.trim() : fromE164;
       knownZone = resolveSmsTurnTimezone({
         isStaff: false,
         contactTimezone,
@@ -3744,6 +3815,7 @@ serve(async (req: Request) => {
         // call below passes undefined and fails open (brief 3, fix 4).
         hasUpcomingBooking = hasUpcomingBookingFromStatus(booking.status) ?? null;
       }
+      availabilityRescheduleUrl = booking.rescheduleUrl;
       const bookingStatus = booking.line ? `Booking status: ${booking.line}` : null;
       // Knowledge document and soul win over a memory escalation line on
       // this turn, even before the next vault sync rewrites Rowboat's
@@ -3773,7 +3845,8 @@ serve(async (req: Request) => {
                   inboundText: userText
                 })
               : null;
-            keepCalendlyRaw = schedulingLinksStayRaw(`${identityMd}\n${soulMd}`);
+            tenantInstructionText = `${identityMd}\n${soulMd}`;
+            keepCalendlyRaw = schedulingLinksStayRaw(tenantInstructionText);
           }
         } catch (handlingErr) {
           console.error("direct handling line", handlingErr);
@@ -3815,6 +3888,7 @@ serve(async (req: Request) => {
             typeof businessConfigRow?.identity_md === "string" ? businessConfigRow.identity_md : "";
           const soulMd =
             typeof businessConfigRow?.soul_md === "string" ? businessConfigRow.soul_md : "";
+          if (!tenantInstructionText) tenantInstructionText = `${identityMd}\n${soulMd}`;
           const toRaw = telnyxMessagingPhoneString(payload, "to");
           const inboundNumber = toRaw ? normalizeE164(toRaw) : null;
           const contactRow = memoryRow as { tags?: unknown; lead_source?: unknown } | null;
@@ -4138,7 +4212,7 @@ serve(async (req: Request) => {
             continue;
           }
           if (operator.kind === "reply") {
-            const operatorReply = await guardSmsReply({
+            const operatorReply = (await guardSmsReply({
               businessId: job.business_id,
               reply: operator.reply,
               customerText: await customerTextForAvailability(
@@ -4150,7 +4224,7 @@ serve(async (req: Request) => {
                 userText
               ),
               timezone: knownZone
-            });
+            })).reply;
             // Cache BEFORE the send path can run (same contract as the Rowboat
           // branch below): a Telnyx-send retry must re-deliver the CACHED
           // reply, never re-invoke the operator turn, that turn may have
@@ -4585,7 +4659,7 @@ serve(async (req: Request) => {
         // own URL and a rewrite's booking page still gets shortened.
         // Prior texter lines cover a follow-up ("that link won't book")
         // that no longer repeats the clock from the earlier ask.
-        reply = await guardSmsReply({
+        const guardedReply = await guardSmsReply({
           businessId: job.business_id,
           reply,
           customerText: await customerTextForAvailability(
@@ -4600,8 +4674,70 @@ serve(async (req: Request) => {
           // Only a lead turn carries the lead's number: on a staff turn
           // or the owner fallback, fromE164 is the texter's own number,
           // and the guard must not look bookings up against it.
-          customerPhone: smsGuardCustomerPhone({ isStaff, ownerFallback, fromE164 })
+          customerPhone: smsGuardCustomerPhone({ isStaff, ownerFallback, fromE164 }),
+          rescheduleUrl: isStaff || ownerFallback ? null : availabilityRescheduleUrl,
+          tenantInstructionText: isStaff || ownerFallback ? null : tenantInstructionText,
+          leadLabel: isStaff || ownerFallback ? null : availabilityLeadLabel,
+          alertSinceIso: job.created_at
         });
+        reply = guardedReply.reply;
+        availabilityQuestionHandled = Boolean(guardedReply.availabilityQuestionOutcome);
+        if (guardedReply.suppressReply && !isStaff && !ownerFallback) {
+          const suppressedConvId = await persistSmsRowboatContinuation({
+            supabase,
+            businessId: job.business_id,
+            customerE164: fromE164,
+            keepExistingThread: turnPlan.stateless,
+            parsed,
+            existingConversationId: existingConv,
+            existingState: thread?.rowboat_state ?? null,
+            brand: conversationBrand
+          });
+          await supabase.rpc("complete_sms_inbound_job", {
+            p_job_id: job.id,
+            p_status: "done",
+            p_telnyx_outbound_message_id: null,
+            p_rowboat_conversation_id: suppressedConvId ?? null,
+            p_last_error: "tenant_no_auto_reply_availability_question"
+          });
+          await clearJobReplyCache(supabase, job.id);
+          const { error: suppressedStampErr } = await supabase
+            .from("sms_inbound_jobs")
+            .update({ customer_e164: fromE164 })
+            .eq("id", job.id)
+            .is("customer_e164", null);
+          if (suppressedStampErr) {
+            console.error("tenant no-auto-reply customer_e164 stamp", suppressedStampErr);
+          }
+          const { error: suppressedMemErr } = await supabase.rpc("record_customer_interaction", {
+            p_business_id: job.business_id,
+            p_customer_e164: fromE164,
+            p_channel: "sms",
+            p_display_name: null
+          });
+          if (suppressedMemErr) {
+            console.error("record_customer_interaction (tenant no-auto-reply sms)", suppressedMemErr);
+          }
+          await telemetryRecord(supabase, "sms_inbound_no_reply", {
+            job_id: job.id,
+            business_id: job.business_id,
+            reason: "tenant_no_auto_reply_availability_question"
+          });
+          await systemLog(supabase, {
+            businessId: job.business_id,
+            source: "sms_worker",
+            level: "info",
+            event: "sms_inbound_no_reply",
+            message: `No reply sent to ${fromE164}: tenant instructions forbid automatic replies`,
+            payload: {
+              job_id: job.id,
+              reason: "tenant_no_auto_reply_availability_question",
+              preview: userText.slice(0, 120)
+            }
+          });
+          processed += 1;
+          continue;
+        }
         // Tracked short links, AI-reply surface: rewrite long URLs in the
         // customer-facing reply to /s/<code> redirects BEFORE the reply is
         // cached, the cache is what a Telnyx retry re-delivers, so the
@@ -4715,7 +4851,8 @@ serve(async (req: Request) => {
           // "speak to a representative" turns all came back handoff:false,
           // the model judged its schedule-a-call offer to have handled the
           // request, and the escalation never fired).
-          const escalate = shouldEscalateToHuman(split.reasoning);
+          const escalate =
+            shouldEscalateToHuman(split.reasoning) && !availabilityQuestionHandled;
           const { error: reasoningErr } = await supabase.from("ai_reply_reasoning").insert({
             business_id: job.business_id,
             contact_e164: fromE164,

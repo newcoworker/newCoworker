@@ -860,6 +860,421 @@ function formatList(slots: SlotInstant[], timeZone: string): string {
   return `${labels.slice(0, -1).join(", ")}, and ${labels[labels.length - 1]}`;
 }
 
+
+export type AvailabilityQuestionWindow =
+  | {
+      status: "ok";
+      earliestMs: number;
+      latestMs: number;
+      label: string;
+      timezone: string;
+    }
+  | {
+      status: "unverified";
+      detail: "timezone_unclear" | "window_unclear" | "window_past";
+      label: string;
+      timezone: string | null;
+    };
+
+const AVAILABILITY_TEMPORAL_RE =
+  /\b(?:today|tonight|tomorrow|this\s+(?:morning|afternoon|evening|week|weekend)|next\s+(?:week|weekend|monday|tuesday|wednesday|thursday|friday|saturday|sunday)|monday|tuesday|wednesday|thursday|friday|saturday|sunday|before|after|by|on|christmas|new\s+year|thanksgiving|halloween|morning|afternoon|evening)\b|\b\d{1,2}\/\d{1,2}(?:\/\d{2,4})?\b|\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+\d{1,2}(?:st|nd|rd|th)?\b/i;
+
+function availabilityQuestionText(customerText: string): string {
+  return currentCustomerTurn(customerText)
+    .replace(/[\u2018\u2019\u02BC]/g, "'")
+    .trim();
+}
+
+/**
+ * True when the current lead turn asks whether a booking time is open.
+ * Product stock and a bare "are you available to talk" with no booking
+ * context are not calendar questions. A named person, a schedule word, or
+ * a time window supplies that context.
+ */
+export function customerTurnAsksAvailability(customerText: string): boolean {
+  const text = availabilityQuestionText(customerText);
+  const lower = text.toLowerCase();
+  if (!lower) return false;
+  if (/\b(?:in stock|available to (?:buy|purchase|order)|availability of (?:the|this|that) (?:product|item))\b/.test(lower)) {
+    return false;
+  }
+  const temporal = AVAILABILITY_TEMPORAL_RE.test(lower) || hasClock(text);
+  const bookingContext =
+    temporal ||
+    /\b(?:calendar|schedule|appointment|booking|book|slot|opening|call|meeting|session|visit)\b/.test(lower) ||
+    /\bwhen\s+(?:are|is)\b[^.?!]{0,60}\b(?:open|available|free)\b/.test(lower);
+  const explicit =
+    /\b(?:availability|available|openings?|open\s+(?:times?|slots?|days?)|free\s+(?:times?|slots?|days?))\b/.test(lower) ||
+    /\banything\s+(?:open|available)\b/.test(lower) ||
+    /\bany\s+(?:openings?|slots?|times?|availability)\b/.test(lower) ||
+    /\bwhat\s+(?:times?|days?)\b[^.?!]{0,60}\b(?:open|available|free)\b/.test(lower) ||
+    /\bwhen\s+(?:are|is)\b[^.?!]{0,60}\b(?:open|available|free)\b/.test(lower) ||
+    /\b(?:earliest|next)\s+(?:opening|available|slot|appointment)\b/.test(lower);
+  if (explicit && bookingContext) return true;
+  const anything = /\banything\b/.test(lower);
+  if (anything && temporal) return true;
+  const bookAsk =
+    /\b(?:can|could|may)\s+i\s+(?:book|schedule|get in|come in)\b/.test(lower) ||
+    /\b(?:looking|hoping|need|want|trying)\b[^.?!]{0,60}\b(?:book|schedule|appointment|opening|slot)\b/.test(lower);
+  return bookAsk && temporal;
+}
+
+const AVAILABILITY_HANDOFF_RE =
+  /\b(?:will|we'll|i'll|he'll|she'll|they'll)\s+(?:follow up|get back|reach out|be in touch|let you know|check|ask|find out|contact you|call you back|text you back)\b|\b(?:follow up|reach out|get back to you|be in touch)\b|\blet me\s+(?:check|ask|find out|look)\b|\bsomeone\b[^.?!]{0,50}\b(?:will|can)\s+(?:follow up|reach out|contact|call|text|check)\b|\b(?:team|owner)\b[^.?!]{0,50}\b(?:will|can)\s+(?:follow up|reach out|contact|call|text|check)\b/i;
+
+function replyHasBookingLink(reply: string): boolean {
+  if (replyMentionsBookingPage(reply)) return true;
+  const urls = [...reply.matchAll(/https?:\/\/[^\s)]+/gi)].map((match) => match[0]);
+  return urls.some((url) => /(?:book|schedule|calendar|appointment|reschedul)/i.test(url));
+}
+
+/**
+ * The deterministic send-time trigger for an availability question: the
+ * lead asked for open times and the model would hand the question off or
+ * promise a follow-up without sending a booking link. The calendar must
+ * be read for the asked window before that reply can go out.
+ */
+export function replyNeedsAvailabilityQuestionCheck(
+  reply: string,
+  customerText: string
+): boolean {
+  return (
+    customerTurnAsksAvailability(customerText) &&
+    AVAILABILITY_HANDOFF_RE.test(reply) &&
+    !replyHasBookingLink(reply)
+  );
+}
+
+
+/**
+ * True only for an explicit tenant rule that inbound customer texts get
+ * no AI or automatic reply, or that the owner answers them personally.
+ * Topic-specific bans ("do not reply to spam") do not match.
+ */
+export function tenantInstructionsForbidAutoReply(text: string): boolean {
+  const lower = text.replace(/[\u2018\u2019\u02BC]/g, "'").toLowerCase();
+  return (
+    /\b(?:inbound|customer|lead|client)\s+(?:texts?|messages?|sms)\b[^.\n]{0,80}\b(?:no|never|not)\b[^.\n]{0,40}\b(?:ai|automatic|auto)?\s*(?:reply|replies|response|responses)\b/.test(lower) ||
+    /\b(?:no|never|do not|don't|must not|should not)\b[^.\n]{0,50}\b(?:ai|automatic|auto)?\s*(?:reply|replies|respond|response)\b[^.\n]{0,60}\b(?:inbound|customer|lead|client)\s+(?:texts?|messages?|sms)\b/.test(lower) ||
+    /\b(?:do not|don't|never|must not|should not)\s+(?:auto-?reply|automatically reply|reply automatically)\b/.test(lower) ||
+    /\bonly\s+(?:the\s+)?(?:owner|[a-z]+)\s+(?:answers|replies to|responds to)\s+(?:inbound\s+)?(?:texts?|messages?|sms)\b/.test(lower) ||
+    /\b(?:owner|[a-z]+)\s+answers\s+(?:inbound\s+)?(?:texts?|messages?|sms)\s+(?:himself|herself|themselves|personally)\b/.test(lower)
+  );
+}
+
+const MONTHS: Record<string, number> = {
+  jan: 1,
+  january: 1,
+  feb: 2,
+  february: 2,
+  mar: 3,
+  march: 3,
+  apr: 4,
+  april: 4,
+  may: 5,
+  jun: 6,
+  june: 6,
+  jul: 7,
+  july: 7,
+  aug: 8,
+  august: 8,
+  sep: 9,
+  sept: 9,
+  september: 9,
+  oct: 10,
+  october: 10,
+  nov: 11,
+  november: 11,
+  dec: 12,
+  december: 12
+};
+
+function dayStartMs(ymd: Ymd, timeZone: string): number {
+  return (zonedWallToUtc(ymd.y, ymd.m, ymd.d, 0, 0, timeZone) as Date).getTime();
+}
+
+function dayAtMs(ymd: Ymd, hour: number, timeZone: string): number {
+  return (zonedWallToUtc(ymd.y, ymd.m, ymd.d, hour, 0, timeZone) as Date).getTime();
+}
+
+function nextAnnualYmd(month: number, day: number, base: Ymd, relation: string): Ymd {
+  let ymd = { y: base.y, m: month, d: day };
+  const baseMs = Date.UTC(base.y, base.m - 1, base.d);
+  const dateMs = Date.UTC(ymd.y, ymd.m - 1, ymd.d);
+  if (relation === "before" ? dateMs <= baseMs : dateMs < baseMs) {
+    ymd = { y: base.y + 1, m: month, d: day };
+  }
+  return ymd;
+}
+
+function holidayYmd(lower: string, base: Ymd, relation: string): { ymd: Ymd; name: string } | null {
+  const named: Array<{ re: RegExp; month: number; day: number; name: string }> = [
+    { re: /\bchristmas eve\b/, month: 12, day: 24, name: "Christmas Eve" },
+    { re: /\bchristmas\b/, month: 12, day: 25, name: "Christmas" },
+    { re: /\bnew year'?s eve\b/, month: 12, day: 31, name: "New Year's Eve" },
+    { re: /\bnew year(?:'?s day)?\b/, month: 1, day: 1, name: "New Year's Day" },
+    { re: /\bhalloween\b/, month: 10, day: 31, name: "Halloween" },
+    { re: /\bindependence day\b|\bjuly fourth\b/, month: 7, day: 4, name: "Independence Day" },
+    { re: /\bvalentine'?s day\b/, month: 2, day: 14, name: "Valentine's Day" }
+  ];
+  for (const holiday of named) {
+    if (holiday.re.test(lower)) {
+      return {
+        ymd: nextAnnualYmd(holiday.month, holiday.day, base, relation),
+        name: holiday.name
+      };
+    }
+  }
+  if (/\bthanksgiving\b/.test(lower)) {
+    const thanksgiving = (year: number): Ymd => {
+      const first = new Date(Date.UTC(year, 10, 1));
+      const offset = (4 - first.getUTCDay() + 7) % 7;
+      return { y: year, m: 11, d: 1 + offset + 21 };
+    };
+    let ymd = thanksgiving(base.y);
+    const baseMs = Date.UTC(base.y, base.m - 1, base.d);
+    const dateMs = Date.UTC(ymd.y, ymd.m - 1, ymd.d);
+    if (relation === "before" ? dateMs <= baseMs : dateMs < baseMs) {
+      ymd = thanksgiving(base.y + 1);
+    }
+    return { ymd, name: "Thanksgiving" };
+  }
+  return null;
+}
+
+function explicitDateYmd(
+  lower: string,
+  base: Ymd,
+  relation: string
+): { ymd: Ymd; name: string } | null {
+  const monthDay = lower.match(
+    /\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s+(\d{4}))?\b/
+  );
+  const slash = lower.match(/\b(\d{1,2})\/(\d{1,2})(?:\/(\d{2,4}))?\b/);
+  const month = monthDay ? MONTHS[monthDay[1]] : slash ? Number(slash[1]) : 0;
+  const day = monthDay ? Number(monthDay[2]) : slash ? Number(slash[2]) : 0;
+  const rawYear = monthDay?.[3] ?? slash?.[3];
+  if (!month || day < 1 || day > 31) return null;
+  const probe = new Date(Date.UTC(2024, month - 1, day));
+  if (probe.getUTCMonth() !== month - 1 || probe.getUTCDate() !== day) return null;
+  let year = rawYear ? Number(rawYear) : base.y;
+  if (year < 100) year += 2000;
+  let ymd = { y: year, m: month, d: day };
+  if (!rawYear) ymd = nextAnnualYmd(month, day, base, relation);
+  const name = new Intl.DateTimeFormat("en-US", {
+    timeZone: "UTC",
+    month: "long",
+    day: "numeric"
+  }).format(new Date(Date.UTC(ymd.y, ymd.m - 1, ymd.d)));
+  return { ymd, name };
+}
+
+function relationBefore(lower: string, index: number): string {
+  const before = lower.slice(Math.max(0, index - 24), index);
+  if (/\bbefore\s*$/.test(before) || /\bbefore\s+(?:the\s+)?$/.test(before)) return "before";
+  if (/\bafter\s*$/.test(before) || /\bafter\s+(?:the\s+)?$/.test(before)) return "after";
+  if (/\bby\s*$/.test(before)) return "by";
+  return "on";
+}
+
+function dateWindow(
+  ymd: Ymd,
+  name: string,
+  relation: string,
+  now: Date,
+  timeZone: string
+): AvailabilityQuestionWindow {
+  const start = dayStartMs(ymd, timeZone);
+  const end = dayStartMs(addDays(ymd, 1), timeZone);
+  const label =
+    relation === "before"
+      ? `before ${name}`
+      : relation === "after"
+        ? `after ${name}`
+        : relation === "by"
+          ? `by ${name}`
+          : `on ${name}`;
+  const earliestMs = relation === "after" ? end : now.getTime();
+  const latestMs = relation === "before" ? start : relation === "after" ? end + 7 * 86400000 : end;
+  if (latestMs <= now.getTime()) {
+    return { status: "unverified", detail: "window_past", label, timezone: timeZone };
+  }
+  return {
+    status: "ok",
+    earliestMs: Math.max(earliestMs, now.getTime()),
+    latestMs,
+    label,
+    timezone: timeZone
+  };
+}
+
+function segmentWindow(
+  ymd: Ymd,
+  dayLabel: string,
+  segment: string | null,
+  now: Date,
+  timeZone: string
+): AvailabilityQuestionWindow {
+  const bounds: Record<string, [number, number]> = {
+    morning: [5, 12],
+    afternoon: [12, 17],
+    evening: [17, 24],
+    tonight: [17, 24]
+  };
+  const [startHour, endHour] = segment ? bounds[segment] : [0, 24];
+  const earliestMs = Math.max(dayAtMs(ymd, startHour, timeZone), now.getTime());
+  const latestMs =
+    endHour === 24 ? dayStartMs(addDays(ymd, 1), timeZone) : dayAtMs(ymd, endHour, timeZone);
+  const label = segment ? `${dayLabel} ${segment}` : dayLabel;
+  if (latestMs <= now.getTime()) {
+    return { status: "unverified", detail: "window_past", label, timezone: timeZone };
+  }
+  return { status: "ok", earliestMs, latestMs, label, timezone: timeZone };
+}
+
+/**
+ * The exact window an availability question asks about. A named zone in
+ * the text wins, then the caller supplied business or contact zone. With
+ * no usable zone the result is unverified, never "nothing is open": a
+ * day boundary cannot be placed honestly without one.
+ */
+export function parseAvailabilityQuestionWindow(
+  customerText: string,
+  businessTimezone: string | null,
+  now: Date
+): AvailabilityQuestionWindow {
+  const text = availabilityQuestionText(customerText);
+  const lower = text.toLowerCase();
+  const explicitZone = zoneHits(text)[0]?.tz ?? null;
+  const timeZone =
+    explicitZone ??
+    (businessTimezone && isValidTimeZone(businessTimezone) ? businessTimezone : null);
+  if (!timeZone) {
+    return {
+      status: "unverified",
+      detail: "timezone_unclear",
+      label: "the window you asked about",
+      timezone: null
+    };
+  }
+  if (/\bbefore\s+(?:then|that)\b|\bearlier\s+than\s+that\b/.test(lower)) {
+    return {
+      status: "unverified",
+      detail: "window_unclear",
+      label: "the window you asked about",
+      timezone: timeZone
+    };
+  }
+  const base = zonedYmd(now, timeZone);
+  const today = { y: base.y, m: base.m, d: base.d };
+  const segmentMatch = lower.match(/\b(morning|afternoon|evening|tonight)\b/);
+  const segment = segmentMatch?.[1] ?? null;
+
+  const holidayProbe = holidayYmd(lower, today, "on");
+  if (holidayProbe) {
+    const index = lower.search(/\b(?:christmas|new year|thanksgiving|halloween|independence day|july fourth|valentine)/);
+    const relation = relationBefore(lower, Math.max(0, index));
+    const holiday = holidayYmd(lower, today, relation) as { ymd: Ymd; name: string };
+    return dateWindow(holiday.ymd, holiday.name, relation, now, timeZone);
+  }
+  const dateProbe = explicitDateYmd(lower, today, "on");
+  if (dateProbe) {
+    const match = lower.match(
+      /\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+\d{1,2}|\b\d{1,2}\/\d{1,2}/
+    );
+    const relation = relationBefore(lower, (match as RegExpMatchArray).index as number);
+    const date = explicitDateYmd(lower, today, relation) as { ymd: Ymd; name: string };
+    if (segment && relation === "on") {
+      return segmentWindow(date.ymd, `on ${date.name}`, segment, now, timeZone);
+    }
+    return dateWindow(date.ymd, date.name, relation, now, timeZone);
+  }
+
+  const parsedClock = parseRequestedInstants(text, timeZone, now);
+  if (parsedClock.ambiguous) {
+    return {
+      status: "unverified",
+      detail: "window_unclear",
+      label: "the window you asked about",
+      timezone: timeZone
+    };
+  }
+  if (parsedClock.instants.length > 0) {
+    const earliestMs = Math.min(...parsedClock.instants);
+    const latestMs = Math.max(...parsedClock.instants) + 30 * 60000;
+    const label = formatSlot(new Date(earliestMs).toISOString(), timeZone);
+    if (latestMs <= now.getTime()) {
+      return { status: "unverified", detail: "window_past", label, timezone: timeZone };
+    }
+    return {
+      status: "ok",
+      earliestMs: Math.max(earliestMs, now.getTime()),
+      latestMs,
+      label,
+      timezone: timeZone
+    };
+  }
+
+  if (/\bday after tomorrow\b/.test(lower)) {
+    return segmentWindow(addDays(today, 2), "the day after tomorrow", segment, now, timeZone);
+  }
+  if (/\btomorrow\b/.test(lower)) {
+    return segmentWindow(addDays(today, 1), "tomorrow", segment, now, timeZone);
+  }
+  if (/\btoday\b|\btonight\b/.test(lower)) {
+    return segmentWindow(today, "today", segment, now, timeZone);
+  }
+  const weekend = lower.match(/\b(this|next)\s+weekend\b|\bweekend\b/);
+  if (weekend) {
+    let saturdayOffset = (6 - base.weekday + 7) % 7;
+    if (base.weekday === 0) saturdayOffset = -1;
+    if (weekend[1] === "next") saturdayOffset += 7;
+    const saturday = addDays(today, saturdayOffset);
+    const monday = addDays(saturday, 2);
+    const latestMs = dayStartMs(monday, timeZone);
+    const label = weekend[1] === "next" ? "next weekend" : "this weekend";
+    return {
+      status: "ok",
+      earliestMs: Math.max(dayStartMs(saturday, timeZone), now.getTime()),
+      latestMs,
+      label,
+      timezone: timeZone
+    };
+  }
+  const week = lower.match(/\b(this|next)\s+week\b/);
+  if (week) {
+    const mondayOffset = (1 - base.weekday + 7) % 7;
+    const thisMonday = addDays(today, base.weekday === 0 ? -6 : mondayOffset === 0 ? 0 : mondayOffset - 7);
+    const startYmd = week[1] === "next" ? addDays(thisMonday, 7) : today;
+    const endYmd = addDays(thisMonday, week[1] === "next" ? 14 : 7);
+    return {
+      status: "ok",
+      earliestMs: Math.max(dayStartMs(startYmd, timeZone), now.getTime()),
+      latestMs: dayStartMs(endYmd, timeZone),
+      label: week[1] === "next" ? "next week" : "this week",
+      timezone: timeZone
+    };
+  }
+  for (let i = 0; i < WEEKDAYS.length; i += 1) {
+    const match = lower.match(new RegExp(`\\b(next\\s+)?${WEEKDAYS[i]}\\b`));
+    if (!match) continue;
+    let offset = (i - base.weekday + 7) % 7;
+    if (match[1] && offset === 0) offset = 7;
+    const name = WEEKDAYS[i][0].toUpperCase() + WEEKDAYS[i].slice(1);
+    return segmentWindow(addDays(today, offset), `on ${name}`, segment, now, timeZone);
+  }
+  if (segment) {
+    return segmentWindow(today, "today", segment, now, timeZone);
+  }
+  return {
+    status: "ok",
+    earliestMs: now.getTime(),
+    latestMs: now.getTime() + 7 * 86400000,
+    label: "in the next 7 days",
+    timezone: timeZone
+  };
+}
+
 /** True when the reply includes a booking page, including a short link. */
 export function replyMentionsBookingPage(reply: string): boolean {
   BOOKING_URL_RE.lastIndex = 0;
