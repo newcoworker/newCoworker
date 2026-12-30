@@ -1049,11 +1049,15 @@ export function customerTurnAsksAvailability(customerText: string): boolean {
   // A standalone business-time ask needs no separate window: "any
   // availability?", "what is your availability?", "are you
   // available?", "any openings/slots/appointments?" (lupe review,
-  // PR #2590). A greeting before it adds nothing, and "are you
-  // available to talk?" stays a non-ask because the bare form must
-  // end the clause.
+  // PR #2590). It counts only when nothing follows except
+  // punctuation, or the tail is a real time or booking context.
+  // A product, stock, size, color, or other object tail is not a
+  // calendar ask, and "next available" counts only alone or beside
+  // an appointment, slot, time, opening, day, or date. A greeting
+  // before it adds nothing, and "are you available to talk?" stays
+  // a non-ask because the bare form must end the clause.
   const standaloneAvailabilityAsk =
-    /\bany\s+availability\b|\bwhat(?:'s|\s+is)\s+(?:your|the)\s+availability\b|\bdo\s+you\s+have\s+(?:any\s+)?availability\b|\bare\s+you\s+available\s*(?=[?.!]|$)|\bwhen\s+(?:are|is)\b[^.?!]{0,60}\bavailable\b|\bnext\s+available\b/.test(
+    /\b(?:any\s+availability|what(?:'s|\s+is)\s+(?:your|the)\s+availability|do\s+you\s+have\s+(?:any\s+)?availability|when\s+(?:are\s+you|is\s+(?!the\b|this\b|that\b|it\b|a\b|an\b)[a-z]+)\b[^.?!]{0,60}\bavailable)(?=\s*(?:[?.!,;:]|$)|\s+(?:(?:on|in|for|before|after|by|at)\s+)?(?:an?\s+|the\s+)?(?:today|tonight|tomorrow|this|next|week|weekend|monday|tuesday|wednesday|thursday|friday|saturday|sunday|morning|afternoon|evening|noon|midnight|christmas|new\s+year|thanksgiving|halloween|independence\s+day|july\s+fourth|valentine|appointments?|openings?|slots?|calendar|schedule|times?|days?|dates?|jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?|\d{1,2}(?::[0-5]\d|\s?(?:a\.m\.|p\.m\.|am|pm))|\d{1,2}\/\d{1,2})\b)|\bare\s+you\s+available\s*(?=[?.!]|$)|\bnext\s+available(?:\s+(?:appointments?|slots?|times?|openings?|days?|dates?|today|tonight|tomorrow|monday|tuesday|wednesday|thursday|friday|saturday|sunday|jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?|\d{1,2}(?::[0-5]\d|\s?(?:a\.m\.|p\.m\.|am|pm))|\d{1,2}\/\d{1,2}))?(?=\s*(?:[?.!,;:]|$))/.test(
       lower
     );
   const standaloneBookingAsk =
@@ -1070,14 +1074,14 @@ export function customerTurnAsksAvailability(customerText: string): boolean {
     ) ||
     /\b(?:open|free)\s+(?:times?|slots?|days?)\b/.test(lower) ||
     /\bwhat\s+(?:times?|days?)\b[^.?!]{0,60}\b(?:open|available|free)\b/.test(lower) ||
-    /\bwhen\s+(?:are|is)\b[^.?!]{0,60}\b(?:open|available|free)\b/.test(lower);
+    /\bwhen\s+(?:are\s+you|is\s+(?!the\b|this\b|that\b|it\b|a\b|an\b)[a-z]+)\b[^.?!]{0,60}\b(?:open|available|free)\b/.test(lower);
   const explicitAvailability = /\b(?:availability|available)\b/.test(lower);
   const explicitBooking =
     /\b(?:openings?|open\s+(?:times?|slots?|days?)|free\s+(?:times?|slots?|days?))\b/.test(lower) ||
     /\banything\s+open\b/.test(lower) ||
     /\bany\s+(?:openings?|slots?|times?|appointments?)\b/.test(lower) ||
     /\bwhat\s+(?:times?|days?)\b[^.?!]{0,60}\b(?:open|available|free)\b/.test(lower) ||
-    /\bwhen\s+(?:are|is)\b[^.?!]{0,60}\b(?:open|free)\b/.test(lower) ||
+    /\bwhen\s+(?:are\s+you|is\s+(?!the\b|this\b|that\b|it\b|a\b|an\b)[a-z]+)\b[^.?!]{0,60}\b(?:open|free)\b/.test(lower) ||
     /\b(?:earliest|next)\s+(?:opening|slot|appointment)\b/.test(lower);
   if (((explicitAvailability && !nonTimeAvailabilityObject) || explicitBooking) && bookingContext) {
     return true;
@@ -1637,6 +1641,21 @@ export function parseAvailabilityQuestionWindow(
     const index = lower.search(/\b(?:christmas|new year|thanksgiving|halloween|independence day|july fourth|valentine)/);
     const relation = relationBefore(lower, Math.max(0, index));
     const holiday = holidayYmd(lower, today, relation) as { ymd: Ymd; name: string };
+    if (segment && relation !== "on") {
+      return {
+        status: "unverified",
+        detail: "window_unclear",
+        label: "the window you asked about",
+        timezone: timeZone
+      };
+    }
+    if (segment) {
+      return applyClockBound(
+        segmentWindow(holiday.ymd, holiday.name, segment, now, timeZone),
+        bound,
+        timeZone
+      );
+    }
     return applyClockBound(
       dateWindow(holiday.ymd, holiday.name, relation, now, timeZone),
       bound,
@@ -1707,6 +1726,14 @@ export function parseAvailabilityQuestionWindow(
     );
   }
   const weekend = lower.match(/\b(this|next)\s+weekend\b|\bweekend\b/);
+  if (weekend && segment) {
+    return {
+      status: "unverified",
+      detail: "window_unclear",
+      label: "the window you asked about",
+      timezone: timeZone
+    };
+  }
   if (weekend) {
     let saturdayOffset = (6 - base.weekday + 7) % 7;
     if (base.weekday === 0) saturdayOffset = -1;
@@ -1728,6 +1755,14 @@ export function parseAvailabilityQuestionWindow(
     );
   }
   const week = lower.match(/\b(this|next)\s+week\b/);
+  if (week && segment) {
+    return {
+      status: "unverified",
+      detail: "window_unclear",
+      label: "the window you asked about",
+      timezone: timeZone
+    };
+  }
   if (week) {
     const mondayOffset = (1 - base.weekday + 7) % 7;
     const thisMonday = addDays(today, base.weekday === 0 ? -6 : mondayOffset === 0 ? 0 : mondayOffset - 7);

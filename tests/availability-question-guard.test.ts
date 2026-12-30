@@ -1547,3 +1547,58 @@ describe("PR #2590 round 9: standalone availability and non-time objects", () =>
     }
   });
 });
+
+describe("PR #2590 round 10: narrow standalone asks and segment windows", () => {
+  it("counts standalone availability only with no tail or a real time or booking tail", () => {
+    for (const text of [
+      "Any availability?",
+      "Any availability tomorrow?",
+      "What's your availability Friday?",
+      "Do you have availability for an appointment?",
+      "Next available?",
+      "Next available appointment?",
+      "Next available slot?",
+      "Next available time?",
+      "Next available opening?",
+      "Next available day?",
+      "Next available date?"
+    ]) {
+      expect(customerTurnAsksAvailability(text), text).toBe(true);
+    }
+  });
+
+  it("does not count product, stock, size, color, or object tails", () => {
+    for (const text of [
+      "Any availability in blue?",
+      "Any availability for the blue shirt?",
+      "Any availability on Amazon?",
+      "What's your availability for the product?",
+      "Do you have availability in size 10?",
+      "Do you have availability in stock?",
+      "Next available size?",
+      "Next available color?",
+      "Next available product?",
+      "Next available shirt?",
+      "When is the shirt available?"
+    ]) {
+      expect(customerTurnAsksAvailability(text), text).toBe(false);
+      expect(replyNeedsAvailabilityQuestionCheck(HANDOFF, text), text).toBe(false);
+    }
+  });
+
+  it("applies a holiday segment and leaves broader segment windows unverified", () => {
+    expect(
+      parseAvailabilityQuestionWindow("Any availability Christmas morning?", "America/Phoenix", NOW)
+    ).toMatchObject({ status: "ok", label: "Christmas morning" });
+    for (const text of [
+      "Any availability this weekend morning?",
+      "Any availability next week morning?",
+      "Any availability before Christmas morning?"
+    ]) {
+      expect(parseAvailabilityQuestionWindow(text, "America/Phoenix", NOW), text).toMatchObject({
+        status: "unverified",
+        detail: "window_unclear"
+      });
+    }
+  });
+});
