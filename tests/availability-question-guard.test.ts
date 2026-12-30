@@ -715,6 +715,28 @@ describe("PR #2590 review fixes", () => {
     expect(
       parseAvailabilityQuestionWindow("Anything this week after 3?", "America/Phoenix", NOW)
     ).toMatchObject({ status: "unverified", detail: "window_unclear" });
+    // A bare clock bound followed by a temporal word is still
+    // ambiguous: it must never be dropped, widening the window to
+    // the whole day or week (Bugbot, PR #2590).
+    for (const text of [
+      "Anything after 3 tomorrow?",
+      "Anything after 3 this week?",
+      "Anything tomorrow after 3 o'clock?",
+      "Anything before 3 tomorrow?",
+      "Anything after 3:30 tomorrow?",
+      "Anything after 3 on Friday?",
+      "Anything after 3 Friday?",
+      "Anything after 3 next week?",
+      "Anything after 3 in the afternoon?",
+      "Anything after 3 at night?",
+      "Anything after 3 December 29?",
+      "Anything after 3 12/29?"
+    ]) {
+      expect(parseAvailabilityQuestionWindow(text, "America/Phoenix", NOW), text).toMatchObject({
+        status: "unverified",
+        detail: "window_unclear"
+      });
+    }
     expect(
       parseAvailabilityQuestionWindow("Anything tomorrow morning after 5pm?", "America/Phoenix", NOW)
     ).toMatchObject({ status: "unverified", detail: "window_unclear" });
@@ -799,6 +821,37 @@ describe("PR #2590 review fixes", () => {
     ).toBe(true);
     expect(availabilityQuestionRequestsMove("Can I move my appointment?")).toBe(true);
     expect(availabilityQuestionRequestsMove("Anything available tomorrow?")).toBe(false);
+    // The shared matcher covers the guard's move wording, so the SMS
+    // fallback picks the reschedule link for the same asks (Bugbot,
+    // PR #2590).
+    for (const text of [
+      "I can't make my appointment, anything open tomorrow?",
+      "I cannot make the appointment, anything open tomorrow?",
+      "Can we push my appointment? Anything open tomorrow?",
+      "Can we push it? Anything open tomorrow?",
+      "Can we bump my appointment? Anything open tomorrow?",
+      "I need a different time, anything open tomorrow?",
+      "Something came up, anything open tomorrow?",
+      "I need to cancel my appointment, anything open tomorrow?",
+      "I can't do Friday, anything open tomorrow?"
+    ]) {
+      expect(availabilityQuestionRequestsMove(text), text).toBe(true);
+    }
+    for (const text of [
+      "I can't make the payment for my appointment, anything open tomorrow?",
+      "I can't make it work, anything open tomorrow?",
+      "I need to cancel my subscription, anything open tomorrow?"
+    ]) {
+      expect(availabilityQuestionRequestsMove(text), text).toBe(false);
+    }
+    for (const customerText of [
+      "I can't make my appointment, anything available before Christmas?",
+      "Can we push my appointment? Anything available before Christmas?"
+    ]) {
+      const moveAsk = await run({ customerText, rescheduleUrl: RESCHEDULE });
+      expect(moveAsk.result.reply, customerText).toContain(RESCHEDULE);
+      expect(moveAsk.result.reply, customerText).not.toContain(LINK);
+    }
 
     const newBooking = await run({
       customerText:

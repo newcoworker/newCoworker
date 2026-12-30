@@ -904,13 +904,12 @@ async function resolveAvailabilityQuestionLink(
   providerPageUrl: string | undefined,
   deps?: AvailabilityGuardDeps
 ): Promise<string | undefined> {
-  const currentTurn = currentCustomerTurn(args.customerText);
-  // Latest turn only: an earlier reschedule mention in the transcript
-  // must not turn a later new-booking question into a reschedule-link
-  // answer (Bugbot, PR #2590).
-  const moveContext =
-    customerTurnRequestsReschedule(currentTurn) ||
-    availabilityQuestionRequestsMove(args.customerText);
+  // Latest turn only, through the one shared move matcher the SMS
+  // fallback also uses: an earlier reschedule mention in the
+  // transcript must not turn a later new-booking question into a
+  // reschedule-link answer, and "can't make" / "push" wording counts
+  // the same here as in the fallback (Bugbot, PR #2590).
+  const moveContext = availabilityQuestionRequestsMove(args.customerText);
   const reschedule = httpsLink(args.rescheduleUrl);
   if (moveContext && reschedule) return reschedule;
   const tenant = tenantNamedBookingLinks(args.tenantInstructionText ?? "");

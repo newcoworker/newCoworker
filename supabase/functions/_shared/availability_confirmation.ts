@@ -1160,11 +1160,16 @@ function clockBoundOf(lower: string): ClockBound | "ambiguous" | null {
   if (!match) return null;
   const rawHour = Number(match[2]);
   if (!match[4] && rawHour <= 12) {
-    // A bare "after 3" at the end of the ask is an ambiguous clock
-    // bound, never a bound to silently ignore. A following noun
-    // ("after 3 kids") is a count, not a clock.
+    // A bare "after 3" is an ambiguous clock bound, never a bound to
+    // silently ignore, whether the ask ends there or a temporal word
+    // follows ("after 3 tomorrow", "after 3 this week", "after 3
+    // o'clock"). A following count noun ("after 3 kids") is not a
+    // clock. Ambiguous stays unverified rather than widening the
+    // window to the whole day or week (Bugbot, PR #2590).
     const suffix = lower.slice((match.index as number) + match[0].length);
-    return /^\s*(?:[?.!,]|$|\b(?:pst|pdt|est|edt|cst|cdt|mst|mdt|utc|gmt)\b)/.test(suffix)
+    return /^\s*(?:[?.!,]|$|o['\u2019]?clock\b|\d{1,2}\/\d{1,2}\b|in\s+the\s+(?:morning|afternoon|evening)\b|at\s+(?:night|noon)\b|\b(?:pst|pdt|est|edt|cst|cdt|mst|mdt|utc|gmt|today|tomorrow|tonight|this|next|morning|afternoon|evening|week|weekend|monday|tuesday|wednesday|thursday|friday|saturday|sunday|jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?|on)\b)/.test(
+      suffix
+    )
       ? "ambiguous"
       : null;
   }
@@ -1511,9 +1516,15 @@ export function smsGuardAudience(args: {
  * days ago must not turn a later new-booking question into a
  * reschedule-link answer (Bugbot, PR #2590).
  */
+const AVAILABILITY_MOVE_RE =
+  /\breschedul|\bre-?book\b|\bmove\s+(?:it\b|back\s+(?:my|the|our|this|a|an)\s+(?:appointment|booking|call|meeting|session|visit)\b|(?:my|the|our|this|a|an)\s+(?:(?:booked|scheduled|existing|upcoming|current|confirmed)\s+)?(?:appointment|booking|meeting|call|session|visit)\b)|\bchange\s+(?:my|the|our|this|a|an)\s+(?:(?:booked|scheduled|existing|upcoming|current|confirmed)\s+)?(?:appointment|booking|meeting|time|call|session|visit)\b|\bpush\s+(?:it\b|(?:my|the|our|this|a|an)\s+(?:appointment|booking|call|meeting|session|visit)\b)|\bbump\s+(?:it\b|(?:my|the|our|this|a|an)\s+(?:appointment|booking|call|meeting|session|visit)\b)|\bdifferent\s+(?:time|day)(?!\s+zone)\b|\banother\s+(?:day|time)\b|\bcan(?:['\u2019]?t|not| not)\s+do\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|tomorrow|today)\b|\bsomething\s+came\s+up\b|\b(?:can(?:['\u2019]?t|not| not)|won['\u2019]?t|not\s+going\s+to)\s+make\s+(?:it(?!\s+(?:work|happen|up|out|through|right|count|official|big)\b)|(?:(?:the|my|our|this|a|an)\s+)?(?:(?:booked|scheduled|existing|upcoming|current|confirmed)\s+)?(?:appointment|booking|call|meeting|session|visit))\b|\bcancel\w*\s+(?:(?:my|the|our|this|a|an|tomorrow['\u2019]?s)\s+)?(?:(?:booked|scheduled|existing|upcoming|current|confirmed)\s+)?(?:appointment|booking|call|meeting|session|visit)\b|\b(?:need\s+to|want\s+to|have\s+to|please|can\s+you|could\s+you|i['\u2019]?d\s+like\s+to)\s+cancel\b(?!\s+(?:the\s+|my\s+|our\s+)?(?:service|account|subscription|plan|membership)\b)/i;
+
 export function availabilityQuestionRequestsMove(customerText: string): boolean {
   const currentTurn = currentCustomerTurn(customerText);
-  return customerTurnRequestsReschedule(currentTurn) || /\breschedul/i.test(currentTurn);
+  // One shared matcher for the platform guard and the SMS fallback:
+  // "can't make my appointment" and "push my appointment" are move
+  // asks in both places, never a new-booking link (Bugbot, PR #2590).
+  return customerTurnRequestsReschedule(currentTurn) || AVAILABILITY_MOVE_RE.test(currentTurn);
 }
 
 function httpsUrl(url?: string): string | undefined {
