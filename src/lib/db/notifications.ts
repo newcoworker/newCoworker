@@ -184,19 +184,23 @@ export async function listRecentAlertsAbout(
   kind: string,
   aboutE164: string,
   windowMs: number,
-  client?: SupabaseClient
+  client?: SupabaseClient,
+  // Optional payload source stamp (`payload->>source`): a caller deduping
+  // its own alert retries passes its source so an unrelated alert about
+  // the same contact never counts as its own (Bugbot, PR #2590).
+  payloadSource?: string
 ): Promise<{ events: number; summaries: string[] }> {
   const db = client ?? (await createSupabaseServiceClient());
   const sinceIso = new Date(Date.now() - windowMs).toISOString();
-  const { data, error } = await db
+  let query = db
     .from("notifications")
     .select("payload->dispatch_id, payload->suppressed, summary")
     .eq("business_id", businessId)
     .eq("kind", kind)
     .eq("status", "sent")
-    .eq("payload->>about_e164", aboutE164)
-    .gte("created_at", sinceIso)
-    .limit(100);
+    .eq("payload->>about_e164", aboutE164);
+  if (payloadSource) query = query.eq("payload->>source", payloadSource);
+  const { data, error } = await query.gte("created_at", sinceIso).limit(100);
   if (error) throw new Error(`listRecentAlertsAbout: ${error.message}`);
   // One dispatch writes one row PER CHANNEL (dashboard, email, sms, ...), so
   // counting rows would treat a single three-channel alert as three alerts

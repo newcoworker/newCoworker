@@ -107,11 +107,13 @@ import {
 import {
   applyAvailabilityEvidence,
   availabilityCustomerText,
+  availabilityQuestionRequestsMove,
   customerTurnAsksAvailability,
   replyAssertsExistingBooking,
   replyMentionsBookingPage,
   replyNeedsAvailabilityCheck,
   replyNeedsAvailabilityQuestionCheck,
+  smsGuardAudience,
   smsGuardCustomerPhone,
   tenantInstructionsForbidAutoReply
 } from "../_shared/availability_confirmation.ts";
@@ -542,9 +544,13 @@ type GuardedSmsReply = {
 function availabilityQuestionFallback(args: {
   reply: string;
   customerText: string;
+  audience?: "lead" | "owner";
   rescheduleUrl?: string | null;
   tenantInstructionText?: string | null;
 }): GuardedSmsReply | null {
+  // Staff and owner turns are never rewritten as a customer booking
+  // answer, even when the platform guard cannot be reached.
+  if (args.audience === "owner") return null;
   if (!customerTurnAsksAvailability(args.customerText)) return null;
   if (tenantInstructionsForbidAutoReply(args.tenantInstructionText ?? "")) {
     return { reply: "", suppressReply: true, availabilityQuestionOutcome: "tenant_no_auto_reply" };
@@ -554,7 +560,12 @@ function availabilityQuestionFallback(args: {
     .match(/https:\/\/[^\s)]+/gi)
     ?.map((url) => url.replace(/[.,;]+$/, ""))
     .find((url) => /(?:calendly\.com|cal\.com|setmore\.com|acuityscheduling\.com|vagaro\.com|\/book\/|book|schedule|reschedul)/i.test(url));
-  const link = args.rescheduleUrl?.trim() || tenantUrl;
+  // The reschedule link only serves a latest-turn move ask; a
+  // new-booking lead who happens to hold a booking gets the booking
+  // link (Bugbot, PR #2590).
+  const link = availabilityQuestionRequestsMove(args.customerText)
+    ? args.rescheduleUrl?.trim() || tenantUrl
+    : tenantUrl;
   return {
     reply: link
       ? "I can't confirm availability from the calendar right now. " +
@@ -573,6 +584,11 @@ async function guardSmsReply(args: {
   // booked even when the slot read cannot see it. Omitted on staff and
   // owner-fallback turns, where the sender is not the lead.
   customerPhone?: string;
+  // Who the reply goes to. Staff, owner-fallback, and owner-operator
+  // turns pass "owner" so the availability question guard never
+  // rewrites their ask as a customer booking answer or alerts the
+  // owner about a lead (Bugbot, PR #2590).
+  audience?: "lead" | "owner";
   rescheduleUrl?: string | null;
   tenantInstructionText?: string | null;
   leadLabel?: string | null;
@@ -580,9 +596,10 @@ async function guardSmsReply(args: {
 }): Promise<GuardedSmsReply> {
   const mentionsBookingPage = replyMentionsBookingPage(args.reply);
   const availabilityQuestion =
-    replyNeedsAvailabilityQuestionCheck(args.reply, args.customerText) ||
-    (customerTurnAsksAvailability(args.customerText) &&
-      tenantInstructionsForbidAutoReply(args.tenantInstructionText ?? ""));
+    args.audience !== "owner" &&
+    (replyNeedsAvailabilityQuestionCheck(args.reply, args.customerText) ||
+      (customerTurnAsksAvailability(args.customerText) &&
+        tenantInstructionsForbidAutoReply(args.tenantInstructionText ?? "")));
   // An asserted booking time is not an availability affirmation, so
   // replyNeedsAvailabilityCheck stays silent on it (fix brief 1: the
   // voice path must not change). The SMS-only trigger lives here: an
@@ -615,6 +632,7 @@ async function guardSmsReply(args: {
         customerText: args.customerText,
         timezone: args.timezone,
         ...(args.customerPhone ? { customerPhone: args.customerPhone } : {}),
+        ...(args.audience ? { audience: args.audience } : {}),
         ...(args.rescheduleUrl ? { rescheduleUrl: args.rescheduleUrl } : {}),
         ...(args.tenantInstructionText
           ? { tenantInstructionText: args.tenantInstructionText.slice(0, 40000) }
@@ -4223,7 +4241,8 @@ serve(async (req: Request) => {
                 operator.reply,
                 userText
               ),
-              timezone: knownZone
+              timezone: knownZone,
+              audience: "owner"
             })).reply;
             // Cache BEFORE the send path can run (same contract as the Rowboat
           // branch below): a Telnyx-send retry must re-deliver the CACHED
@@ -4675,6 +4694,7 @@ serve(async (req: Request) => {
           // or the owner fallback, fromE164 is the texter's own number,
           // and the guard must not look bookings up against it.
           customerPhone: smsGuardCustomerPhone({ isStaff, ownerFallback, fromE164 }),
+          audience: smsGuardAudience({ isStaff, ownerFallback }),
           rescheduleUrl: isStaff || ownerFallback ? null : availabilityRescheduleUrl,
           tenantInstructionText: isStaff || ownerFallback ? null : tenantInstructionText,
           leadLabel: isStaff || ownerFallback ? null : availabilityLeadLabel,

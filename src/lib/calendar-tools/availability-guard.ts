@@ -15,6 +15,8 @@ import { logger } from "@/lib/logger";
 import {
   applyAvailabilityEvidence,
   assertedBookingInstantsBySentence,
+  availabilityQuestionRequestsMove,
+  availabilityWindowIncludesSlot,
   currentCustomerTurn,
   customerTurnAsksAvailability,
   parseAvailabilityQuestionWindow,
@@ -903,10 +905,12 @@ async function resolveAvailabilityQuestionLink(
   deps?: AvailabilityGuardDeps
 ): Promise<string | undefined> {
   const currentTurn = currentCustomerTurn(args.customerText);
+  // Latest turn only: an earlier reschedule mention in the transcript
+  // must not turn a later new-booking question into a reschedule-link
+  // answer (Bugbot, PR #2590).
   const moveContext =
     customerTurnRequestsReschedule(currentTurn) ||
-    inboundAsksToChangeBooking(args.customerText) ||
-    /\breschedul/i.test(args.customerText);
+    availabilityQuestionRequestsMove(args.customerText);
   const reschedule = httpsLink(args.rescheduleUrl);
   if (moveContext && reschedule) return reschedule;
   const tenant = tenantNamedBookingLinks(args.tenantInstructionText ?? "");
@@ -923,7 +927,9 @@ async function resolveAvailabilityQuestionLink(
       error: err instanceof Error ? err.message : String(err)
     });
   }
-  return tenant.named ?? reschedule;
+  // A new-booking ask never falls back to the reschedule link when no
+  // booking link exists; only a move ask may end on it.
+  return tenant.named ?? (moveContext ? reschedule : undefined);
 }
 
 function availabilityQuestionReply(args: {
@@ -1034,10 +1040,7 @@ async function handleAvailabilityQuestion(
   }
 
   const openSlots = slots
-    .filter((slot) => {
-      const ms = Date.parse(slot.startIso);
-      return Number.isFinite(ms) && ms >= window.earliestMs && ms < window.latestMs;
-    })
+    .filter((slot) => availabilityWindowIncludesSlot(window, Date.parse(slot.startIso)))
     .sort((a, b) => Date.parse(a.startIso) - Date.parse(b.startIso));
 
   if (!detail && openSlots.length > 0) {

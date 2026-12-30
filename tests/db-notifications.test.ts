@@ -675,4 +675,28 @@ describe("markWhatsAppAlertUndelivered", () => {
     expect(await markWhatsAppAlertUndelivered(BIZ, WAMID, REASON, db as never)).toBe(true);
     expect(createSupabaseServiceClient).not.toHaveBeenCalled();
   });
+
+  it("listRecentAlertsAbout scopes to a payload source when asked", async () => {
+    const db = mockDb({
+      gte: vi.fn().mockImplementation(function (this: unknown) {
+        return {
+          limit: vi.fn().mockResolvedValue({
+            data: [{ dispatch_id: "d1", summary: "Availability question needs a person" }],
+            error: null
+          })
+        };
+      })
+    });
+    vi.mocked(createSupabaseServiceClient).mockResolvedValue(db as never);
+    const recent = await listRecentAlertsAbout(
+      "biz-uuid-1",
+      "urgent_alert",
+      "+16025550000",
+      1800000,
+      undefined,
+      "availability_question"
+    );
+    expect(recent.events).toBe(1);
+    expect(db.eq).toHaveBeenCalledWith("payload->>source", "availability_question");
+  });
 });

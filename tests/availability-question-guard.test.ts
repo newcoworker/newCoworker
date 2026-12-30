@@ -2,6 +2,8 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import {
+  availabilityQuestionRequestsMove,
+  availabilityWindowIncludesSlot,
   customerTurnAsksAvailability,
   parseAvailabilityQuestionWindow,
   replyNeedsAvailabilityQuestionCheck,
@@ -583,5 +585,258 @@ describe("availability question final branches", () => {
     expect(
       parseAvailabilityQuestionWindow("Anything before Thanksgiving?", "America/Phoenix", october)
     ).toMatchObject({ status: "ok", label: "before Thanksgiving" });
+  });
+});
+
+describe("PR #2590 review fixes", () => {
+  it("on a date starts at that day, so earlier slots do not count", async () => {
+    const window = parseAvailabilityQuestionWindow(
+      "Anything on December 29?",
+      "America/Phoenix",
+      NOW
+    );
+    expect(window).toMatchObject({ status: "ok", label: "on December 29" });
+    if (window.status === "ok") {
+      expect(new Date(window.earliestMs).toISOString()).toBe("2026-12-29T07:00:00.000Z");
+      expect(new Date(window.latestMs).toISOString()).toBe("2026-12-30T07:00:00.000Z");
+    }
+    const earlierOnly = await run(
+      { customerText: "Anything on December 29?" },
+      {
+        findSlots: vi.fn(async () => ({
+          ok: true,
+          data: { schedulingUrl: LINK, slots: [{ startIso: "2026-12-24T17:00:00.000Z" }] }
+        }))
+      }
+    );
+    expect(earlierOnly.result.availabilityQuestionOutcome).toBe("none");
+    const onDate = await run(
+      { customerText: "Anything on December 29?" },
+      {
+        findSlots: vi.fn(async () => ({
+          ok: true,
+          data: { schedulingUrl: LINK, slots: [{ startIso: "2026-12-29T17:00:00.000Z" }] }
+        }))
+      }
+    );
+    expect(onDate.result.availabilityQuestionOutcome).toBe("open");
+  });
+
+  it("relation modifiers before a holiday or weekday keep the relation", () => {
+    const cases: Array<[string, string]> = [
+      ["Anything before next Christmas?", "before Christmas"],
+      ["Anything before this Friday?", "before Friday"],
+      ["Anything after next Friday?", "after Friday"],
+      ["Anything on Christmas?", "on Christmas"],
+      ["Anything on Friday?", "on Friday"]
+    ];
+    for (const [text, label] of cases) {
+      expect(parseAvailabilityQuestionWindow(text, "America/Phoenix", NOW), text).toMatchObject({
+        status: "ok",
+        label
+      });
+    }
+    const beforeFriday = parseAvailabilityQuestionWindow(
+      "Anything before this Friday?",
+      "America/Phoenix",
+      NOW
+    );
+    if (beforeFriday.status === "ok") {
+      expect(beforeFriday.earliestMs).toBe(NOW.getTime());
+      expect(new Date(beforeFriday.latestMs).toISOString()).toBe("2026-12-25T07:00:00.000Z");
+    }
+  });
+
+  it("a clock bound applies inside the broader window, not as one slot", () => {
+    const week = parseAvailabilityQuestionWindow(
+      "Anything this week after 3pm?",
+      "America/Phoenix",
+      NOW
+    );
+    expect(week).toMatchObject({
+      status: "ok",
+      label: "this week after 3:00 PM",
+      dailyClock: { relation: "after", minutes: 900 }
+    });
+    if (week.status === "ok") {
+      expect(new Date(week.latestMs).toISOString()).toBe("2026-12-28T07:00:00.000Z");
+      // A later-day morning slot is inside the week interval but
+      // outside the after-3pm ask; an afternoon slot counts.
+      expect(availabilityWindowIncludesSlot(week, Date.parse("2026-12-24T18:00:00.000Z"))).toBe(false);
+      expect(availabilityWindowIncludesSlot(week, Date.parse("2026-12-24T23:00:00.000Z"))).toBe(true);
+      expect(availabilityWindowIncludesSlot(week, Number.NaN)).toBe(false);
+      expect(availabilityWindowIncludesSlot(week, week.earliestMs - 1)).toBe(false);
+      expect(availabilityWindowIncludesSlot(week, week.latestMs)).toBe(false);
+    }
+    const cases: Array<[string, string, { relation: string; minutes: number }]> = [
+      ["Anything tomorrow before 3pm?", "tomorrow before 3:00 PM", { relation: "before", minutes: 900 }],
+      ["Anything Friday after 3pm?", "on Friday after 3:00 PM", { relation: "after", minutes: 900 }],
+      ["Anything this weekend before 12:30pm?", "this weekend before 12:30 PM", { relation: "before", minutes: 750 }],
+      ["Anything tomorrow afternoon before 3pm?", "tomorrow afternoon before 3:00 PM", { relation: "before", minutes: 900 }],
+      ["Anything tomorrow morning after 10am?", "tomorrow morning after 10:00 AM", { relation: "after", minutes: 600 }],
+      ["Anything tomorrow after 15:00?", "tomorrow after 3:00 PM", { relation: "after", minutes: 900 }],
+      ["Anything tomorrow before 12:30am?", "tomorrow before 12:30 AM", { relation: "before", minutes: 30 }],
+      ["Anything on December 29 after 3pm?", "on December 29 after 3:00 PM", { relation: "after", minutes: 900 }],
+      ["Anything before Christmas after 3pm?", "before Christmas after 3:00 PM", { relation: "after", minutes: 900 }]
+    ];
+    for (const [text, label, dailyClock] of cases) {
+      expect(parseAvailabilityQuestionWindow(text, "America/Phoenix", NOW), text).toMatchObject({
+        status: "ok",
+        label,
+        dailyClock
+      });
+    }
+    const tomorrow = parseAvailabilityQuestionWindow(
+      "Anything tomorrow before 3pm?",
+      "America/Phoenix",
+      NOW
+    );
+    if (tomorrow.status === "ok") {
+      expect(new Date(tomorrow.earliestMs).toISOString()).toBe("2026-12-24T07:00:00.000Z");
+      expect(new Date(tomorrow.latestMs).toISOString()).toBe("2026-12-25T07:00:00.000Z");
+      expect(availabilityWindowIncludesSlot(tomorrow, Date.parse("2026-12-24T18:00:00.000Z"))).toBe(true);
+      expect(availabilityWindowIncludesSlot(tomorrow, Date.parse("2026-12-24T23:00:00.000Z"))).toBe(false);
+    }
+  });
+
+  it("exact clocks stay exact with no broader bound, and bad bounds stay safe", () => {
+    for (const text of ["Anything tomorrow at 3pm?", "Anything after 3pm?"]) {
+      const window = parseAvailabilityQuestionWindow(text, "America/Phoenix", NOW);
+      expect(window.status, text).toBe("ok");
+      if (window.status === "ok") {
+        expect(window.latestMs - window.earliestMs, text).toBe(30 * 60000);
+        expect(window.dailyClock, text).toBeUndefined();
+        expect(
+          availabilityWindowIncludesSlot(window, window.earliestMs),
+          text
+        ).toBe(true);
+      }
+    }
+    expect(
+      parseAvailabilityQuestionWindow("Anything this week after 3?", "America/Phoenix", NOW)
+    ).toMatchObject({ status: "unverified", detail: "window_unclear" });
+    expect(
+      parseAvailabilityQuestionWindow("Anything tomorrow morning after 5pm?", "America/Phoenix", NOW)
+    ).toMatchObject({ status: "unverified", detail: "window_unclear" });
+    expect(
+      parseAvailabilityQuestionWindow("Anything on December 20, 2026 after 3pm?", "America/Phoenix", NOW)
+    ).toMatchObject({ status: "unverified", detail: "window_past" });
+    expect(
+      parseAvailabilityQuestionWindow("Anything tomorrow after 13pm?", "America/Phoenix", NOW)
+    ).toMatchObject({ status: "ok", label: "tomorrow" });
+    expect(
+      parseAvailabilityQuestionWindow("Anything tomorrow after 15 people?", "America/Phoenix", NOW)
+    ).toMatchObject({ status: "ok", label: "tomorrow" });
+    expect(
+      parseAvailabilityQuestionWindow(
+        "Anything tomorrow after 3 kids get home?",
+        "America/Phoenix",
+        NOW
+      )
+    ).toMatchObject({ status: "ok", label: "tomorrow" });
+  });
+
+  it("guard slot filtering honors the daily clock bound", async () => {
+    const morningOnly = await run(
+      { customerText: "Anything this week after 3pm?" },
+      {
+        findSlots: vi.fn(async () => ({
+          ok: true,
+          data: { schedulingUrl: LINK, slots: [{ startIso: "2026-12-24T18:00:00.000Z" }] }
+        }))
+      }
+    );
+    expect(morningOnly.result.availabilityQuestionOutcome).toBe("none");
+    const afternoon = await run(
+      { customerText: "Anything this week after 3pm?" },
+      {
+        findSlots: vi.fn(async () => ({
+          ok: true,
+          data: {
+            schedulingUrl: LINK,
+            slots: [
+              { startIso: "2026-12-24T18:00:00.000Z" },
+              { startIso: "2026-12-24T23:00:00.000Z" }
+            ]
+          }
+        }))
+      }
+    );
+    expect(afternoon.result.availabilityQuestionOutcome).toBe("open");
+    const lateOnly = await run(
+      { customerText: "Anything tomorrow before 3pm?" },
+      {
+        findSlots: vi.fn(async () => ({
+          ok: true,
+          data: { schedulingUrl: LINK, slots: [{ startIso: "2026-12-24T23:00:00.000Z" }] }
+        }))
+      }
+    );
+    expect(lateOnly.result.availabilityQuestionOutcome).toBe("none");
+  });
+
+  it("owner audience is never availability-question guarded; lead still is", async () => {
+    const owner = await run({ audience: "owner" });
+    expect(owner.result.reply).toBe(HANDOFF);
+    expect(owner.result.availabilityQuestionOutcome).toBeUndefined();
+    expect(owner.injected.findSlots).not.toHaveBeenCalled();
+    expect(owner.injected.notifyAvailabilityQuestion).not.toHaveBeenCalled();
+    const lead = await run({ audience: "lead" });
+    expect(lead.result.availabilityQuestionOutcome).toBe("open");
+    expect(lead.injected.findSlots).toHaveBeenCalledTimes(1);
+  });
+
+  it("move link decision reads the latest turn only", async () => {
+    expect(
+      availabilityQuestionRequestsMove(
+        "I need to reschedule my appointment\nAnything available tomorrow?"
+      )
+    ).toBe(false);
+    expect(
+      availabilityQuestionRequestsMove(
+        "Anything available tomorrow?\nI am rescheduling, anything open Friday?"
+      )
+    ).toBe(true);
+    expect(availabilityQuestionRequestsMove("Can I move my appointment?")).toBe(true);
+    expect(availabilityQuestionRequestsMove("Anything available tomorrow?")).toBe(false);
+
+    const newBooking = await run({
+      customerText:
+        "I need to reschedule my appointment\nAnything available before Christmas?",
+      rescheduleUrl: RESCHEDULE
+    });
+    expect(newBooking.result.reply).toContain(LINK);
+    expect(newBooking.result.reply).not.toContain(RESCHEDULE);
+
+    const move = await run({
+      customerText:
+        "Anything available before Christmas?\nI need to reschedule, anything available before Christmas?",
+      rescheduleUrl: RESCHEDULE
+    });
+    expect(move.result.reply).toContain(RESCHEDULE);
+    expect(move.result.reply).not.toContain(LINK);
+  });
+
+  it("no booking link: move ask ends on reschedule link, new booking does not", async () => {
+    const noBookingLink = {
+      findSlots: vi.fn(async () => ({ ok: false, detail: "lookup_failed" })),
+      schedulingLink: vi.fn(async () => null)
+    };
+    const move = await run(
+      {
+        customerText: "I need to reschedule, anything available before Christmas?",
+        rescheduleUrl: RESCHEDULE
+      },
+      noBookingLink
+    );
+    expect(move.result.reply).toContain(RESCHEDULE);
+    const newBooking = await run({ rescheduleUrl: RESCHEDULE }, noBookingLink);
+    expect(newBooking.result.reply).not.toContain(RESCHEDULE);
+    expect(newBooking.result.reply).toContain("do not have a booking link");
+    const moveNoLink = await run(
+      { customerText: "I need to reschedule, anything available before Christmas?" },
+      noBookingLink
+    );
+    expect(moveNoLink.result.reply).toContain("do not have a booking link");
   });
 });

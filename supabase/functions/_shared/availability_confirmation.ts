@@ -868,6 +868,14 @@ export type AvailabilityQuestionWindow =
       latestMs: number;
       label: string;
       timezone: string;
+      /**
+       * A clock bound that applies on every day of a broader window
+       * ("this week after 3pm", "tomorrow before 3pm"). The interval
+       * alone cannot express it: a morning slot on a later day sits
+       * inside [earliestMs, latestMs) yet outside the ask, so slot
+       * filtering must also check the slot's local clock.
+       */
+      dailyClock?: { relation: "after" | "before"; minutes: number };
     }
   | {
       status: "unverified";
@@ -1071,10 +1079,11 @@ function explicitDateYmd(
 
 function relationBefore(lower: string, index: number): string {
   const before = lower.slice(Math.max(0, index - 24), index);
-  if (/\bbefore\s*$/.test(before) || /\bbefore\s+(?:the\s+)?$/.test(before)) return "before";
-  if (/\bafter\s*$/.test(before) || /\bafter\s+(?:the\s+)?$/.test(before)) return "after";
-  if (/\bby\s*$/.test(before)) return "by";
-  return "on";
+  // Modifiers may sit between the relation and the date: "before next
+  // Christmas", "before this Friday", "after the Thanksgiving" all name
+  // the same relation as the bare "before Christmas" (Bugbot, PR #2590).
+  const match = before.match(/\b(before|after|by)\s+(?:(?:next|this|the)\s+)*$/);
+  return match ? match[1] : "on";
 }
 
 function dateWindow(
@@ -1094,7 +1103,11 @@ function dateWindow(
         : relation === "by"
           ? `by ${name}`
           : `on ${name}`;
-  const earliestMs = relation === "after" ? end : now.getTime();
+  // "on" that date starts at that day's start, never at now: a slot
+  // earlier than the asked date is not open ON that date (lupe review,
+  // PR #2590). "before" and "by" run from now; "after" from day end.
+  const earliestMs =
+    relation === "after" ? end : relation === "on" ? start : now.getTime();
   const latestMs = relation === "before" ? start : relation === "after" ? end + 7 * 86400000 : end;
   if (latestMs <= now.getTime()) {
     return { status: "unverified", detail: "window_past", label, timezone: timeZone };
@@ -1130,6 +1143,119 @@ function segmentWindow(
     return { status: "unverified", detail: "window_past", label, timezone: timeZone };
   }
   return { status: "ok", earliestMs, latestMs, label, timezone: timeZone };
+}
+
+type ClockBound = { relation: "after" | "before"; minutes: number };
+
+/**
+ * An "after 3pm" / "before 12:30pm" clock bound in the ask, or null. A
+ * bare 1-12 hour with no am/pm is ambiguous and never a bound here;
+ * parseRequestedInstants flags it and the caller stays unverified. A
+ * 24-hour clock ("after 15:00") needs no am/pm.
+ */
+function clockBoundOf(lower: string): ClockBound | "ambiguous" | null {
+  const match = lower.match(
+    /\b(after|before)\s+(\d{1,2})(?::([0-5]\d))?\s*(a\.m\.|p\.m\.|am|pm)?\b/
+  );
+  if (!match) return null;
+  const rawHour = Number(match[2]);
+  if (!match[4] && rawHour <= 12) {
+    // A bare "after 3" at the end of the ask is an ambiguous clock
+    // bound, never a bound to silently ignore. A following noun
+    // ("after 3 kids") is a count, not a clock.
+    const suffix = lower.slice((match.index as number) + match[0].length);
+    return /^\s*(?:[?.!,]|$|\b(?:pst|pdt|est|edt|cst|cdt|mst|mdt|utc|gmt)\b)/.test(suffix)
+      ? "ambiguous"
+      : null;
+  }
+  if (!match[4] && !match[3]) return null;
+  const hour = to24(rawHour, match[4]);
+  if (hour === null) return null;
+  return {
+    relation: match[1] as "after" | "before",
+    minutes: hour * 60 + (match[3] ? Number(match[3]) : 0)
+  };
+}
+
+function clockBoundLabel(bound: ClockBound): string {
+  const hour24 = Math.floor(bound.minutes / 60);
+  const minute = bound.minutes % 60;
+  const suffix = hour24 >= 12 ? "PM" : "AM";
+  const hour12 = hour24 % 12 === 0 ? 12 : hour24 % 12;
+  return `${bound.relation} ${hour12}:${pad(minute)} ${suffix}`;
+}
+
+/**
+ * Apply a clock bound inside a broader window ("this week after 3pm"
+ * is the week, each day after 3pm, not one 30-minute slot; Bugbot,
+ * PR #2590). The bound rides on the window as dailyClock for slot
+ * filtering. A bound no instant in the window can satisfy ("tomorrow
+ * morning after 5pm") is unverified, never "nothing is open".
+ */
+function applyClockBound(
+  window: AvailabilityQuestionWindow,
+  bound: ClockBound | null,
+  timeZone: string
+): AvailabilityQuestionWindow {
+  if (!bound || window.status !== "ok") return window;
+  const hour = Math.floor(bound.minutes / 60);
+  const minute = bound.minutes % 60;
+  const first = zonedYmd(new Date(window.earliestMs), timeZone);
+  let ymd: Ymd = { y: first.y, m: first.m, d: first.d };
+  while (dayStartMs(ymd, timeZone) < window.latestMs) {
+    const dayStart = dayStartMs(ymd, timeZone);
+    const dayEnd = dayStartMs(addDays(ymd, 1), timeZone);
+    const boundMs = (
+      zonedWallToUtc(ymd.y, ymd.m, ymd.d, hour, minute, timeZone) as Date
+    ).getTime();
+    const start = Math.max(window.earliestMs, dayStart);
+    const end = Math.min(window.latestMs, dayEnd);
+    const satisfiable =
+      bound.relation === "after"
+        ? Math.max(start, boundMs) < end
+        : start < Math.min(end, boundMs);
+    if (satisfiable) {
+      return {
+        ...window,
+        label: `${window.label} ${clockBoundLabel(bound)}`,
+        dailyClock: bound
+      };
+    }
+    ymd = addDays(ymd, 1);
+  }
+  return {
+    status: "unverified",
+    detail: "window_unclear",
+    label: "the window you asked about",
+    timezone: timeZone
+  };
+}
+
+/**
+ * True when a slot start falls inside the asked window, including a
+ * daily clock bound: "this week after 3pm" excludes a 10am slot on a
+ * later day even though the instant sits inside the week's interval.
+ */
+export function availabilityWindowIncludesSlot(
+  window: Extract<AvailabilityQuestionWindow, { status: "ok" }>,
+  slotMs: number
+): boolean {
+  if (!Number.isFinite(slotMs) || slotMs < window.earliestMs || slotMs >= window.latestMs) {
+    return false;
+  }
+  if (!window.dailyClock) return true;
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: window.timezone,
+    hourCycle: "h23",
+    hour: "2-digit",
+    minute: "2-digit"
+  }).formatToParts(new Date(slotMs));
+  /* c8 ignore next -- Intl always emits every requested part */
+  const get = (type: string) => Number(parts.find((p) => p.type === type)?.value ?? "0");
+  const minutes = get("hour") * 60 + get("minute");
+  return window.dailyClock.relation === "after"
+    ? minutes > window.dailyClock.minutes
+    : minutes < window.dailyClock.minutes;
 }
 
 /**
@@ -1169,13 +1295,27 @@ export function parseAvailabilityQuestionWindow(
   const today = { y: base.y, m: base.m, d: base.d };
   const segmentMatch = lower.match(/\b(morning|afternoon|evening|tonight)\b/);
   const segment = segmentMatch?.[1] ?? null;
+  const boundResult = clockBoundOf(lower);
+  if (boundResult === "ambiguous") {
+    return {
+      status: "unverified",
+      detail: "window_unclear",
+      label: "the window you asked about",
+      timezone: timeZone
+    };
+  }
+  const bound = boundResult;
 
   const holidayProbe = holidayYmd(lower, today, "on");
   if (holidayProbe) {
     const index = lower.search(/\b(?:christmas|new year|thanksgiving|halloween|independence day|july fourth|valentine)/);
     const relation = relationBefore(lower, Math.max(0, index));
     const holiday = holidayYmd(lower, today, relation) as { ymd: Ymd; name: string };
-    return dateWindow(holiday.ymd, holiday.name, relation, now, timeZone);
+    return applyClockBound(
+      dateWindow(holiday.ymd, holiday.name, relation, now, timeZone),
+      bound,
+      timeZone
+    );
   }
   const dateProbe = explicitDateYmd(lower, today, "on");
   if (dateProbe) {
@@ -1185,9 +1325,17 @@ export function parseAvailabilityQuestionWindow(
     const relation = relationBefore(lower, (match as RegExpMatchArray).index as number);
     const date = explicitDateYmd(lower, today, relation) as { ymd: Ymd; name: string };
     if (segment && relation === "on") {
-      return segmentWindow(date.ymd, `on ${date.name}`, segment, now, timeZone);
+      return applyClockBound(
+        segmentWindow(date.ymd, `on ${date.name}`, segment, now, timeZone),
+        bound,
+        timeZone
+      );
     }
-    return dateWindow(date.ymd, date.name, relation, now, timeZone);
+    return applyClockBound(
+      dateWindow(date.ymd, date.name, relation, now, timeZone),
+      bound,
+      timeZone
+    );
   }
 
   const parsedClock = parseRequestedInstants(text, timeZone, now);
@@ -1199,7 +1347,7 @@ export function parseAvailabilityQuestionWindow(
       timezone: timeZone
     };
   }
-  if (parsedClock.instants.length > 0) {
+  const exactClockWindow = (): AvailabilityQuestionWindow => {
     const earliestMs = Math.min(...parsedClock.instants);
     const latestMs = Math.max(...parsedClock.instants) + 30 * 60000;
     const label = formatSlot(new Date(earliestMs).toISOString(), timeZone);
@@ -1213,16 +1361,34 @@ export function parseAvailabilityQuestionWindow(
       label,
       timezone: timeZone
     };
-  }
+  };
+  // A clock bound inside a broader window ("this week after 3pm",
+  // "tomorrow before 3pm") must not collapse to the single 30-minute
+  // slot at that clock: the broader branches below win and the bound
+  // applies on each of their days. With no clock bound, or no broader
+  // window at all ("after 3pm" alone), the exact instant stands.
+  if (!bound && parsedClock.instants.length > 0) return exactClockWindow();
 
   if (/\bday after tomorrow\b/.test(lower)) {
-    return segmentWindow(addDays(today, 2), "the day after tomorrow", segment, now, timeZone);
+    return applyClockBound(
+      segmentWindow(addDays(today, 2), "the day after tomorrow", segment, now, timeZone),
+      bound,
+      timeZone
+    );
   }
   if (/\btomorrow\b/.test(lower)) {
-    return segmentWindow(addDays(today, 1), "tomorrow", segment, now, timeZone);
+    return applyClockBound(
+      segmentWindow(addDays(today, 1), "tomorrow", segment, now, timeZone),
+      bound,
+      timeZone
+    );
   }
   if (/\btoday\b|\btonight\b/.test(lower)) {
-    return segmentWindow(today, "today", segment, now, timeZone);
+    return applyClockBound(
+      segmentWindow(today, "today", segment, now, timeZone),
+      bound,
+      timeZone
+    );
   }
   const weekend = lower.match(/\b(this|next)\s+weekend\b|\bweekend\b/);
   if (weekend) {
@@ -1233,13 +1399,17 @@ export function parseAvailabilityQuestionWindow(
     const monday = addDays(saturday, 2);
     const latestMs = dayStartMs(monday, timeZone);
     const label = weekend[1] === "next" ? "next weekend" : "this weekend";
-    return {
-      status: "ok",
-      earliestMs: Math.max(dayStartMs(saturday, timeZone), now.getTime()),
-      latestMs,
-      label,
-      timezone: timeZone
-    };
+    return applyClockBound(
+      {
+        status: "ok",
+        earliestMs: Math.max(dayStartMs(saturday, timeZone), now.getTime()),
+        latestMs,
+        label,
+        timezone: timeZone
+      },
+      bound,
+      timeZone
+    );
   }
   const week = lower.match(/\b(this|next)\s+week\b/);
   if (week) {
@@ -1247,13 +1417,17 @@ export function parseAvailabilityQuestionWindow(
     const thisMonday = addDays(today, base.weekday === 0 ? -6 : mondayOffset === 0 ? 0 : mondayOffset - 7);
     const startYmd = week[1] === "next" ? addDays(thisMonday, 7) : today;
     const endYmd = addDays(thisMonday, week[1] === "next" ? 14 : 7);
-    return {
-      status: "ok",
-      earliestMs: Math.max(dayStartMs(startYmd, timeZone), now.getTime()),
-      latestMs: dayStartMs(endYmd, timeZone),
-      label: week[1] === "next" ? "next week" : "this week",
-      timezone: timeZone
-    };
+    return applyClockBound(
+      {
+        status: "ok",
+        earliestMs: Math.max(dayStartMs(startYmd, timeZone), now.getTime()),
+        latestMs: dayStartMs(endYmd, timeZone),
+        label: week[1] === "next" ? "next week" : "this week",
+        timezone: timeZone
+      },
+      bound,
+      timeZone
+    );
   }
   for (let i = 0; i < WEEKDAYS.length; i += 1) {
     const match = lower.match(new RegExp(`\\b(next\\s+)?${WEEKDAYS[i]}\\b`));
@@ -1261,11 +1435,30 @@ export function parseAvailabilityQuestionWindow(
     let offset = (i - base.weekday + 7) % 7;
     if (match[1] && offset === 0) offset = 7;
     const name = WEEKDAYS[i][0].toUpperCase() + WEEKDAYS[i].slice(1);
-    return segmentWindow(addDays(today, offset), `on ${name}`, segment, now, timeZone);
+    // "before this Friday" / "after next Friday" name a relation to
+    // that weekday, not availability on it (Bugbot, PR #2590).
+    const relation = relationBefore(lower, match.index as number);
+    if (relation !== "on") {
+      return applyClockBound(
+        dateWindow(addDays(today, offset), name, relation, now, timeZone),
+        bound,
+        timeZone
+      );
+    }
+    return applyClockBound(
+      segmentWindow(addDays(today, offset), `on ${name}`, segment, now, timeZone),
+      bound,
+      timeZone
+    );
   }
   if (segment) {
-    return segmentWindow(today, "today", segment, now, timeZone);
+    return applyClockBound(
+      segmentWindow(today, "today", segment, now, timeZone),
+      bound,
+      timeZone
+    );
   }
+  if (bound && parsedClock.instants.length > 0) return exactClockWindow();
   return {
     status: "ok",
     earliestMs: now.getTime(),
@@ -1296,6 +1489,31 @@ export function smsGuardCustomerPhone(args: {
 }): string | undefined {
   if (args.isStaff || args.ownerFallback) return undefined;
   return args.fromE164;
+}
+
+/**
+ * Who an SMS guard turn is answering. A staff turn, the owner-fallback
+ * turn, and the owner-operator turn are owner-facing: the availability
+ * question guard must not rewrite their ask as a customer booking
+ * answer or alert the owner about a lead who does not exist (Bugbot,
+ * PR #2590). Only a lead turn is guarded as a lead.
+ */
+export function smsGuardAudience(args: {
+  isStaff: boolean;
+  ownerFallback: boolean;
+}): "lead" | "owner" {
+  return args.isStaff || args.ownerFallback ? "owner" : "lead";
+}
+
+/**
+ * True when the lead's LATEST turn asks to move an existing booking.
+ * Earlier transcript lines never decide this: a reschedule mentioned
+ * days ago must not turn a later new-booking question into a
+ * reschedule-link answer (Bugbot, PR #2590).
+ */
+export function availabilityQuestionRequestsMove(customerText: string): boolean {
+  const currentTurn = currentCustomerTurn(customerText);
+  return customerTurnRequestsReschedule(currentTurn) || /\breschedul/i.test(currentTurn);
 }
 
 function httpsUrl(url?: string): string | undefined {

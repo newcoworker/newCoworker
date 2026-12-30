@@ -81,23 +81,45 @@ describe("availability handoff alert", () => {
     );
   });
 
-  it("does not duplicate a model notify_team alert for the same job", async () => {
+  it("dedupes only its own availability-question alert, not unrelated alerts", async () => {
     const live = { NODE_ENV: "production" } as NodeJS.ProcessEnv;
-    listRecentAlertsAbout.mockResolvedValueOnce({ events: 1, summaries: ["already sent"] });
-    const sent = await notifyAvailabilityQuestionHandoff(
-      {
-        businessId: BIZ,
-        reason: "availability_question_no_open_slots",
-        leadLabel: "Example Lead",
-        customerPhone: "+16025550123",
-        windowLabel: "before Christmas",
-        inboundPreview: "Anything available before Christmas?",
-        alertSinceIso: new Date().toISOString()
-      },
-      live
+    const input = {
+      businessId: BIZ,
+      reason: "availability_question_no_open_slots",
+      leadLabel: "Example Lead",
+      customerPhone: "+16025550123",
+      windowLabel: "before Christmas",
+      inboundPreview: "Anything available before Christmas?",
+      alertSinceIso: new Date().toISOString()
+    };
+    // An unrelated recent alert about the same phone (a model
+    // notify_team sms_team_notify, or an urgent alert from another
+    // source) is filtered out by the source scope, so the handoff
+    // still sends.
+    listRecentAlertsAbout.mockResolvedValueOnce({ events: 0, summaries: [] });
+    const sent = await notifyAvailabilityQuestionHandoff(input, live);
+    expect(sent).toBe(true);
+    expect(listRecentAlertsAbout).toHaveBeenCalledTimes(1);
+    expect(listRecentAlertsAbout).toHaveBeenCalledWith(
+      BIZ,
+      "urgent_alert",
+      "+16025550123",
+      expect.any(Number),
+      undefined,
+      "availability_question"
     );
-    expect(sent).toBe(false);
-    expect(dispatchUrgentNotification).not.toHaveBeenCalled();
+    expect(dispatchUrgentNotification).toHaveBeenCalledTimes(1);
+    expect(dispatchUrgentNotification).toHaveBeenCalledWith(
+      expect.objectContaining({
+        payload: expect.objectContaining({ source: "availability_question" })
+      })
+    );
+
+    // A retry after this handoff's own alert already sent dedupes.
+    listRecentAlertsAbout.mockResolvedValueOnce({ events: 1, summaries: ["already sent"] });
+    const retry = await notifyAvailabilityQuestionHandoff(input, live);
+    expect(retry).toBe(false);
+    expect(dispatchUrgentNotification).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -136,9 +158,7 @@ describe("availability question handoff edge cases", () => {
     listRecentAlertsAbout.mockRejectedValueOnce(new Error("down") as never);
     await expect(notifyAvailabilityQuestionHandoff(withPhone, live)).resolves.toBe(true);
 
-    listRecentAlertsAbout
-      .mockResolvedValueOnce({ events: 0, summaries: [] })
-      .mockResolvedValueOnce({ events: 1, summaries: ["sent"] });
+    listRecentAlertsAbout.mockResolvedValueOnce({ events: 1, summaries: ["sent"] });
     await expect(notifyAvailabilityQuestionHandoff(withPhone, live)).resolves.toBe(false);
   });
 });

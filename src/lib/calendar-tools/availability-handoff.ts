@@ -55,11 +55,11 @@ export type AvailabilityQuestionHandoff = {
 
 /**
  * The one owner alert for an availability question with no open slot in
- * the asked window. A model notify_team alert already sent for this
- * inbound job counts as that alert, as does an urgent alert about the
- * same lead since the job arrived (the guard retry case). The worker
- * suppresses reasoning escalation for a handled question, so this is
- * the only remaining alert path.
+ * the asked window. Only this handoff's own alert (urgent_alert stamped
+ * payload source "availability_question") since the job arrived dedupes
+ * a retry; an unrelated alert about the same lead never suppresses it
+ * (Bugbot, PR #2590). The worker suppresses reasoning escalation for a
+ * handled question, so this is the only remaining alert path.
  */
 export async function notifyAvailabilityQuestionHandoff(
   input: AvailabilityQuestionHandoff,
@@ -74,10 +74,15 @@ export async function notifyAvailabilityQuestionHandoff(
         ? Math.min(Math.max(Date.now() - sinceMs + 60_000, 5 * 60_000), 24 * 60 * 60_000)
         : 30 * 60_000;
       const { listRecentAlertsAbout } = await import("@/lib/db/notifications");
-      for (const kind of ["sms_team_notify", "urgent_alert"]) {
-        const recent = await listRecentAlertsAbout(input.businessId, kind, phone, windowMs);
-        if (recent.events > 0) return false;
-      }
+      const recent = await listRecentAlertsAbout(
+        input.businessId,
+        "urgent_alert",
+        phone,
+        windowMs,
+        undefined,
+        "availability_question"
+      );
+      if (recent.events > 0) return false;
     } catch (err) {
       logger.warn("availability question alert dedupe read failed, sending anyway", {
         businessId: input.businessId,
