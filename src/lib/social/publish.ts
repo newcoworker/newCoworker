@@ -710,7 +710,7 @@ export async function processSocialPostSweep(
   }
 
   // One permissions read per Page token per permission per pass. Null is
-  // cached too: a down permissions edge should not be called once per due
+  // cached too: a down debug_token read should not be called once per due
   // row. Facebook and Instagram ask for different scopes, so the key
   // includes the permission.
   const grantsCache = new Map<string, boolean | null>();
@@ -822,7 +822,7 @@ export async function processSocialPostSweep(
         }
 
         // Permission is checked BEFORE the claim. A missing grant fails that
-        // network's row in place. An unreadable permissions edge leaves it
+        // network's row in place. An unreadable debug_token answer leaves it
         // scheduled so the next pass can try again. Config gaps (no
         // connection, no Page) still go through the claim so the row records
         // the same owner guidance as before.
