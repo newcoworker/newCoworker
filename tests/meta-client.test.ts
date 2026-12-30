@@ -10,6 +10,8 @@ vi.mock("@/lib/logger", () => ({
   logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() }
 }));
 
+import { logger } from "@/lib/logger";
+
 import {
   MetaApiError,
   META_GRAPH_BASE_URL,
@@ -79,6 +81,7 @@ function jsonResponse(status: number, body: unknown): Response {
 
 beforeEach(() => {
   fetchMock.mockReset();
+  vi.mocked(logger.warn).mockClear();
   vi.stubGlobal("fetch", fetchMock);
   process.env.META_APP_ID = APP_ID;
   process.env.META_APP_SECRET = APP_SECRET;
@@ -1306,95 +1309,92 @@ describe("graphPathId", () => {
 });
 
 describe("pageTokenGrantsPermission", () => {
-  it("trusts a /me/permissions array and does not call debug_token", async () => {
+  function graphPaths(): string[] {
+    return fetchMock.mock.calls.map((call) => new URL(call[0] as string).pathname);
+  }
+
+  function expectNeverCalledMePermissions() {
+    expect(graphPaths().some((path) => path.endsWith("/me/permissions"))).toBe(false);
+    expect(logger.warn).not.toHaveBeenCalledWith(
+      "meta graph api call failed",
+      expect.objectContaining({ path: "/me/permissions" })
+    );
+  }
+
+  it("reads a PAGE token from debug_token and never calls /me/permissions", async () => {
     fetchMock.mockResolvedValueOnce(
       jsonResponse(200, {
-        data: [
-          { permission: "pages_show_list", status: "declined" },
-          { permission: "pages_manage_posts", status: "granted" }
-        ]
+        data: {
+          type: "PAGE",
+          scopes: ["email"],
+          granular_scopes: [{ scope: "pages_manage_posts" }]
+        }
       })
     );
-    await expect(pageTokenGrantsPermission("page-tok", "pages_manage_posts")).resolves.toBe(true);
+    await expect(pageTokenGrantsPermission("page-tok", "pages_manage_posts")).resolves.toBe(true); // pragma: allowlist secret
     expect(fetchMock).toHaveBeenCalledTimes(1);
-
-    fetchMock.mockResolvedValueOnce(
-      jsonResponse(200, { data: [{ permission: "pages_manage_posts", status: "declined" }] })
-    );
-    await expect(pageTokenGrantsPermission("page-tok", "pages_manage_posts")).resolves.toBe(false);
-
-    fetchMock.mockResolvedValueOnce(
-      jsonResponse(200, { data: [{ permission: "email", status: "granted" }] })
-    );
-    await expect(pageTokenGrantsPermission("page-tok", "pages_manage_posts")).resolves.toBe(false);
-    expect(fetchMock).toHaveBeenCalledTimes(3);
-  });
-
-  it("treats an empty /me/permissions array as unread and asks debug_token", async () => {
-    fetchMock.mockResolvedValueOnce(jsonResponse(200, { data: [] }));
-    fetchMock.mockResolvedValueOnce(
-      jsonResponse(200, { data: { scopes: ["pages_manage_posts"] } })
-    );
-    await expect(pageTokenGrantsPermission("page-tok", "pages_manage_posts")).resolves.toBe(true);
-    expect(fetchMock).toHaveBeenCalledTimes(2);
-    const debugUrl = new URL(fetchMock.mock.calls[1][0] as string);
-    expect(debugUrl.pathname.endsWith("/debug_token")).toBe(true);
-
-    fetchMock.mockResolvedValueOnce(jsonResponse(200, { data: [] }));
-    fetchMock.mockResolvedValueOnce(
-      jsonResponse(200, { data: { scopes: [], granular_scopes: [] } })
-    );
-    await expect(pageTokenGrantsPermission("page-tok", "pages_manage_posts")).resolves.toBe(false);
-
-    fetchMock.mockResolvedValueOnce(jsonResponse(200, { data: [] }));
-    fetchMock.mockResolvedValueOnce(jsonResponse(500, { error: { message: "down", code: 1 } }));
-    await expect(pageTokenGrantsPermission("page-tok", "pages_manage_posts")).resolves.toBe(null);
-  });
-
-  it("falls through to debug_token when /me/permissions is not an array or fails", async () => {
-    fetchMock.mockResolvedValueOnce(jsonResponse(200, { data: { unexpected: true } }));
-    fetchMock.mockResolvedValueOnce(
-      jsonResponse(200, { data: { scopes: ["email", "pages_manage_posts"] } })
-    );
-    await expect(pageTokenGrantsPermission("page-tok", "pages_manage_posts")).resolves.toBe(true);
-    const debugUrl = new URL(fetchMock.mock.calls[1][0] as string);
-    expect(debugUrl.pathname.endsWith("/debug_token")).toBe(true);
+    const debugUrl = new URL(fetchMock.mock.calls[0][0] as string);
+    expect(debugUrl.pathname.endsWith("/debug_token")).toBe(true); // pragma: allowlist secret
     expect(debugUrl.searchParams.get("input_token")).toBe("page-tok");
     expect(debugUrl.searchParams.get("access_token")).toBe(`${APP_ID}|${APP_SECRET}`);
+    expectNeverCalledMePermissions();
 
-    fetchMock.mockResolvedValueOnce(jsonResponse(400, { error: { message: "no edge", code: 100 } }));
     fetchMock.mockResolvedValueOnce(
       jsonResponse(200, {
-        data: { scopes: ["email"], granular_scopes: [{ scope: "pages_manage_posts" }] }
+        data: { type: "PAGE", scopes: [], granular_scopes: [] }
       })
     );
-    await expect(pageTokenGrantsPermission("page-tok", "pages_manage_posts")).resolves.toBe(true);
+    await expect(pageTokenGrantsPermission("page-tok", "pages_manage_posts")).resolves.toBe(false);
+    expectNeverCalledMePermissions();
+  });
 
-    fetchMock.mockResolvedValueOnce(jsonResponse(400, { error: { message: "no edge", code: 100 } }));
+  it("reads a USER token from debug_token scopes and never calls /me/permissions", async () => {
     fetchMock.mockResolvedValueOnce(
-      jsonResponse(200, { data: { scopes: "nope", granular_scopes: [{ scope: "pages_manage_posts" }] } })
+      jsonResponse(200, {
+        data: {
+          type: "USER",
+          scopes: ["email", "pages_manage_posts"]
+        }
+      })
     );
-    await expect(pageTokenGrantsPermission("page-tok", "pages_manage_posts")).resolves.toBe(true);
+    await expect(pageTokenGrantsPermission("user-tok", "pages_manage_posts")).resolves.toBe(true); // pragma: allowlist secret
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const debugUrl = new URL(fetchMock.mock.calls[0][0] as string);
+    expect(debugUrl.pathname.endsWith("/debug_token")).toBe(true); // pragma: allowlist secret
+    expect(debugUrl.searchParams.get("input_token")).toBe("user-tok");
+    expectNeverCalledMePermissions();
 
-    fetchMock.mockResolvedValueOnce(jsonResponse(400, { error: { message: "no edge", code: 100 } }));
-    fetchMock.mockResolvedValueOnce(jsonResponse(200, { data: { scopes: [], granular_scopes: [] } }));
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse(200, { data: { type: "USER", scopes: ["email"] } })
+    );
+    await expect(pageTokenGrantsPermission("user-tok", "pages_manage_posts")).resolves.toBe(false);
+    expectNeverCalledMePermissions();
+  });
+
+  it("treats a missing grant on scopes and granular_scopes as denied", async () => {
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse(200, {
+        data: { scopes: "nope", granular_scopes: [{ scope: "pages_manage_posts" }] }
+      })
+    );
+    await expect(pageTokenGrantsPermission("page-tok", "pages_manage_posts")).resolves.toBe(true); // pragma: allowlist secret
+
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse(200, { data: { scopes: [], granular_scopes: null } })
+    );
     await expect(pageTokenGrantsPermission("page-tok", "pages_manage_posts")).resolves.toBe(false);
+  });
 
-    fetchMock.mockResolvedValueOnce(jsonResponse(400, { error: { message: "no edge", code: 100 } }));
-    fetchMock.mockResolvedValueOnce(jsonResponse(200, { data: { scopes: [], granular_scopes: null } }));
-    await expect(pageTokenGrantsPermission("page-tok", "pages_manage_posts")).resolves.toBe(false);
-
-    fetchMock.mockResolvedValueOnce(jsonResponse(400, { error: { message: "no edge", code: 100 } }));
+  it("returns null when debug_token cannot answer", async () => {
     fetchMock.mockResolvedValueOnce(jsonResponse(200, {}));
     await expect(pageTokenGrantsPermission("page-tok", "pages_manage_posts")).resolves.toBe(null);
 
-    fetchMock.mockResolvedValueOnce(jsonResponse(400, { error: { message: "no edge", code: 100 } }));
     fetchMock.mockResolvedValueOnce(jsonResponse(500, { error: { message: "down", code: 1 } }));
     await expect(pageTokenGrantsPermission("page-tok", "pages_manage_posts")).resolves.toBe(null);
 
     delete process.env.META_APP_ID;
-    fetchMock.mockResolvedValueOnce(jsonResponse(400, { error: { message: "no edge", code: 100 } }));
     await expect(pageTokenGrantsPermission("page-tok", "pages_manage_posts")).resolves.toBe(null);
+    expectNeverCalledMePermissions();
   });
 });
 

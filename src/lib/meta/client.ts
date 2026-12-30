@@ -625,37 +625,26 @@ export async function publishFacebookPagePhoto(
 /**
  * Does this token grant `permission`?
  *
- * True or false when Meta answered. Null when both checks failed or the
+ * A boolean when Meta answered. Null when the check failed or the
  * payload had no scope list, so the caller can retry instead of failing a
  * post on a blip.
  *
- * `/me/permissions` is tried first. A non-empty array is the answer, granted
- * or not. An empty array is not a denial: a Page token often returns
- * `{data:[]}` with HTTP 200, and the scopes on the token are then read from
- * `/debug_token` (scopes, or granular_scopes when the token is page-scoped).
- * A thrown permissions call falls through the same way. If that second read
- * cannot be made, the result is null so the caller retries instead of
- * failing the post.
+ * The social sweep always passes a PAGE token. `/me/permissions` exists
+ * only on a USER node: with a page token `/me` is the Page, and Graph
+ * returns (#100) Tried accessing nonexisting field (permissions). This
+ * check never calls that edge. Scopes come from `/debug_token`, which
+ * works for both PAGE and USER tokens: `scopes` for a user token, and
+ * `granular_scopes` when the token is page-scoped. If debug_token cannot
+ * be read, the result is null so the caller retries instead of failing
+ * the post.
  */
 export async function pageTokenGrantsPermission(
-  pageToken: string,
+  token: string,
   permission: string
 ): Promise<boolean | null> {
   try {
-    const payload = await graphRequest("/me/permissions", { access_token: pageToken });
-    const data = (payload as { data?: unknown } | null)?.data;
-    if (Array.isArray(data) && data.length > 0) {
-      return data.some((item) => {
-        const row = item as { permission?: unknown; status?: unknown };
-        return row.permission === permission && row.status === "granted";
-      });
-    }
-  } catch {
-    // Fall through to debug_token.
-  }
-  try {
     const payload = await graphRequest("/debug_token", {
-      input_token: pageToken,
+      input_token: token,
       access_token: `${getMetaAppId()}|${getMetaAppSecret()}`
     });
     const data = (
