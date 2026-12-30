@@ -171,6 +171,273 @@ const NAME_STOP_WORDS = new Set([
 ]);
 
 /**
+ * Common English words that do not identify a sender on their own when
+ * they are only one word of a longer name (issue #2315): "bank" does
+ * not identify First National Bank and "dental" does not identify
+ * Smile Dental. A common word counts only next to another word of the
+ * name ("Smile Dental here", "National Bank"), or when it is the
+ * name's only word. Distinctive words (Acme, Brian, McDonald) still
+ * count alone. The list is a curated frequency-style set: everyday
+ * vocabulary plus the generic descriptors businesses put in names
+ * (dental, roofing, insurance, solutions). It does not need to be
+ * exhaustive; a word missing here merely keeps the old behavior for
+ * that word, and the warning is advisory either way.
+ */
+const COMMON_NAME_WORDS = new Set([
+  // Everyday vocabulary and time words.
+  "today", "tomorrow", "yesterday", "day", "days", "morning", "evening",
+  "night", "nights", "daily", "weekly", "monthly", "yearly", "annual",
+  "time", "times", "people", "person", "persons", "name", "names",
+  "home", "homes", "house", "houses", "room", "rooms", "door", "doors",
+  "window", "windows", "roof", "roofs", "floor", "floors", "wall",
+  "walls", "water", "fire", "power", "energy", "light", "lights",
+  "sound", "music", "art", "arts", "design", "designs", "style",
+  "styles", "fashion", "beauty", "hair", "skin", "body", "mind",
+  "soul", "spirit", "health", "healthy", "strong", "strength",
+  "life", "lives", "death", "birth", "baby", "babies", "child",
+  "children", "kid", "kids", "teen", "teens", "teenager", "teenagers",
+  "adult", "adults", "man", "men", "woman", "women", "boy", "boys",
+  "girl", "girls", "father", "mother", "parent", "parents", "son",
+  "sons", "daughter", "daughters", "brother", "brothers", "sister",
+  "sisters", "husband", "wife", "wives", "family", "families",
+  "friend", "friends", "neighbor", "neighbors", "human", "humans",
+  "citizen", "citizens", "resident", "residents", "visitor",
+  "visitors", "guest", "guests", "customer", "customers", "client",
+  "clients", "student", "students", "teacher", "teachers", "professor",
+  "professors", "principal", "principals", "coach", "coaches",
+  "player", "players", "athlete", "athletes", "artist", "artists",
+  "musician", "musicians", "singer", "singers", "writer", "writers",
+  "author", "authors", "poet", "poets", "actor", "actors", "actress",
+  "actresses", "director", "directors", "producer", "producers",
+  "editor", "editors", "reporter", "reporters", "journalist",
+  "journalists", "photographer", "photographers", "designer",
+  "designers", "engineer", "engineers", "architect", "architects",
+  "builder", "builders", "contractor", "contractors", "worker",
+  "workers", "employee", "employees", "employer", "employers",
+  "manager", "managers", "owner", "owners", "founder", "founders",
+  "president", "presidents", "chairman", "executive", "executives",
+  "assistant", "assistants", "secretary", "secretaries", "clerk",
+  "clerks", "cashier", "cashiers", "waiter", "waiters", "waitress",
+  "chef", "chefs", "cook", "cooks", "baker", "bakers", "butcher",
+  "butchers", "farmer", "farmers", "gardener", "gardeners", "painter",
+  "painters", "plumber", "plumbers", "electrician", "electricians",
+  "carpenter", "carpenters", "mechanic", "mechanics", "technician",
+  "technicians", "operator", "operators", "driver", "drivers",
+  "pilot", "pilots", "sailor", "sailors", "soldier", "soldiers",
+  "guard", "guards", "detective", "detectives", "inspector",
+  "inspectors", "judge", "judges", "lawyer", "lawyers", "attorney",
+  "attorneys", "counsel", "advocate", "advocates", "prosecutor",
+  "prosecutors", "defender", "defenders", "plaintiff", "plaintiffs",
+  "defendant", "defendants", "witness", "witnesses", "evidence",
+  "trial", "trials", "hearing", "hearings", "appeal", "appeals",
+  "verdict", "verdicts", "sentence", "sentences", "prison", "prisons",
+  "jail", "jails", "police", "sheriff", "sheriffs", "deputy",
+  "deputies", "officer", "officers", "chief", "chiefs", "captain",
+  "captains", "lieutenant", "sergeant", "corporal", "private",
+  "general", "colonel", "major", "admiral", "commander", "veteran",
+  "veterans", "army", "navy", "force", "forces", "patrol", "patrols",
+  "safety", "firefighter", "firefighters", "rescue", "rescues",
+  "emergency", "emergencies", "ambulance", "ambulances", "paramedic",
+  "paramedics", "hospital", "hospitals", "leader", "leaders", "king",
+  "kings", "queen", "queens", "prince", "princes", "princess",
+  "emperor", "empress", "duke", "duchess", "lord", "lords", "lady",
+  "ladies", "gentleman", "gentlemen", "sir", "madam", "miss", "mister",
+  "doctor", "doctors", "nurse", "nurses", "physician", "physicians",
+  "surgeon", "surgeons", "dentist", "dentists", "therapist",
+  "therapists", "counselor", "counselors", "psychologist",
+  "psychologists", "psychiatrist", "psychiatrists", "pharmacist",
+  "pharmacists", "patient", "patients", "treatment", "treatments",
+  "surgery", "surgeries", "operation", "operations", "procedure",
+  "procedures", "diagnosis", "symptom", "symptoms", "disease",
+  "diseases", "illness", "illnesses", "injury", "injuries", "fever",
+  "cough", "cold", "flu", "virus", "bacteria", "infection",
+  "infections", "vaccine", "vaccines", "immunity", "immune", "blood",
+  "muscle", "muscles", "ear", "ears", "nose", "mouth", "tooth",
+  "teeth", "tongue", "throat", "neck", "shoulder", "arm", "arms",
+  "hand", "hands", "finger", "fingers", "leg", "legs", "foot",
+  "feet", "toe", "toes", "knee", "knees", "hip", "hips", "back",
+  "chest", "stomach", "liver", "kidney", "lung", "lungs", "breath",
+  "breathing", "dream", "dreams", "heart", "hearts", "brain",
+  "brains", "bone", "bones", "eye", "eyes", "pain", "sleep",
+  "allergy", "allergies", "asthma", "diabetes", "cancer", "cancers",
+  // Numbers, order and generic qualifiers.
+  "one", "two", "three", "four", "five", "six", "seven", "eight",
+  "nine", "ten", "eleven", "twelve", "first", "second", "third",
+  "fourth", "fifth", "best", "better", "great", "good", "grand",
+  "prime", "elite", "superior", "excellent", "perfect", "true",
+  "pure", "fresh", "clean", "bright", "clear", "smart", "total",
+  "complete", "whole", "full", "old", "young", "little", "big",
+  "small", "large", "happy", "smile", "smiles", "smiling", "sunshine",
+  "sunny", "golden", "silver", "diamond", "crystal", "royal",
+  "crown", "star", "stars", "premier", "quality", "professional",
+  "professionals", "advanced", "modern", "classic", "custom",
+  "creative", "dynamic", "united", "allied", "universal", "standard",
+  "express", "direct", "secure", "safe", "trusted", "reliable",
+  "honest", "friendly", "local", "central", "northern", "southern",
+  "eastern", "western", "pacific", "atlantic", "american", "national",
+  "international", "global", "worldwide", "regional", "community",
+  "neighborhood", "hometown", "downtown", "uptown", "midtown", "main",
+  "free", "freedom", "liberty", "independent", "active", "alive",
+  "fit", "well", "wellness", "care", "caring", "help", "helping",
+  "hands", "work", "works", "working", "play", "playing", "living",
+  "love", "loving", "shine", "shining", "rise", "rising", "grow",
+  "growing", "building", "moving", "driving", "riding", "running",
+  "walking", "talking", "calling", "connect", "connecting", "reach",
+  "reaching", "book", "booking", "schedule", "scheduling",
+  "appointment", "appointments", "visit", "visiting", "welcome",
+  "hello", "thanks", "thank", "please", "now", "here", "there",
+  // Places, nature and colors (also common surnames).
+  "river", "rivers", "lake", "lakes", "mountain", "mountains",
+  "valley", "valleys", "desert", "canyon", "canyons", "ocean",
+  "oceans", "beach", "beaches", "bay", "bays", "harbor", "harbors",
+  "island", "islands", "forest", "forests", "pine", "pines", "oak",
+  "oaks", "maple", "cedar", "palm", "palms", "rose", "roses", "lily",
+  "lilies", "iris", "violet", "violets", "daisy", "daisies",
+  "sunflower", "sunflowers", "tulip", "tulips", "orchid", "orchids",
+  "jasmine", "lavender", "magnolia", "willow", "willows", "birch",
+  "elm", "ash", "aspen", "juniper", "mesquite", "saguaro", "cactus",
+  "mesa", "butte", "cliff", "cliffs", "ridge", "ridges", "peak",
+  "peaks", "summit", "summits", "hill", "hills", "heights", "highland",
+  "highlands", "lowland", "lowlands", "prairie", "prairies", "plain",
+  "plains", "plateau", "plateaus", "basin", "basins", "delta",
+  "deltas", "marsh", "marshes", "swamp", "swamps", "wetland",
+  "wetlands", "woods", "woodland", "woodlands", "grove", "groves",
+  "orchard", "orchards", "vineyard", "vineyards", "farm", "farms",
+  "ranch", "ranches", "pasture", "pastures", "meadow", "meadows",
+  "field", "fields", "garden", "gardens", "park", "parks", "trail",
+  "trails", "path", "paths", "road", "roads", "street", "streets",
+  "avenue", "avenues", "boulevard", "boulevards", "drive", "drives",
+  "lane", "lanes", "court", "courts", "place", "places", "plaza",
+  "plazas", "square", "squares", "circle", "circles", "terrace",
+  "terraces", "row", "rows", "alley", "alleys", "walk", "walks",
+  "way", "ways", "highway", "highways", "parkway", "parkways",
+  "expressway", "freeway", "turnpike", "bridge", "bridges", "tunnel",
+  "tunnels", "crossing", "crossings", "junction", "junctions",
+  "corner", "corners", "center", "centers", "centre", "village",
+  "villages", "town", "towns", "city", "cities", "county", "counties",
+  "state", "states", "country", "countries", "nation", "nations",
+  "world", "earth", "globe", "district", "districts", "borough",
+  "boroughs", "township", "townships", "capital", "capitals", "metro",
+  "metropolitan", "urban", "suburban", "rural", "hamlet",
+  "settlement", "settlements", "colony", "colonies", "territory",
+  "territories", "province", "provinces", "region", "regions", "zone",
+  "zones", "area", "areas", "sector", "sectors", "division",
+  "divisions", "department", "departments", "bureau", "bureaus",
+  "agency", "agencies", "office", "offices", "administration",
+  "authority", "authorities", "commission", "commissions", "committee",
+  "committees", "council", "councils", "board", "boards", "assembly",
+  "assemblies", "senate", "congress", "parliament", "legislature",
+  "tribunal", "tribunals", "justice", "north", "south", "east",
+  "west", "coastal", "coast", "coasts", "cape", "point", "points",
+  "shore", "shores", "shoreline", "waterfront", "lakeside",
+  "riverside", "mountainside", "hillside", "creek", "creeks",
+  "stream", "streams", "pond", "ponds", "spring", "springs", "falls",
+  "waterfall", "waterfalls", "sea", "seas", "peninsula", "sun", "moon",
+  "sky", "cloud", "clouds", "rain", "snow", "storm", "storms",
+  "thunder", "lightning", "rainbow", "sunrise", "sunset", "dawn",
+  "dusk", "twilight", "midnight", "noon", "summer", "winter",
+  "autumn", "fall", "harvest", "bloom", "blossom", "petal", "leaf",
+  "leaves", "branch", "root", "roots", "seed", "seeds", "sprout",
+  "bud", "flower", "flowers", "acre", "acres", "homestead", "cabin",
+  "cabins", "cottage", "cottages", "lodge", "lodges", "inn", "inns",
+  "hotel", "hotels", "motel", "motels", "resort", "resorts", "suite",
+  "suites", "villa", "villas", "mansion", "mansions", "castle",
+  "castles", "palace", "palaces", "tower", "towers", "brown", "white",
+  "black", "green", "blue", "red", "gold", "stone", "wood", "ford",
+  "wells", "banks", "waters", "frost", "hope", "faith", "grace",
+  "joy", "peace", "holly", "ivy", "fern", "sage", "basil", "olive",
+  "pearl", "ruby", "opal", "jade", "amber", "emerald", "sapphire",
+  "topaz", "garnet", "coral", "ivory", "ebony", "onyx", "jasper",
+  "flint", "slate", "marble", "granite", "quartz", "copper", "bronze",
+  "iron", "steel", "nickel", "cobalt", "zinc", "tin", "lead",
+  "mercury", "venus", "mars", "jupiter", "saturn", "neptune", "pluto",
+  "apollo", "atlas", "orion", "phoenix", "aurora", "luna", "stella",
+  "nova", "comet", "meteor", "galaxy", "universe", "cosmos", "eclipse",
+  "solstice", "equinox", "zenith", "apex", "dune", "oasis", "mirage",
+  "horizon", "skyline", "victory", "champion", "champions", "eagle",
+  "eagles", "bear", "bears", "wolf", "lion", "tiger", "horse",
+  "horses", "dog", "dogs", "cat", "cats", "pet", "pets", "animal",
+  "animals", "bird", "birds", "fish", "fishing", "hunting", "outdoor",
+  "outdoors", "adventure", "travel", "tours", "tour", "vacation",
+  "vacations", "rentals", "rental", "apartments", "apartment", "condos",
+  "condo", "townhomes", "property", "properties", "realty", "estate",
+  // Generic business descriptors by trade.
+  "dental", "orthodontics", "orthodontic", "pediatric", "pediatrics",
+  "medical", "medicine", "medicines", "healthcare", "clinic",
+  "clinics", "urgent", "therapy", "therapies", "physical", "mental",
+  "behavioral", "pharmacy", "pharmacies", "optical", "vision",
+  "hearing", "audiology", "chiropractic", "dermatology", "cardiology",
+  "neurology", "oncology", "radiology", "laboratory", "labs", "lab",
+  "diagnostics", "imaging", "rehabilitation", "rehab", "recovery",
+  "spine", "joint", "joints", "fertility", "maternity", "assisted",
+  "nursing", "bank", "banking", "credit", "debit", "loan", "loans",
+  "mortgage", "mortgages", "finance", "financial", "capital",
+  "investment", "investments", "insurance", "assurance", "wealth",
+  "money", "cash", "tax", "taxes", "accounting", "bookkeeping",
+  "payroll", "legal", "law", "claim", "claims", "settlement",
+  "settlements", "accident", "accidents", "roofing", "plumbing",
+  "electric", "electrical", "heating", "cooling", "hvac", "air",
+  "conditioning", "furnace", "furnaces", "sewer", "drain", "drains",
+  "septic", "construction", "remodeling", "remodel", "renovation",
+  "renovations", "flooring", "carpet", "carpets", "tile", "tiles",
+  "hardwood", "painting", "paint", "landscaping", "landscape", "lawn",
+  "lawns", "tree", "trees", "pest", "control", "cleaning", "cleaners",
+  "cleaner", "maid", "maids", "housekeeping", "junk", "removal",
+  "movers", "mover", "storage", "garage", "garages", "siding",
+  "gutters", "gutter", "concrete", "masonry", "brick", "asphalt",
+  "paving", "fencing", "fence", "fences", "deck", "decks", "patio",
+  "patios", "pool", "pools", "spa", "spas", "solar", "security",
+  "systems", "system", "alarms", "alarm", "locks", "locksmith",
+  "handyman", "repair", "repairs", "maintenance", "restoration",
+  "damage", "flood", "mold", "inspection", "inspections", "auto",
+  "automotive", "motors", "motor", "cars", "car", "trucks", "truck",
+  "tires", "tire", "brakes", "brake", "transmission", "transmissions",
+  "collision", "detailing", "detail", "wash", "oil", "lube", "glass",
+  "windshield", "towing", "tow", "sales", "dealership", "dealers",
+  "dealer", "used", "certified", "parts", "accessories", "wheels",
+  "wheel", "alignment", "muffler", "exhaust", "battery", "batteries",
+  "engine", "engines", "salon", "salons", "nails", "nail", "barber",
+  "barbers", "barbershop", "makeup", "lashes", "lash", "brows",
+  "brow", "waxing", "massage", "massages", "facial", "facials",
+  "skincare", "tanning", "tan", "tattoo", "tattoos", "piercing",
+  "piercings", "boutique", "boutiques", "clothing", "apparel",
+  "jewelry", "jeweler", "jewelers", "watches", "watch", "shoes",
+  "shoe", "boots", "boot", "hats", "hat", "gifts", "gift", "florist",
+  "florists", "floral", "photography", "photo", "photos", "video",
+  "videos", "media", "studio", "studios", "dance", "dancing", "yoga",
+  "pilates", "fitness", "gym", "gyms", "training", "trainer",
+  "trainers", "martial", "boxing", "karate", "swimming", "swim",
+  "tennis", "golf", "pickleball", "climbing", "cycling", "marathon",
+  "triathlon", "restaurant", "restaurants", "cafe", "cafes", "coffee",
+  "bakery", "bakeries", "pizza", "burger", "burgers", "taco", "tacos",
+  "sushi", "grill", "grills", "kitchen", "kitchens", "bar", "bars",
+  "pub", "pubs", "tavern", "brewery", "breweries", "winery",
+  "wineries", "catering", "caterers", "foods", "food", "market",
+  "markets", "grocery", "groceries", "deli", "diner", "diners",
+  "bistro", "eatery", "smokehouse", "steakhouse", "seafood",
+  "chicken", "wings", "donut", "donuts", "bagel", "bagels", "sandwich",
+  "sandwiches", "salad", "salads", "juice", "smoothie", "smoothies",
+  "tea", "teas", "wine", "wines", "beer", "beers", "spirits",
+  "liquor", "hospitality", "school", "schools", "academy",
+  "academies", "college", "colleges", "university", "universities",
+  "learning", "education", "educational", "tutoring", "tutors",
+  "tutor", "childcare", "preschool", "kindergarten", "elementary",
+  "middle", "high", "solutions", "solution", "services", "service",
+  "group", "groups", "partners", "partner", "associates", "associate",
+  "enterprises", "enterprise", "industries", "industry", "experts",
+  "expert", "specialists", "specialist", "consultants", "consultant",
+  "consulting", "management", "technology", "technologies", "tech",
+  "software", "digital", "marketing", "advertising", "networks",
+  "network", "communications", "communication", "telecom", "wireless",
+  "internet", "web", "online", "cloud", "data", "analytics", "cyber",
+  "staffing", "recruiting", "recruitment", "employment", "jobs", "job",
+  "careers", "career", "institute", "institutes", "foundation",
+  "foundations", "alliance", "alliances", "association",
+  "associations", "society", "societies", "chamber", "union",
+  "seniors", "senior"
+]);
+
+/**
  * Shared tokenization for name matching: strip accents (NFKD plus drop the
  * combining marks), lowercase, then split on anything that is not a letter
  * or digit. Punctuation never blocks a match ("Acme, Inc." matches "this
@@ -190,9 +457,15 @@ function nameTokens(s: string): string[] {
 function mentionsName(text: string, name: string | null | undefined): boolean {
   // A name is matched word by word, where each whitespace-separated word
   // is a group of parts ("re/max" becomes [re, max], "mary-jane" becomes
-  // [mary, jane]). A one-part word matches on its token, as before: "Hi
-  // from Acme" identifies the sender when the business is Acme Dental.
-  // A multi-part word matches only when ALL its parts appear consecutively
+  // [mary, jane]). A distinctive one-part word matches on its token, as
+  // before: "Hi from Acme" identifies the sender when the business is
+  // Acme Dental. A common one-part word (COMMON_NAME_WORDS) matches
+  // only next to another word of the name in the message, so "your
+  // bank statement" does not identify First National Bank and "your
+  // dental appointment" does not identify Smile Dental, while "Smile
+  // Dental here" and "National Bank" do (issue #2315). A common word
+  // that is the name's only word still matches on its token. A
+  // multi-part word matches only when ALL its parts appear consecutively
   // in the message tokens, so "RE/MAX" is no longer identified by a
   // message that merely says "max", and "Five-Star Roofing" is no longer
   // identified by one that merely says "five". A trailing possessive 's
@@ -204,8 +477,10 @@ function mentionsName(text: string, name: string | null | undefined): boolean {
   // "New" in "New Day Dental" never identifies a message that merely
   // says "new", and "Inc." alone never identifies "Acme, Inc.". A one-
   // or two-letter word matches inside unrelated words ("Al" in "also"),
-  // so short words never count as identification.
-  const groups = (name ?? "")
+  // so short words never count as identification on their own, though
+  // they still count as the neighboring word for a common word ("Al
+  // Dental" identifies, "Dental" alone for that name does not).
+  const rawGroups = (name ?? "")
     .split(/\s+/u)
     .map((word) => {
       const parts = nameTokens(word);
@@ -214,27 +489,44 @@ function mentionsName(text: string, name: string | null | undefined): boolean {
       }
       return parts;
     })
-    .filter((parts) => parts.length > 0)
-    .filter((parts) => {
-      const joined = parts.join("");
-      return joined.length >= 3 && !NAME_STOP_WORDS.has(joined);
-    });
+    .filter((parts) => parts.length > 0);
+  const groups = rawGroups.filter((parts) => {
+    const joined = parts.join("");
+    return joined.length >= 3 && !NAME_STOP_WORDS.has(joined);
+  });
   if (groups.length === 0) return false;
-  const textTokens = nameTokens(text);
+  // A possessive 's in the message is not a word of its own either, so
+  // "Today's Homes" tokenizes as [today, homes] and the two common
+  // words stay next to each other.
+  const textTokens = nameTokens(text.replace(/['\u2019]s(?![\p{L}\p{N}])/giu, ""));
   const textSet = new Set(textTokens);
   return groups.some((parts) => {
-    if (parts.length === 1) return textSet.has(parts[0]);
-    for (let i = 0; i + parts.length <= textTokens.length; i++) {
-      let consecutive = true;
-      for (let j = 0; j < parts.length; j++) {
-        if (textTokens[i + j] !== parts[j]) {
-          consecutive = false;
-          break;
+    if (parts.length > 1) {
+      for (let i = 0; i + parts.length <= textTokens.length; i++) {
+        let consecutive = true;
+        for (let j = 0; j < parts.length; j++) {
+          if (textTokens[i + j] !== parts[j]) {
+            consecutive = false;
+            break;
+          }
         }
+        if (consecutive) return true;
       }
-      if (consecutive) return true;
+      return false;
     }
-    return false;
+    const word = parts[0];
+    if (!COMMON_NAME_WORDS.has(word) || rawGroups.length === 1) {
+      return textSet.has(word);
+    }
+    const neighbors = new Set(
+      rawGroups.filter((other) => other !== parts).flatMap((other) => other)
+    );
+    return textTokens.some(
+      (token, i) =>
+        token === word &&
+        ((i > 0 && neighbors.has(textTokens[i - 1])) ||
+          (i + 1 < textTokens.length && neighbors.has(textTokens[i + 1])))
+    );
   });
 }
 

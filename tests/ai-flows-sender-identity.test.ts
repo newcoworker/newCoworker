@@ -253,6 +253,95 @@ describe("findSenderIdentityWarnings", () => {
     ).toHaveLength(1);
   });
 
+  it("warns when only a common word of the name appears (bank, dental, name, today, people)", () => {
+    // Issue #2315: a single common English word from the name is not
+    // distinctive evidence. "your bank statement" does not identify
+    // First National Bank, and neither do the other rows.
+    const rows: Array<[string, string]> = [
+      ["First National Bank", "Hi, your bank statement is ready."],
+      ["Smile Dental", "Hi, your dental appointment is tomorrow."],
+      ["Company Name LLC", "Please confirm your name to continue."],
+      ["Today's Homes", "We will see you today."],
+      ["People's Bank", "We help people like you every day."],
+      ["Smile Dental", "Hi, smile and have a great day."],
+      ["Brian Lane", "Hi, this is Lane."],
+      ["New Day Dental", "Have a great day."],
+      ["Five-Star Roofing", "Your roofing estimate is ready."],
+      ["Acme Dental", "Your dental appointment is tomorrow."],
+      ["Smile Dental", "Dental appointment tomorrow."],
+      ["Smile Dental", "Hi there."],
+      ["Dental", "Hi there."],
+      ["Al Dental", "Hi from Dental."],
+      ["LLC", "Hi from LLC."]
+    ];
+    for (const [businessName, body] of rows) {
+      expect(
+        findSenderIdentityWarnings(defWithSteps([SMS("s1", body)]), { businessName }),
+        `${businessName} / ${body}`
+      ).toHaveLength(1);
+    }
+  });
+
+  it("applies the common-word rule to the owner name too", () => {
+    expect(
+      findSenderIdentityWarnings(defWithSteps([SMS("s1", "Hi, this is Lane.")]), {
+        businessName: "Acme Dental",
+        ownerName: "Brian Lane"
+      })
+    ).toHaveLength(1);
+  });
+
+  it("warns when common name words appear but not next to each other", () => {
+    // Two common words of the name identify only in a row.
+    expect(
+      findSenderIdentityWarnings(
+        defWithSteps([SMS("s1", "Smile today, your dental visit is tomorrow.")]),
+        { businessName: "Smile Dental" }
+      )
+    ).toHaveLength(1);
+  });
+
+  it("identifies from two common name words in a row", () => {
+    const rows: Array<[string, string]> = [
+      ["Smile Dental", "Hi, Smile Dental here."],
+      ["First National Bank", "Hi from First National Bank."],
+      ["First National Bank", "Hi from National Bank."],
+      ["Today's Homes", "Hi from Today's Homes."],
+      ["People's Bank", "Hi from People's Bank."],
+      ["Company Name LLC", "Hi from Company Name LLC."],
+      ["Brian Lane", "Hi, Brian Lane here."],
+      ["Five-Star Roofing", "Hi from Five-Star Roofing."],
+      ["Smile Dental", "Hi, Dental Smile here."],
+      ["Al Dental", "Hi from Al Dental."]
+    ];
+    for (const [businessName, body] of rows) {
+      expect(
+        findSenderIdentityWarnings(defWithSteps([SMS("s1", body)]), { businessName }),
+        `${businessName} / ${body}`
+      ).toEqual([]);
+    }
+  });
+
+  it("identifies from a distinctive word alone, and from a common word that is the whole name", () => {
+    const rows: Array<[string, string]> = [
+      ["Acme", "Hi from Acme."],
+      ["Acme Dental", "Hi from Acme."],
+      ["McDonald's", "Hi from McDonald's."],
+      ["O'Brien", "Hi, O'Brien here."],
+      ["RE/MAX", "Hi from RE/MAX."],
+      ["Brian Lane", "Hi, this is Brian."],
+      // A common word that is the name's only word still counts.
+      ["Dental", "Hi from Dental."],
+      ["The Dental", "Hi from The Dental."]
+    ];
+    for (const [businessName, body] of rows) {
+      expect(
+        findSenderIdentityWarnings(defWithSteps([SMS("s1", body)]), { businessName }),
+        `${businessName} / ${body}`
+      ).toEqual([]);
+    }
+  });
+
   it("matches a business name with punctuation (Acme, Inc.)", () => {
     // Bugbot c66yB4M, #2308 round 6: the whitespace split plus ASCII \b
     // turned "Acme, Inc." into "Acme," and "Inc.", so "this is Acme."
@@ -454,6 +543,18 @@ describe("senderIdentityWarningsForBusiness", () => {
     );
     expect(warnings).toEqual([]);
     expect(getBusiness).toHaveBeenCalledWith("biz-1");
+  });
+
+  it("uses the business name when the row has no owner name", async () => {
+    vi.mocked(getBusiness).mockResolvedValue({
+      name: "Acme Dental",
+      owner_name: null
+    } as never);
+    const warnings = await senderIdentityWarningsForBusiness(
+      "biz-1",
+      defWithSteps([SMS("s1", "Hi from Acme.")])
+    );
+    expect(warnings).toEqual([]);
   });
 
   it("degrades to the no-name check when the business row is missing", async () => {
