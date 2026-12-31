@@ -481,7 +481,10 @@ describe("pauseRunsOnResponse", () => {
     expect(calls.some((c) => c.name === "update")).toBe(false);
   });
 
-  it("wait-consuming runs (excludeRunIds) and test runs never reach the flow lookup", async () => {
+  it("wait-consuming runs of a pauseOnResponse flow and test runs never pause", async () => {
+    // The flow lookup runs for consumed runs too: a wait-for-reply
+    // sequence pauses its waiting run, an explicit pauseOnResponse flow
+    // does not, and only the definition tells them apart.
     const { db, calls } = makeDb([
       {
         data: [
@@ -492,15 +495,16 @@ describe("pauseRunsOnResponse", () => {
           })
         ],
         error: null
-      }
+      },
+      { data: [flowRow("f1", { pauseOnResponse: { days: 5 } })], error: null }
     ]);
     expect(await pauseRunsOnResponse(db, BIZ, LEAD, ["r-consumed"], NOW)).toEqual({
       pausedRuns: 0
     });
-    expect(calls.filter((c) => c.table === "ai_flows")).toHaveLength(0);
+    expect(calls.some((c) => c.name === "update")).toBe(false);
   });
 
-  it("a run awaiting THIS sender's reply is exempt even when its resume lost the race", async () => {
+  it("a run awaiting THIS sender's reply is exempt for pauseOnResponse, even when its resume lost the race", async () => {
     const { db, calls } = makeDb([
       {
         data: [
@@ -511,10 +515,11 @@ describe("pauseRunsOnResponse", () => {
           })
         ],
         error: null
-      }
+      },
+      { data: [flowRow("f1", { pauseOnResponse: { days: 5 } })], error: null }
     ]);
     expect(await pauseRunsOnResponse(db, BIZ, LEAD, [], NOW)).toEqual({ pausedRuns: 0 });
-    expect(calls.filter((c) => c.table === "ai_flows")).toHaveLength(0);
+    expect(calls.some((c) => c.name === "update")).toBe(false);
   });
 
   it("a wait parked on a DIFFERENT number, or with no waiting record, stays pausable", async () => {

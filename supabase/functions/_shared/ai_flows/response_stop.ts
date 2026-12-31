@@ -44,6 +44,20 @@
  * can exclude exactly that message even if its row was inserted after the
  * pause was stamped. Never combined with stopOnResponse or a "replied" goal
  * (rejected at save, like the stop contradiction).
+ *
+ * Wait-for-reply sequences pause by default (Item E, BA Fitness): a
+ * follow-up sequence built from `wait_for_reply` steps parks its canned
+ * nudges for 5 days on any substantive inbound reply, even when the flow
+ * never set pauseOnResponse, and including the run that was waiting on
+ * that reply (its branch logic resumes after the pause; the coworker's
+ * conversational reply is unaffected). A new reply during the pause
+ * extends it. Sequences end only on booking/sign-up (goal jump),
+ * opt-out, or the authored decline branch. Never paused this way: agent
+ * claim waits and owner approvals (human-parked statuses, plus flows
+ * carrying route_to_team / warm_call / approval_gate steps), booked-call
+ * reminders (calendar-triggered flows), and stopOnResponse flows (they
+ * cancel instead). An explicit pauseOnResponse keeps its own days and
+ * its wait exemption; an invalid one is never guessed into the default.
  */
 import { emailIlikePattern } from "../contact_key.ts";
 import {
@@ -54,6 +68,8 @@ import {
   writeResponsePauseTrigger
 } from "../follow_up_cadence.ts";
 import { isTestModeTrigger } from "./test_mode.ts";
+import { isTapbackText } from "../sms_tapback.ts";
+import { isStopKeyword } from "../telnyx_sms_compliance.ts";
 
 /** `context.canceled.by` marker for a stop-on-response cancel. */
 export const STOP_ON_RESPONSE_CANCELED_BY = "stop_on_response";
@@ -227,20 +243,32 @@ export async function pauseRunsOnResponse(
   leadE164: string,
   excludeRunIds: string[] = [],
   nowMs: number = Date.now(),
-  triggerSmsId?: string
+  triggerSmsId?: string,
+  bodyText?: string
 ): Promise<ResponsePauseResult> {
   if (!leadE164) return PAUSE_NOOP;
   try {
-    const runs = await loadSmsResponseRuns(supabase, businessId, leadE164, excludeRunIds);
+    const runs = await loadSmsResponseRuns(supabase, businessId, leadE164);
     if (runs === null || runs.length === 0) return PAUSE_NOOP;
-    const pauseDays = await loadPauseOnResponseFlowDays(supabase, [
-      ...new Set(runs.map((r) => r.flow_id))
-    ]);
-    if (pauseDays.size === 0) return PAUSE_NOOP;
+    const plans = await loadFlowPausePlans(
+      supabase,
+      [...new Set(runs.map((r) => r.flow_id))],
+      isSubstantiveReplyText(bodyText)
+    );
+    if (plans.size === 0) return PAUSE_NOOP;
     let paused = 0;
     for (const run of runs) {
-      const days = pauseDays.get(run.flow_id);
-      if (days === undefined) continue;
+      const plan = plans.get(run.flow_id);
+      if (plan === undefined) continue;
+      // The run whose wait consumed this reply (resumed, or still parked
+      // after a lost race) is exempt for an explicit pauseOnResponse flow,
+      // whose authored branch logic owns the turn. A default wait-sequence
+      // pause parks exactly that run: the reply is the reason its next
+      // canned nudge must wait.
+      const consumedThisReply =
+        excludeRunIds.includes(run.id) || isAwaitingThisSendersReply(run, leadE164);
+      if (consumedThisReply && !plan.includeWaitConsumed) continue;
+      const days = plan.days;
       if (
         await pauseRun(
           supabase,
@@ -273,7 +301,8 @@ export async function pauseRunsOnEmailResponse(
   businessId: string,
   leadEmail: string,
   nowMs: number = Date.now(),
-  triggerEmailId?: string
+  triggerEmailId?: string,
+  bodyText?: string
 ): Promise<ResponsePauseResult> {
   const email = leadEmail.trim().toLowerCase();
   if (!email || !email.includes("@")) return PAUSE_NOOP;
@@ -290,17 +319,22 @@ export async function pauseRunsOnEmailResponse(
       return PAUSE_NOOP;
     }
     const runs = ((data ?? []) as CandidateRun[]).filter(
-      (r) => !isTestModeTrigger(r.context?.trigger as Record<string, unknown> | undefined)
+      (r) =>
+        (STOPPABLE_STATUSES as readonly string[]).includes(r.status) &&
+        !isTestModeTrigger(r.context?.trigger as Record<string, unknown> | undefined)
     );
     if (runs.length === 0) return PAUSE_NOOP;
-    const pauseDays = await loadPauseOnResponseFlowDays(supabase, [
-      ...new Set(runs.map((r) => r.flow_id))
-    ]);
-    if (pauseDays.size === 0) return PAUSE_NOOP;
+    const plans = await loadFlowPausePlans(
+      supabase,
+      [...new Set(runs.map((r) => r.flow_id))],
+      isSubstantiveReplyText(bodyText)
+    );
+    if (plans.size === 0) return PAUSE_NOOP;
     let paused = 0;
     for (const run of runs) {
-      const days = pauseDays.get(run.flow_id);
-      if (days === undefined) continue;
+      const plan = plans.get(run.flow_id);
+      if (plan === undefined) continue;
+      const days = plan.days;
       if (
         await pauseRun(
           supabase,
@@ -329,8 +363,7 @@ export async function pauseRunsOnEmailResponse(
 async function loadSmsResponseRuns(
   supabase: AnyClient,
   businessId: string,
-  leadE164: string,
-  excludeRunIds: string[]
+  leadE164: string
 ): Promise<CandidateRun[] | null> {
   const { data, error } = await supabase
     .from("ai_flow_runs")
@@ -345,23 +378,125 @@ async function loadSmsResponseRuns(
     console.error("response_pause: run lookup", error);
     return null;
   }
+  // Human-parked runs (awaiting_agent claim waits, awaiting_approval
+  // owner approvals) are never candidates, even if a lookup ever returned
+  // one: the status filter above is the query shape, this is the guard.
+  // Wait-consuming runs stay in the page; whether they pause depends on
+  // the flow's plan, decided by the caller.
   return ((data ?? []) as CandidateRun[]).filter(
     (r) =>
-      !excludeRunIds.includes(r.id) &&
-      !isTestModeTrigger(r.context?.trigger as Record<string, unknown> | undefined) &&
-      // Same guard as the stop path: a run parked awaiting THIS sender's
-      // reply owns that reply, pushing its claim out would delay the
-      // authored branch logic that is about to process it.
-      !isAwaitingThisSendersReply(r, leadE164)
+      (STOPPABLE_STATUSES as readonly string[]).includes(r.status) &&
+      !isTestModeTrigger(r.context?.trigger as Record<string, unknown> | undefined)
   );
 }
 
-/** Pause days per flow id for flows whose options.pauseOnResponse is valid. */
-async function loadPauseOnResponseFlowDays(
+/** Days a substantive reply pauses a wait-for-reply follow-up sequence. */
+export const WAIT_SEQUENCE_PAUSE_DAYS = 5;
+
+/**
+ * Is this inbound text a substantive reply, the kind that pauses a
+ * wait-for-reply sequence? Reactions, opt-out keywords (the sequence ends
+ * on those instead), and letter-free answers ("1", an emoji) are not: a
+ * digit answer belongs to the authored branch logic right away. An
+ * unknown body (a caller that cannot pass one) counts as substantive, so
+ * the pause is never skipped for lack of plumbing.
+ */
+export function isSubstantiveReplyText(bodyText?: string | null): boolean {
+  if (bodyText === undefined || bodyText === null) return true;
+  const text = bodyText.trim();
+  if (!text) return false;
+  if (isTapbackText(text)) return false;
+  if (isStopKeyword(text.toUpperCase())) return false;
+  return /\p{L}/u.test(text);
+}
+
+/** Step types a flow definition carries, branch arms included. */
+function collectStepTypes(definition: unknown): Set<string> {
+  const types = new Set<string>();
+  const visit = (steps: unknown): void => {
+    if (!Array.isArray(steps)) return;
+    for (const step of steps) {
+      if (!step || typeof step !== "object") continue;
+      const s = step as { type?: unknown; branches?: unknown; else?: unknown };
+      if (typeof s.type === "string") types.add(s.type);
+      if (Array.isArray(s.branches)) {
+        for (const arm of s.branches) {
+          if (arm && typeof arm === "object") visit((arm as { steps?: unknown }).steps);
+        }
+      }
+      visit(s.else);
+    }
+  };
+  if (definition && typeof definition === "object") {
+    visit((definition as { steps?: unknown }).steps);
+  }
+  return types;
+}
+
+/** Trigger channels a flow definition declares (primary plus extras). */
+function triggerChannels(definition: unknown): string[] {
+  if (!definition || typeof definition !== "object") return [];
+  const def = definition as { trigger?: unknown; triggers?: unknown };
+  const channels: string[] = [];
+  const read = (trigger: unknown): void => {
+    if (trigger && typeof trigger === "object") {
+      const channel = (trigger as { channel?: unknown }).channel;
+      if (typeof channel === "string") channels.push(channel);
+    }
+  };
+  read(def.trigger);
+  if (Array.isArray(def.triggers)) for (const trigger of def.triggers) read(trigger);
+  return channels;
+}
+
+type FlowPausePlan = {
+  /** Days this reply parks the flow's runs. */
+  days: number;
+  /**
+   * True for the default wait-sequence pause: the run whose wait consumed
+   * this reply pauses too. False for an explicit pauseOnResponse, whose
+   * wait-consuming runs stay exempt as before.
+   */
+  includeWaitConsumed: boolean;
+};
+
+/**
+ * How one flow reacts to this reply, or null when it does not pause.
+ * An explicit pauseOnResponse wins with its own days (an invalid one is
+ * never guessed into the default). Otherwise a follow-up sequence built
+ * from wait_for_reply steps pauses 5 days on a substantive reply, unless
+ * it is a claim/approval flow (route_to_team, warm_call, approval_gate),
+ * a booked-call reminder (calendar trigger), or a stopOnResponse flow.
+ */
+function flowPausePlan(definition: unknown, substantive: boolean): FlowPausePlan | null {
+  const def =
+    definition && typeof definition === "object"
+      ? (definition as { options?: Record<string, unknown> })
+      : null;
+  const options =
+    def?.options && typeof def.options === "object" ? def.options : undefined;
+  if (options && "pauseOnResponse" in options) {
+    const days = pauseOnResponseDays(options);
+    return days === null ? null : { days, includeWaitConsumed: false };
+  }
+  if (!substantive) return null;
+  if (options?.stopOnResponse === true) return null;
+  if (triggerChannels(definition).includes("calendar")) return null;
+  const types = collectStepTypes(definition);
+  if (!types.has("wait_for_reply")) return null;
+  if (types.has("route_to_team") || types.has("warm_call") || types.has("approval_gate")) {
+    return null;
+  }
+  return { days: WAIT_SEQUENCE_PAUSE_DAYS, includeWaitConsumed: true };
+}
+
+/** Pause plan per flow id for flows that pause on this reply. */
+async function loadFlowPausePlans(
   supabase: AnyClient,
-  flowIds: string[]
-): Promise<Map<string, number>> {
-  const out = new Map<string, number>();
+  flowIds: string[],
+  substantive: boolean
+): Promise<Map<string, FlowPausePlan>> {
+  const out = new Map<string, FlowPausePlan>();
   const { data, error } = await supabase
     .from("ai_flows")
     .select("id, definition")
@@ -373,9 +508,8 @@ async function loadPauseOnResponseFlowDays(
     return out;
   }
   for (const row of (data ?? []) as Array<{ id: string; definition?: unknown }>) {
-    const def = row.definition as { options?: unknown } | null;
-    const days = pauseOnResponseDays(def?.options);
-    if (days !== null) out.set(row.id, days);
+    const plan = flowPausePlan(row.definition, substantive);
+    if (plan !== null) out.set(row.id, plan);
   }
   return out;
 }

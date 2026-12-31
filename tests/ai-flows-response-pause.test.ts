@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   PAUSE_ON_RESPONSE_PAUSED_BY,
+  isSubstantiveReplyText,
   pauseRunsOnEmailResponse,
   pauseRunsOnResponse
 } from "../supabase/functions/_shared/ai_flows/response_stop";
@@ -118,7 +119,10 @@ describe("pauseRunsOnResponse", () => {
     });
   });
 
-  it("wait-consuming runs (excludeRunIds) and test runs never reach the flow lookup", async () => {
+  it("wait-consuming runs of a pauseOnResponse flow and test runs never pause", async () => {
+    // The flow lookup now runs for consumed runs too: whether they pause
+    // depends on the definition (a wait-for-reply sequence pauses its
+    // waiting run, an explicit pauseOnResponse flow does not).
     const { db, calls } = makeDb([
       {
         data: [
@@ -129,15 +133,16 @@ describe("pauseRunsOnResponse", () => {
           })
         ],
         error: null
-      }
+      },
+      { data: [flowRow("f1", { pauseOnResponse: { days: 5 } })], error: null }
     ]);
     expect(await pauseRunsOnResponse(db, BIZ, LEAD, ["r-consumed"], NOW)).toEqual({
       pausedRuns: 0
     });
-    expect(calls.filter((c) => c.table === "ai_flows")).toHaveLength(0);
+    expect(calls.some((c) => c.name === "update")).toBe(false);
   });
 
-  it("a run awaiting THIS sender's reply is exempt even when its resume lost the race", async () => {
+  it("a run awaiting THIS sender's reply is exempt for pauseOnResponse, even when its resume lost the race", async () => {
     const { db, calls } = makeDb([
       {
         data: [
@@ -148,10 +153,11 @@ describe("pauseRunsOnResponse", () => {
           })
         ],
         error: null
-      }
+      },
+      { data: [flowRow("f1", { pauseOnResponse: { days: 5 } })], error: null }
     ]);
     expect(await pauseRunsOnResponse(db, BIZ, LEAD, [], NOW)).toEqual({ pausedRuns: 0 });
-    expect(calls.filter((c) => c.table === "ai_flows")).toHaveLength(0);
+    expect(calls.some((c) => c.name === "update")).toBe(false);
   });
 
   it("a wait parked on a DIFFERENT number stays pausable", async () => {
@@ -646,5 +652,326 @@ describe("pause trigger recording", () => {
       unknown
     >;
     expect(pause.trigger).toEqual({ channel: "email", id: "log-1" });
+  });
+});
+
+/**
+ * Item E (BA Fitness, Sam Morrill): a follow-up sequence built from
+ * wait_for_reply steps pauses its canned nudges for 5 days on any
+ * substantive inbound reply, even when the flow never set pauseOnResponse
+ * and even when the reply just resumed the waiting run. Agent claim waits,
+ * owner approvals, and booked-call reminders never pause.
+ */
+describe("wait-for-reply sequence pause (Item E)", () => {
+  const SAM_REPLY = "We are in NYC for the holidays but my weight and exercise is going well.";
+
+  function waitFlowRow(
+    id: string,
+    over: {
+      options?: Record<string, unknown>;
+      triggerChannel?: string;
+      extraSteps?: Array<Record<string, unknown>>;
+      steps?: Array<Record<string, unknown>>;
+    } = {}
+  ) {
+    return {
+      id,
+      definition: {
+        version: 1,
+        trigger: { channel: over.triggerChannel ?? "webhook", conditions: [] },
+        steps: over.steps ?? [
+          { id: "s1", type: "send_sms" },
+          { id: "s2", type: "wait_for_reply", phoneVar: "lead_phone" },
+          { id: "s3", type: "classify" },
+          ...(over.extraSteps ?? []),
+          { id: "s4", type: "send_sms" }
+        ],
+        ...(over.options ? { options: over.options } : {})
+      }
+    };
+  }
+
+  it("Sam case: the run the reply just resumed pauses 5 days instead of nudging", async () => {
+    const { db, calls } = makeDb([
+      {
+        data: [
+          runRow({
+            id: "r-sam",
+            status: "queued",
+            context: {
+              vars: { lead_phone: LEAD, reply_text: SAM_REPLY },
+              trigger: { from: "clinic-sheet" },
+              waiting_reply: { from: LEAD, result: "reply" }
+            }
+          })
+        ],
+        error: null
+      },
+      { data: [waitFlowRow("f1")], error: null },
+      { data: [{ id: "r-sam" }], error: null }
+    ]);
+    // excludeRunIds carries the resumed run, exactly as the inbound webhook
+    // passes it. The wait-sequence pause must still park it.
+    expect(
+      await pauseRunsOnResponse(db, BIZ, LEAD, ["r-sam"], NOW, "job-sam", SAM_REPLY)
+    ).toEqual({ pausedRuns: 1 });
+    const update = pauseUpdate(calls);
+    expect(update.status).toBeUndefined();
+    expect(update.earliest_claim_at).toBe(new Date(NOW + FIVE_DAYS_MS).toISOString());
+    const vars = (update.context as Record<string, unknown>).vars as Record<string, unknown>;
+    expect(vars[RESPONSE_PAUSE_VAR]).toBe(String(NOW + FIVE_DAYS_MS));
+    expect(vars.reply_text).toBe(SAM_REPLY);
+    const pause = (update.context as Record<string, unknown>).response_pause as Record<
+      string,
+      unknown
+    >;
+    expect(pause.days).toBe(5);
+  });
+
+  it("a run still awaiting this sender's reply pauses too", async () => {
+    const { db } = makeDb([
+      {
+        data: [
+          runRow({
+            status: "awaiting_reply",
+            context: { vars: {}, trigger: { from: LEAD }, waiting_reply: { from: LEAD } }
+          })
+        ],
+        error: null
+      },
+      { data: [waitFlowRow("f1")], error: null },
+      { data: [{ id: "r1" }], error: null }
+    ]);
+    expect(await pauseRunsOnResponse(db, BIZ, LEAD, [], NOW, undefined, SAM_REPLY)).toEqual({
+      pausedRuns: 1
+    });
+  });
+
+  it("a queued run between nudges pauses, and a nested wait step counts", async () => {
+    const { db } = makeDb([
+      { data: [runRow({ status: "queued" })], error: null },
+      {
+        data: [
+          waitFlowRow("f1", {
+            steps: [
+              {
+                id: "b1",
+                type: "branch",
+                branches: [
+                  { id: "a1", steps: [{ id: "s2", type: "wait_for_reply", phoneVar: "lead_phone" }] }
+                ],
+                else: [{ id: "s3", type: "send_sms" }]
+              }
+            ]
+          })
+        ],
+        error: null
+      },
+      { data: [{ id: "r1" }], error: null }
+    ]);
+    expect(await pauseRunsOnResponse(db, BIZ, LEAD, [], NOW, undefined, SAM_REPLY)).toEqual({
+      pausedRuns: 1
+    });
+  });
+
+  it("a new reply during the pause extends the wait-sequence pause", async () => {
+    const firstEnd = NOW + 3 * RESPONSE_PAUSE_DAY_MS;
+    const secondAt = NOW + 2 * RESPONSE_PAUSE_DAY_MS;
+    const { db, calls } = makeDb([
+      {
+        data: [
+          runRow({
+            context: {
+              vars: { [RESPONSE_PAUSE_VAR]: String(firstEnd) },
+              trigger: { from: LEAD }
+            },
+            earliest_claim_at: new Date(firstEnd).toISOString()
+          })
+        ],
+        error: null
+      },
+      { data: [waitFlowRow("f1")], error: null },
+      { data: [{ id: "r1" }], error: null }
+    ]);
+    expect(
+      await pauseRunsOnResponse(db, BIZ, LEAD, [], secondAt, undefined, "Back home next week")
+    ).toEqual({ pausedRuns: 1 });
+    expect(pauseUpdate(calls).earliest_claim_at).toBe(
+      new Date(secondAt + FIVE_DAYS_MS).toISOString()
+    );
+  });
+
+  it("claim, approval, and booked-call reminder flows never pause", async () => {
+    const flows = [
+      waitFlowRow("f-route", { extraSteps: [{ id: "x", type: "route_to_team" }] }),
+      waitFlowRow("f-warm", { extraSteps: [{ id: "x", type: "warm_call" }] }),
+      waitFlowRow("f-approve", { extraSteps: [{ id: "x", type: "approval_gate" }] }),
+      waitFlowRow("f-cal", { triggerChannel: "calendar" }),
+      waitFlowRow("f-stop", { options: { stopOnResponse: true } })
+    ];
+    for (const flow of flows) {
+      const { db, calls } = makeDb([
+        { data: [runRow({ flow_id: flow.id })], error: null },
+        { data: [flow], error: null }
+      ]);
+      expect(await pauseRunsOnResponse(db, BIZ, LEAD, [], NOW, undefined, SAM_REPLY)).toEqual({
+        pausedRuns: 0
+      });
+      expect(calls.some((c) => c.name === "update")).toBe(false);
+    }
+  });
+
+  it("human-parked runs (claim wait, owner approval) are never paused", async () => {
+    for (const status of ["awaiting_agent", "awaiting_approval"]) {
+      const { db, calls } = makeDb([
+        { data: [runRow({ status })], error: null },
+        { data: [waitFlowRow("f1")], error: null }
+      ]);
+      expect(await pauseRunsOnResponse(db, BIZ, LEAD, [], NOW, undefined, SAM_REPLY)).toEqual({
+        pausedRuns: 0
+      });
+      expect(calls.some((c) => c.name === "update")).toBe(false);
+    }
+  });
+
+  it("non-substantive replies do not pause a wait sequence", async () => {
+    for (const body of ["", "   ", "1", "STOP", "Liked \"Your intro call is still open\"", "\u{1F44D}"]) {
+      const { db, calls } = makeDb([
+        { data: [runRow()], error: null },
+        { data: [waitFlowRow("f1")], error: null }
+      ]);
+      expect(await pauseRunsOnResponse(db, BIZ, LEAD, [], NOW, undefined, body)).toEqual({
+        pausedRuns: 0
+      });
+      expect(calls.some((c) => c.name === "update")).toBe(false);
+    }
+  });
+
+  it("an explicit pauseOnResponse keeps its days and its wait exemption", async () => {
+    // Consumed run of a pauseOnResponse flow: still exempt, as before.
+    const consumed = makeDb([
+      { data: [runRow({ id: "r-consumed" })], error: null },
+      { data: [waitFlowRow("f1", { options: { pauseOnResponse: { days: 3 } } })], error: null }
+    ]);
+    expect(
+      await pauseRunsOnResponse(consumed.db, BIZ, LEAD, ["r-consumed"], NOW, undefined, SAM_REPLY)
+    ).toEqual({ pausedRuns: 0 });
+
+    // A non-consumed run pauses for the flow's own 3 days, not the default 5.
+    const { db, calls } = makeDb([
+      { data: [runRow()], error: null },
+      { data: [waitFlowRow("f1", { options: { pauseOnResponse: { days: 3 } } })], error: null },
+      { data: [{ id: "r1" }], error: null }
+    ]);
+    expect(await pauseRunsOnResponse(db, BIZ, LEAD, [], NOW, undefined, SAM_REPLY)).toEqual({
+      pausedRuns: 1
+    });
+    expect(pauseUpdate(calls).earliest_claim_at).toBe(
+      new Date(NOW + 3 * RESPONSE_PAUSE_DAY_MS).toISOString()
+    );
+  });
+
+  it("an invalid pauseOnResponse is never guessed into the default pause", async () => {
+    const { db, calls } = makeDb([
+      { data: [runRow()], error: null },
+      { data: [waitFlowRow("f1", { options: { pauseOnResponse: { days: 0 } } })], error: null }
+    ]);
+    expect(await pauseRunsOnResponse(db, BIZ, LEAD, [], NOW, undefined, SAM_REPLY)).toEqual({
+      pausedRuns: 0
+    });
+    expect(calls.some((c) => c.name === "update")).toBe(false);
+  });
+
+  it("a substantive email reply pauses a wait sequence; a tapback-style one does not", async () => {
+    const emailRun = () =>
+      runRow({
+        context: { vars: { lead_email: "sam@example.com" }, trigger: { from: "clinic-sheet" } }
+      });
+    const { db } = makeDb([
+      { data: [emailRun()], error: null },
+      { data: [waitFlowRow("f1")], error: null },
+      { data: [{ id: "r1" }], error: null }
+    ]);
+    expect(
+      await pauseRunsOnEmailResponse(db, BIZ, "sam@example.com", NOW, "log-1", SAM_REPLY)
+    ).toEqual({ pausedRuns: 1 });
+
+    const quiet = makeDb([
+      { data: [emailRun()], error: null },
+      { data: [waitFlowRow("f1")], error: null }
+    ]);
+    expect(
+      await pauseRunsOnEmailResponse(quiet.db, BIZ, "sam@example.com", NOW, "log-2", "1")
+    ).toEqual({ pausedRuns: 0 });
+  });
+});
+
+describe("isSubstantiveReplyText and odd definition shapes", () => {
+  it("unknown body counts as substantive; reactions and keywords do not", () => {
+    expect(isSubstantiveReplyText(undefined)).toBe(true);
+    expect(isSubstantiveReplyText(null)).toBe(true);
+    expect(isSubstantiveReplyText("Back home next week")).toBe(true);
+    expect(isSubstantiveReplyText("")).toBe(false);
+    expect(isSubstantiveReplyText("2")).toBe(false);
+    expect(isSubstantiveReplyText("unsubscribe")).toBe(false);
+  });
+
+  it("odd definitions never pause and never throw", async () => {
+    const definitions: unknown[] = [
+      null,
+      "nope",
+      { steps: "nope" },
+      { trigger: "sms", steps: [null, "x", { type: 7 }] },
+      {
+        trigger: { channel: "webhook" },
+        triggers: [{ channel: "calendar" }],
+        steps: [{ id: "s", type: "wait_for_reply" }]
+      },
+      {
+        trigger: { channel: "webhook" },
+        steps: [
+          {
+            id: "b",
+            type: "branch",
+            branches: [null, { steps: "nope" }],
+            else: [{ id: "s", type: "send_sms" }]
+          }
+        ]
+      }
+    ];
+    for (const definition of definitions) {
+      const { db, calls } = makeDb([
+        { data: [runRow()], error: null },
+        { data: [{ id: "f1", definition }], error: null }
+      ]);
+      expect(
+        await pauseRunsOnResponse(db, BIZ, LEAD, [], NOW, undefined, "Back home next week")
+      ).toEqual({ pausedRuns: 0 });
+      expect(calls.some((c) => c.name === "update")).toBe(false);
+    }
+  });
+
+  it("a non-object options value does not block the wait-sequence pause", async () => {
+    const { db } = makeDb([
+      { data: [runRow()], error: null },
+      {
+        data: [
+          {
+            id: "f1",
+            definition: {
+              trigger: { channel: 7 },
+              triggers: "nope",
+              options: "nope",
+              steps: [{ id: "s", type: "wait_for_reply" }]
+            }
+          }
+        ],
+        error: null
+      },
+      { data: [{ id: "r1" }], error: null }
+    ]);
+    expect(
+      await pauseRunsOnResponse(db, BIZ, LEAD, [], NOW, undefined, "Back home next week")
+    ).toEqual({ pausedRuns: 1 });
   });
 });
