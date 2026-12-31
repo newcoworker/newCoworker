@@ -208,3 +208,26 @@ export const PLAIN_ACTION_LINE =
  */
 export const END_CALL_STAY_SILENT =
   "When a live person is on the line, that goodbye is required, and it is the last thing you say. On that turn the only tool call is `end_call`: do not call any other tool along with it. After the goodbye, call `end_call` and do not speak again. Do not say the word tool, do not say you are hanging up, ending the call, or running a check, and do not say anything the result says. Never call `end_call` before that goodbye has been spoken. If the other party is a recording, this goodbye rule does not apply: follow the recording rule, do not add a goodbye, and do not call `end_call` unless that rule tells you to.";
+
+/**
+ * Connecting is the statement; "out" needs a record.
+ *
+ * Amy Laidlaw Real Estate, Dec 21 2026: a caller asked for Amy, there was
+ * no time-off record, and the AI said "Amy is out right now, but I'm
+ * happy to help you or get someone from the team to connect. I'm
+ * connecting you with Amy." The transfer then succeeded. The model
+ * invented an out/unavailable filler before the transfer and contradicted
+ * it in the same breath. The deterministic half is
+ * transfer-availability-guard.ts, which suppresses that exact
+ * contradiction in the spoken turn; this line is the prompt half, shared
+ * by every persona so no builder misses it.
+ *
+ * The record clause is what keeps a real absence speakable: when the
+ * briefing or a tool result on this call actually says someone is out,
+ * saying so (and rerouting or taking a message) stays correct. What is
+ * banned is inventing the absence, above all as filler on the way to
+ * connecting the caller to that same person. The interpreter carve-out
+ * matches ONE_VOICE_LINE: relaying a real person's words is the job.
+ */
+export const TRANSFER_AVAILABILITY_LINE =
+  "When you are about to connect or transfer the caller to a person, say you are connecting them to that person, for example 'I'm connecting you with Amy now', and nothing about whether that person is in or out. Do not say a person is out, away, unavailable, or not in unless a real availability or time-off record in your briefing or a tool result on this call says so. Do not invent an out or unavailable filler before a transfer, and never say someone is out in the same breath as connecting the caller to them. If you do not know whether they are in, just say you are connecting the caller and let the transfer find out. In interpreter mode, relay what a real person actually said.";

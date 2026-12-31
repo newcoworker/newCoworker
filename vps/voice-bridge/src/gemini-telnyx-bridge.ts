@@ -56,6 +56,12 @@ import {
   type ProtocolLeakViolation
 } from "./protocol-leak-firewall.js";
 import {
+  createTransferAvailabilityGuard,
+  FALSE_OUT_SUPPRESSED_CUE,
+  type FalseOutViolation,
+  type TransferAvailabilityGuard
+} from "./transfer-availability-guard.js";
+import {
   AVAILABILITY_SUPPRESSED_CUE,
   confirmationViolates,
   recordVerifiedSlots
@@ -1421,6 +1427,17 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
    */
   const protocolFirewall: ProtocolLeakFirewall = createProtocolLeakFirewall();
   let protocolCuesSent = 0;
+  /**
+   * INVENTED-OUT TRANSFER GUARD. Always on, like the protocol firewall:
+   * "Amy is out right now ... I'm connecting you with Amy" (Dec 21 2026,
+   * no time-off record, transfer then succeeded) is never legitimate
+   * speech. The detector fires only on that contradiction in one turn, so
+   * a real availability statement and a reroute to a teammate pass
+   * through. See transfer-availability-guard.ts.
+   */
+  const transferAvailabilityGuard: TransferAvailabilityGuard =
+    createTransferAvailabilityGuard();
+  let falseOutCuesSent = 0;
   /** Starts calendar_find_slots or a successful book actually returned. */
   const verifiedAvailability: string[] = [];
   let availabilityCuesSent = 0;
@@ -1549,6 +1566,42 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
         session.sendRealtimeInput({ text: PROTOCOL_LEAK_SUPPRESSED_CUE });
       } catch (err) {
         console.error("gemini-bridge: protocol-leak cue failed", err);
+      }
+    }
+  };
+
+  /**
+   * The model called the transfer target out/unavailable in the same turn
+   * it connected the caller to them. Same order as the other firewalls:
+   * clear queued audio first, suppress the rest of the turn, then cue the
+   * connecting line the caller should have heard. The transfer itself is
+   * untouched: the tool call may already be ringing, and the gate refuses
+   * a duplicate if the cue makes the model call it again.
+   */
+  const handleFalseOut = (violation: FalseOutViolation): void => {
+    suppressTurnAudio = true;
+    try {
+      const clearSock = openMediaSocket();
+      if (clearSock) clearSock.send(telnyxClearMessage());
+    } catch (err) {
+      console.error("gemini-bridge: telnyx clear failed", err);
+    }
+    console.error("gemini-bridge: suppressed invented out before transfer", {
+      callControlId: opts.callControlId,
+      subject: violation.subject,
+      muted: modelAudioMuted
+    });
+    emitDiag("voice_bridge_false_out_suppressed", {
+      subject: violation.subject,
+      turn_chars: violation.turnText.length,
+      muted: modelAudioMuted
+    });
+    if (!modelAudioMuted && falseOutCuesSent < GUARD_MAX_CUES) {
+      falseOutCuesSent++;
+      try {
+        session.sendRealtimeInput({ text: FALSE_OUT_SUPPRESSED_CUE });
+      } catch (err) {
+        console.error("gemini-bridge: false-out cue failed", err);
       }
     }
   };
@@ -2815,6 +2868,17 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
           if (leaks.length > 0) handleProtocolLeak(leaks);
         }
         if (transcriptFrame.turnComplete) protocolFirewall.endAssistantTurn();
+        // INVENTED-OUT TRANSFER GUARD, before the audio loop for the same
+        // reason as the firewalls above: a same-message contradiction
+        // never reaches the wire, and late transcription still clears the
+        // unplayed queue and suppresses the rest of the turn.
+        if (transcriptFrame.assistantText) {
+          const falseOut = transferAvailabilityGuard.noteAssistantText(
+            transcriptFrame.assistantText
+          );
+          if (falseOut) handleFalseOut(falseOut);
+        }
+        if (transcriptFrame.turnComplete) transferAvailabilityGuard.endAssistantTurn();
         // SELLER-PITCH GUARD, before the audio loop like the firewalls
         // above: a buyer (or unknown-type) lead never hears a valuation
         // pitch on an outbound call. Same clear-and-suppress ordering.

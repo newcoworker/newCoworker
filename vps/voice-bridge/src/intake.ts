@@ -19,7 +19,8 @@ import {
   NO_INVENTED_CONTACT_LINE,
   NO_INVENTED_FIGURE_LINE,
   ONE_VOICE_LINE,
-  RECORDED_SYSTEM_LINE
+  RECORDED_SYSTEM_LINE,
+  TRANSFER_AVAILABILITY_LINE
 } from "./call-integrity-lines.js";
 import {
   customerLanguageLine,
@@ -768,7 +769,8 @@ export function intakeSystemInstruction(
     ONE_VOICE_LINE,
     RECORDED_SYSTEM_LINE,
     NO_INVENTED_CONTACT_LINE,
-    NO_INVENTED_FIGURE_LINE
+    NO_INVENTED_FIGURE_LINE,
+    TRANSFER_AVAILABILITY_LINE
   );
   lines.push(currentDateTimeLine(new Date(), callTimezone));
   if (salesModeNote?.trim()) lines.push(salesModeNote.trim());
