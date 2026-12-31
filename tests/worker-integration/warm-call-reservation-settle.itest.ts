@@ -48,9 +48,10 @@ async function reserve(db: SupabaseClient, businessId: string, periodStart: stri
     p_business_id: businessId,
     p_call_control_id: callControlId,
     p_tier: "standard",
-    // The suite holds several in-flight legs at once (a finished one, a live
-    // one, and an aged grant). 3 is the old probe cap and refuses the fourth.
-    p_max_concurrent: 10,
+    // The suite holds several in-flight legs at once (finished, live,
+    // aged-grant, transferred, and done-handoff-grace cases). 3 is the old
+    // probe cap and refuses later fixtures.
+    p_max_concurrent: 20,
     p_stripe_period_start: periodStart,
     p_tier_cap_seconds: TIER_CAP_SECONDS
   });
