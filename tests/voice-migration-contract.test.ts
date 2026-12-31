@@ -935,3 +935,52 @@ describe("voice single-leg transfer marker migration", () => {
     );
   });
 });
+
+const voiceHandoffDoneSweepGraceMigration = readFileSync(
+  join(
+    repoRoot,
+    "supabase/migrations/20261231090040_voice_handoff_done_sweep_grace.sql"
+  ),
+  "utf8"
+);
+
+describe("voice handoff done sweep grace migration", () => {
+  it("graces a done handoff before every finished-reservation arm", () => {
+    expect(voiceHandoffDoneSweepGraceMigration).toMatch(
+      /create or replace function voice_sweep_finished_reservations\(\)\s+returns jsonb\s+language plpgsql\s+security definer\s+set search_path = pg_catalog, public/
+    );
+    expect(voiceHandoffDoneSweepGraceMigration).toMatch(
+      /from voice_handoff_sessions done_recent\s+where done_recent\.call_control_id = r\.call_control_id\s+and done_recent\.status = 'done'\s+and coalesce\(\s+done_recent\.updated_at,\s+done_recent\.created_at,\s+r\.created_at\s+\) > now\(\) - interval '2 minutes'/
+    );
+    // The grace is a top-level exclusion, so ended-media and
+    // abandoned-transfer arms cannot bypass it.
+    expect(
+      voiceHandoffDoneSweepGraceMigration.indexOf("done_recent.status = 'done'")
+    ).toBeLessThan(
+      voiceHandoffDoneSweepGraceMigration.indexOf("Handoff session finished")
+    );
+    expect(voiceHandoffDoneSweepGraceMigration).toMatch(
+      /'settled', n,\s*'ids', to_jsonb\(ids\),\s*'unsettled', unsettled,\s*'unsettled_ids', to_jsonb\(unsettled_ids\)/s
+    );
+    expect(voiceHandoffDoneSweepGraceMigration).toMatch(
+      /comment on function voice_sweep_finished_reservations\(\)/
+    );
+    expect(voiceHandoffDoneSweepGraceMigration).toMatch(
+      /grant execute on function voice_sweep_finished_reservations\(\) to service_role/
+    );
+    // Scoped change: no maintenance bundle, finalize, stale sweep,
+    // zombie sweep, or billing rewrite.
+    expect(voiceHandoffDoneSweepGraceMigration).not.toMatch(
+      /create or replace function voice_run_maintenance_sweeps/
+    );
+    expect(voiceHandoffDoneSweepGraceMigration).not.toMatch(
+      /create or replace function voice_try_finalize_settlement/
+    );
+    expect(voiceHandoffDoneSweepGraceMigration).not.toMatch(
+      /create or replace function voice_sweep_stale_settlements/
+    );
+    expect(voiceHandoffDoneSweepGraceMigration).not.toMatch(
+      /create or replace function voice_sweep_zombie_active_sessions/
+    );
+  });
+});
