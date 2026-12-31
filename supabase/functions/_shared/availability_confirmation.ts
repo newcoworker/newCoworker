@@ -65,6 +65,63 @@ const ZONE_PATTERNS: Array<{ re: RegExp; tz: string }> = [
 ];
 
 const CLOCK_RE = /\b(\d{1,2})(?::([0-5]\d))?\s*(a\.m\.|p\.m\.|am|pm)?\b/gi;
+/**
+ * A following quantity or unit makes a bare number a count, not a
+ * clock: "after 3 people", "after 3 minutes", "after 3%". Anything
+ * else after a bare hour is treated as temporal, never guessed at.
+ */
+const QUANTITY_AFTER_BARE_HOUR_RE =
+  /^\s*(?:%|\.\d|\/\d|(?:people|persons?|guests?|kids?|children|child|adults?|dollars?|bucks?|cents?|percent|minutes?|mins?|seconds?|secs?|hours?|hrs?|days?|weeks?|months?|years?|times?|items?|units?|seats?|spots?|tables?|cars?|rooms?|beds?|baths?|miles?|pounds?|lbs|pages?|questions?|messages?|texts?|calls?|appointments?|sessions?|visits?|classes|lessons?|tickets?|members?|clients?|customers?|leads?|employees?|students?|patients?|dogs?|cats?|pets?|more|other|of)\b)/;
+
+/**
+ * A clock range ("3-5pm", "9am-5pm", "15:00-16:00", "3 to 5pm", a
+ * dash range written with an en or em dash, or a bare range after a
+ * relation word: "after 3-5"). A range is not one of the clock forms
+ * this parser reads completely, so an availability question naming
+ * one stays unverified rather than dropping one end and narrowing or
+ * widening the window (Bugbot, PR #2590). A bare quantity range
+ * ("after 3-5 people") is a count, not a clock range, so a quantity
+ * suffix after the bare range end excludes that match. Dash variants
+ * are unicode escapes
+ * so the source carries no literal dash glyph.
+ */
+const CLOCK_RANGE_RE = new RegExp(
+  "\\b\\d{1,2}(?::[0-5]\\d|\\s?(?:a\\.m\\.|p\\.m\\.|am|pm))" +
+    "\\s?(?:-|\\u2013|\\u2014|\\s+to\\s+)\\s?\\d{1,2}(?::[0-5]\\d)?" +
+    "(?:\\s?(?:a\\.m\\.|p\\.m\\.|am|pm))?\\b" +
+    "|\\b\\d{1,2}(?::[0-5]\\d)?\\s?(?:-|\\u2013|\\u2014|\\s+to\\s+)" +
+    "\\s?\\d{1,2}(?::[0-5]\\d|\\s?(?:a\\.m\\.|p\\.m\\.|am|pm))\\b" +
+    "|\\b(?:after|before|at|by)\\s+\\d{1,2}\\s?(?:-|\\u2013|\\u2014)" +
+    "\\s?\\d{1,2}\\b" +
+    "(?!" +
+    QUANTITY_AFTER_BARE_HOUR_RE.source.slice(1) +
+    ")"
+);
+
+/**
+ * A bare dash range with no clock marker counts as an unread clock
+ * range when a time relation word sits right before it ("at 3-5",
+ * "from 3-5", "between 3-5", "until 3-5", "during 3-5", "through
+ * 3-5", "from 3 to 5", "between 3 and 5"); CLOCK_RANGE_RE above
+ * covers the am/pm and HH:MM forms. Any relation word counts, not
+ * just at/from/between: a range after until/during/through was
+ * dropped and the whole day judged instead of the asked range
+ * (Bugbot, PR #2590). Any other bare dash range is not read as a
+ * clock at all: a party size or other count in the same turn
+ * ("tomorrow, party of 4-6", "tomorrow for 2-3 kids", a bare
+ * "tomorrow 3-5") must not turn a clear day window unverified and
+ * skip the calendar read. A quantity suffix ("between 2-3 kids",
+ * "until 2-3 kids") is a count even after a relation word and does
+ * not count.
+ */
+const BARE_RANGE_RE = new RegExp(
+  "\\b(?:at|from|between|until|till|during|through|before|after|by|around)" +
+    "\\s+\\d{1,2}(?:\\s?(?:-|\\u2013|\\u2014)\\s?|\\s+(?:to|and)\\s+)" +
+    "\\d{1,2}\\b(?!" +
+    QUANTITY_AFTER_BARE_HOUR_RE.source.slice(1) +
+    ")"
+);
+
 const WEEKDAYS = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"];
 const BOOKING_URL_RE =
   /https?:\/\/[^\s)]*(?:calendly\.com|cal\.com|setmore\.com|acuityscheduling\.com|vagaro\.com|newcoworker\.com\/s\/|\/book\/)/i; // pragma: allowlist secret
@@ -268,6 +325,17 @@ export function parseRequestedInstants(
     const minutes = match[2] !== undefined ? Number(match[2]) : 0;
     const ampm = match[3];
     const raw = match[0];
+    // A bare hour before a quantity or unit is a count, not a
+    // clock, even after at/by: "by 3 minutes" names no time. An
+    // explicit HH:MM is a clock even before a count noun: "the 3:30
+    // appointment" must not be dropped (lupe review, PR #2590).
+    if (
+      !ampm &&
+      match[2] === undefined &&
+      QUANTITY_AFTER_BARE_HOUR_RE.test(text.slice(index + raw.length))
+    ) {
+      continue;
+    }
     if (!ampm && match[2] === undefined && !bareHourIsTime(text, index, raw)) continue;
     const hour = to24(rawHour, ampm);
     if (hour === null) continue;
@@ -860,6 +928,576 @@ function formatList(slots: SlotInstant[], timeZone: string): string {
   return `${labels.slice(0, -1).join(", ")}, and ${labels[labels.length - 1]}`;
 }
 
+
+export type AvailabilityQuestionWindow =
+  | {
+      status: "ok";
+      earliestMs: number;
+      latestMs: number;
+      label: string;
+      timezone: string;
+    }
+  | {
+      status: "unverified";
+      detail: "timezone_unclear" | "window_unclear" | "window_past";
+      label: string;
+      timezone: string | null;
+    };
+
+// Real time context only. A bare relation word ("on", "by", "before",
+// "after") is never temporal by itself: "available on Amazon" and
+// "availability on the 2nd floor" name a place or object, not a
+// booking window. The relation counts only through the real day,
+// segment, holiday, date, or clock that follows it (lupe review,
+// PR #2590).
+const AVAILABILITY_TEMPORAL_RE =
+  /\b(?:today|tonight|tomorrow|week|weekend|monday|tuesday|wednesday|thursday|friday|saturday|sunday|christmas|new\s+year|thanksgiving|halloween|morning|afternoon|evening|noon|midnight)\b|\b\d{1,2}\/\d{1,2}(?:\/\d{2,4})?\b|\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+\d{1,2}(?:st|nd|rd|th)?\b|\b\d{1,2}(?:st|nd|rd|th)?\s+(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b|\b\d{1,2}(?:st|nd|rd|th)(?:\s?(?:-|\u2013|\u2014)\s?|\s+(?:to|or|and|through)\s+)\d{1,2}(?:st|nd|rd|th)\b/i;
+
+// "Anything" alone is not an availability ask: "anything on the
+// pricing?" and "anything by the pool?" carry only a bare relation
+// word, no date or time. It counts only beside a real date/time token
+// the window parser honors (a day, segment, holiday, or date form) or
+// an explicit availability/booking term (lupe review, PR #2590).
+const AVAILABILITY_ANYTHING_RE =
+  /\b(?:today|tonight|tomorrow|week|weekend|monday|tuesday|wednesday|thursday|friday|saturday|sunday|christmas|new\s+year|thanksgiving|halloween|independence\s+day|july\s+fourth|valentine|morning|afternoon|evening|noon|midnight|open|available|availability|openings?|slots?|book(?:ing|ed)?|appointments?|schedul(?:e|ed|ing)|times?)\b|\b\d{1,2}\/\d{1,2}(?:\/\d{2,4})?\b|\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+\d{1,2}(?:st|nd|rd|th)?\b|\b\d{1,2}(?:st|nd|rd|th)?\s+(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b|\b\d{1,2}(?:st|nd|rd|th)(?:\s?(?:-|\u2013|\u2014)\s?|\s+(?:to|or|and|through)\s+)\d{1,2}(?:st|nd|rd|th)\b/i;
+
+function availabilityQuestionText(customerText: string): string {
+  return currentCustomerTurn(customerText)
+    .replace(/[\u2018\u2019\u02BC]/g, "'")
+    .trim();
+}
+
+/**
+ * Day-first May is a month only in a clear date form: capitalized
+ * "May" followed by a year, a timezone, clause-ending punctuation,
+ * or the end of the text, or capitalized "May" after "of" or "in"
+ * ("2 May 2027", "2 May PST", "2 May?", "2nd of May"). A number
+ * plus the verb "may be" or "may have" ("2 may be free") is not a
+ * date and never spoils another clear day. Every other masked
+ * number plus "may" form, including all-caps "MAY" and a doubtful
+ * capitalized form ("2 May please"), leaves a sentinel so the
+ * window stays unclear instead of collapsing to another single
+ * day. An ordinal range before a place or rank noun ("3rd or 4th
+ * floor/place/row/grade/level/unit/suite/apt") is never date
+ * context either. Collapse whitespace first, then use literal
+ * single spaces in these regexes, so repeated spaces cannot make
+ * matching polynomial (CodeQL, Bugbot, PR #2590).
+ */
+function normalizeAvailabilityDateText(text: string): string {
+  const collapsed = text.replace(/\s+/g, " ");
+  const maskFalseDateForms = (segment: string): string =>
+    segment
+      .replace(
+        /\b\d{1,2}(?:st|nd|rd|th)? (?:(?:of|in) )?may\b(?= (?:be|have)\b)/gi,
+        (match) => " ".repeat(match.length)
+      )
+      .replace(
+        /\b\d{1,2}(?:st|nd|rd|th)? (?:(?:of|in) )?may\b/gi,
+        " unclearmaydate "
+      )
+      .replace(
+        /\b\d{1,2}(?:st|nd|rd|th)(?: ?(?:-|\u2013|\u2014) ?| (?:to|or|and|through) )\d{1,2}(?:st|nd|rd|th) (?:floor|place|row|grade|level|unit|suite|apt)s?\b/gi,
+        (match) => " ".repeat(match.length)
+      );
+  let normalized = "";
+  let lastIndex = 0;
+  for (const match of collapsed.matchAll(
+    /\b(\d{1,2}(?:st|nd|rd|th)?) (?:(?:of|in) May\b|May(?=,? \d{4}\b| ?(?:[?.!,;:]|$)|,? (?:(?:[Pp][Ss][Tt]|[Pp][Dd][Tt]|[Pp][Tt]|[Ee][Ss][Tt]|[Ee][Dd][Tt]|[Ee][Tt]|[Cc][Ss][Tt]|[Cc][Dd][Tt]|[Cc][Tt]|[Mm][Ss][Tt]|[Mm][Dd][Tt]|[Mm][Tt]|[Hh][Kk][Tt]|[Uu][Tt][Cc]|[Gg][Mm][Tt]|[Pp]acific|[Ee]astern|[Cc]entral|[Mm]ountain)(?: [Tt]ime)?|[Hh]ong [Kk]ong|[Aa]merica\/[Ll]os_[Aa]ngeles|[Aa]merica\/[Nn]ew_[Yy]ork|[Aa]merica\/[Cc]hicago|[Aa]merica\/[Dd]enver|[Aa]sia\/[Hh]ong_[Kk]ong)\b))/g
+  )) {
+    normalized += maskFalseDateForms(collapsed.slice(lastIndex, match.index)) + `${match[1]} may`;
+    lastIndex = (match.index as number) + match[0].length;
+  }
+  normalized += maskFalseDateForms(collapsed.slice(lastIndex));
+  return normalized.toLowerCase();
+}
+
+/**
+ * "Good morning" is a greeting, not the asked segment: drop the
+ * segment word from the greeting phrase so "Good morning! Anything
+ * tomorrow?" asks about tomorrow, not tomorrow morning, and a
+ * greeting alone never makes "anything" an availability ask. A real
+ * segment later in the turn ("good morning, anything tomorrow
+ * afternoon?") still counts (lupe review, PR #2590). The greeting
+ * segment is never temporal context either: "Good morning, are you
+ * available to talk?" is not an availability question, because the
+ * only time word is the greeting (Bugbot, PR #2590). An explicit
+ * ask beside a greeting ("Good morning, any openings?", "Good
+ * morning, what times are open?") still counts through its own
+ * booking words, never through the greeting.
+ */
+function stripGreetingSegment(lower: string): string {
+  return lower.replace(/\bgood\s+(?:morning|afternoon|evening)\b/g, "good");
+}
+
+/**
+ * True when the current lead turn asks whether a booking time is open.
+ * Product stock and a bare "are you available to talk" with no booking
+ * context are not calendar questions. A named person, a schedule word, or
+ * a time window supplies that context.
+ */
+export function customerTurnAsksAvailability(customerText: string): boolean {
+  const text = availabilityQuestionText(customerText);
+  const lower = text.toLowerCase();
+  if (!lower) return false;
+  if (/\b(?:in stock|available to (?:buy|purchase|order)|availability of (?:the|this|that) (?:product|item))\b/.test(lower)) {
+    return false;
+  }
+  // A clock bound is a real time token even when the hour is bare or
+  // HH:MM with no am/pm: "anything after 3" and "anything after 3:30"
+  // ask about open times (Bugbot, PR #2590). A clock range counts
+  // through its explicit clock end.
+  // A quantity phrase is not a clock: "anything after 3 people" and
+  // "anything after 3 minutes" name a count, so a bound candidate
+  // followed by a quantity suffix (or a quantity range) does not
+  // count, and only an explicit clock form (HH:MM or an am/pm clock)
+  // counts with no relation word (Bugbot, PR #2590).
+  const clockContext =
+    new RegExp(
+      "\\b(?:before|after|by|at)\\s+\\d{1,2}(?::[0-5]\\d)?" +
+        "(?:\\s?(?:a\\.m\\.|p\\.m\\.|am|pm))?\\b(?!" +
+        QUANTITY_AFTER_BARE_HOUR_RE.source.slice(1) +
+        ")(?!\\s?(?:-|\\u2013|\\u2014)\\s?\\d{1,2}" +
+        QUANTITY_AFTER_BARE_HOUR_RE.source.slice(1) +
+        ")"
+    ).test(lower) ||
+    /\b\d{1,2}(?::[0-5]\d|\s?(?:a\.m\.|p\.m\.|am|pm))\b/.test(lower) ||
+    hasBareHourZoneClock(lower);
+  // Temporal context reads the greeting-stripped text: the segment
+  // word inside "good morning/afternoon/evening" is a greeting, not
+  // a time window, so it cannot supply booking context by itself.
+  const dateContext = stripGreetingSegment(normalizeAvailabilityDateText(text));
+  const temporal = AVAILABILITY_TEMPORAL_RE.test(dateContext) || clockContext;
+  // "Available/availability" followed by a relation word and a
+  // non-time object names a place, color, or count, never a booking
+  // window: "available on Amazon", "availability on the 2nd floor",
+  // "available in blue", "availability after 3 people". A real day,
+  // segment, holiday, date, clock, or booking noun after the
+  // relation still counts through temporal or booking context.
+  const nonTimeAvailabilityObject =
+    /\b(?:available|availability)\s+(?:on|in|by|before|after)\s+(?!(?:the\s+)?(?:today|tonight|tomorrow|this|next|week|weekend|monday|tuesday|wednesday|thursday|friday|saturday|sunday|morning|afternoon|evening|noon|midnight|christmas|new\s+year|thanksgiving|halloween|independence\s+day|july\s+fourth|valentine|appointments?|openings?|slots?|calendar|schedule|jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?|\d))/i.test(
+      lower
+    ) ||
+    /\b(?:available|availability)\s+(?:on|in|by|before|after)\s+(?:the\s+)?\d{1,2}(?:st|nd|rd|th)\s+floor\b/.test(
+      lower
+    ) ||
+    new RegExp(
+      "\\b(?:available|availability)\\s+(?:on|in|by|before|after)\\s+(?:the\\s+)?\\d{1,2}" +
+        QUANTITY_AFTER_BARE_HOUR_RE.source.slice(1)
+    ).test(lower);
+  // A standalone business-time ask needs no separate window: "any
+  // availability?", "what is your availability?", "are you
+  // available?", "any openings/slots/appointments?" (lupe review,
+  // PR #2590). It counts only when nothing follows except
+  // punctuation, or the tail is a real time or booking context.
+  // A product, stock, size, color, or other object tail is not a
+  // calendar ask, and "next available" counts only alone or beside
+  // an appointment, slot, time, opening, day, or date. A greeting
+  // before it adds nothing, and "are you available to talk?" stays
+  // a non-ask because the bare form must end the clause.
+  const standaloneAvailabilityAsk =
+    /\b(?:any\s+availability|what(?:'s|\s+is)\s+(?:your|the)\s+availability|do\s+you\s+have\s+(?:any\s+)?availability|when\s+(?:are\s+you|is\s+(?!the\b|this\b|that\b|it\b|a\b|an\b)[a-z]+)\b[^.?!]{0,60}\bavailable)(?=\s*(?:[?.!,;:]|$)|\s+(?:(?:on|in|for|before|after|by|at)\s+)?(?:an?\s+|the\s+)?(?:today|tonight|tomorrow|this|next|week|weekend|monday|tuesday|wednesday|thursday|friday|saturday|sunday|morning|afternoon|evening|noon|midnight|christmas|new\s+year|thanksgiving|halloween|independence\s+day|july\s+fourth|valentine|appointments?|openings?|slots?|calendar|schedule|times?|days?|dates?|jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?|\d{1,2}(?::[0-5]\d|\s?(?:a\.m\.|p\.m\.|am|pm))|\d{1,2}\/\d{1,2})\b)|\bare\s+you\s+available\s*(?=[?.!]|$)|\bnext\s+available(?:\s+(?:appointments?|slots?|times?|openings?|days?|dates?|today|tonight|tomorrow|monday|tuesday|wednesday|thursday|friday|saturday|sunday|jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?|\d{1,2}(?::[0-5]\d|\s?(?:a\.m\.|p\.m\.|am|pm))|\d{1,2}\/\d{1,2}))?(?=\s*(?:[?.!,;:]|$))/.test(
+      lower
+    );
+  const standaloneBookingAsk =
+    /\bany\s+(?:openings?|slots?|appointments?|times?)\b|\bdo\s+you\s+have\s+(?:any\s+)?(?:openings?|slots?|appointments?)\b|\b(?:earliest|next)\s+(?:opening|slot|appointment)\b/.test(
+      lower
+    );
+  if ((standaloneAvailabilityAsk && !nonTimeAvailabilityObject) || standaloneBookingAsk) {
+    return true;
+  }
+  const bookingContext =
+    temporal ||
+    /\b(?:calendar|schedule|appointments?|booking|book|slots?|openings?|call|meeting|session|visit)\b/.test(
+      lower
+    ) ||
+    /\b(?:open|free)\s+(?:times?|slots?|days?)\b/.test(lower) ||
+    /\bwhat\s+(?:times?|days?)\b[^.?!]{0,60}\b(?:open|available|free)\b/.test(lower) ||
+    /\bwhen\s+(?:are\s+you|is\s+(?!the\b|this\b|that\b|it\b|a\b|an\b)[a-z]+)\b[^.?!]{0,60}\b(?:open|available|free)\b/.test(lower);
+  const explicitAvailability = /\b(?:availability|available)\b/.test(lower);
+  const explicitBooking =
+    /\b(?:openings?|open\s+(?:times?|slots?|days?)|free\s+(?:times?|slots?|days?))\b/.test(lower) ||
+    /\banything\s+open\b/.test(lower) ||
+    /\bany\s+(?:openings?|slots?|times?|appointments?)\b/.test(lower) ||
+    /\bwhat\s+(?:times?|days?)\b[^.?!]{0,60}\b(?:open|available|free)\b/.test(lower) ||
+    /\bwhen\s+(?:are\s+you|is\s+(?!the\b|this\b|that\b|it\b|a\b|an\b)[a-z]+)\b[^.?!]{0,60}\b(?:open|free)\b/.test(lower) ||
+    /\b(?:earliest|next)\s+(?:opening|slot|appointment)\b/.test(lower);
+  if (((explicitAvailability && !nonTimeAvailabilityObject) || explicitBooking) && bookingContext) {
+    return true;
+  }
+  const anything = /\banything\b/.test(lower);
+  // "Anything" still reads the greeting-stripped text: a greeting
+  // segment alone ("Good morning! Anything?") is not the asked
+  // window, so it never makes "anything" an ask by itself.
+  if (
+    anything &&
+    !nonTimeAvailabilityObject &&
+    (AVAILABILITY_ANYTHING_RE.test(dateContext) || clockContext)
+  ) {
+    return true;
+  }
+  const bookAsk =
+    /\b(?:can|could|may)\s+i\s+(?:book|schedule|get in|come in)\b/.test(lower) ||
+    /\b(?:looking|hoping|need|want|trying)\b[^.?!]{0,60}\b(?:book|schedule|appointment|opening|slot)\b/.test(lower);
+  return bookAsk && temporal;
+}
+
+/**
+ * A tenant's blanket never-auto-reply instruction, in the small set of
+ * unqualified forms tenants actually write ("Inbound texts get no AI
+ * reply. James answers them himself."). Brian, Dec 30 2026: the
+ * booking-link behavior must not start replying on a tenant whose
+ * instructions say not to, exactly as the owner set it. This is not a
+ * general free-text parser. The WHOLE clause must be the blanket ban,
+ * anchored at both ends: any trailing condition ("do not auto-reply
+ * to leads outside business hours", "inbound texts get no AI reply
+ * for pricing questions", "do not reply to inbound texts from
+ * existing clients") means the tenant limited the rule, so it never
+ * suppresses and cannot silently drop a lead reply (Bugbot,
+ * PR #2590). A booking-link or reply instruction elsewhere in the
+ * instructions is a mixed instruction and also never suppresses; a
+ * negated one ("never send a booking link") is not mixed. Platform
+ * settings plus flow/contact suppression upstream still decide every
+ * other case. Scoped by callers to availability questions only.
+ */
+const TENANT_NO_AUTO_REPLY_CLAUSE_RE =
+  /^(?:inbound texts? (?:get|receive) no (?:ai )?repl(?:y|ies)|inbound texts? never get an? (?:ai )?reply|no (?:ai )?repl(?:y|ies) (?:to|for) inbound texts?|(?:do not|never|don't) (?:auto[- ]?)?reply to inbound texts?|(?:do not|never|don't) auto[- ]?reply to (?:leads|customers|inbound texts?)|ai (?:must not|should not|does not) reply to inbound texts?)(?: ever| at all)?$/;
+const TENANT_BOOKING_LINK_INSTRUCTION_RE =
+  /\b(?:send|share|include|provide|give|reply with|respond with)\b[^.;\n]{0,80}\b(?:booking|scheduling|calendar) link\b|\breply to availability\b/;
+const TENANT_NEGATED_INSTRUCTION_RE =
+  /\b(?:do not|don't|never|must not|should not)\b[^.;\n]*\b(?:send|share|include|provide|give|reply|respond)\b/;
+
+export function tenantInstructionsForbidAutoReply(instructionText: string): boolean {
+  const normalized = instructionText
+    .replace(/[\u2018\u2019\u02BC]/g, "'")
+    .toLowerCase();
+  const clauses = normalized.split(/[.;\n]+/).map((rawClause) =>
+    rawClause
+      .replace(/^[\s#>*\-]+/, "")
+      .replace(/^rule zero\s*[:\-]?\s*/, "")
+      .replace(/[!,\s]+$/, "")
+      .trim()
+  );
+  const mixedInstruction = clauses.some(
+    (clause) =>
+      TENANT_BOOKING_LINK_INSTRUCTION_RE.test(clause) &&
+      !TENANT_NEGATED_INSTRUCTION_RE.test(clause)
+  );
+  if (mixedInstruction) return false;
+  return clauses.some((clause) => TENANT_NO_AUTO_REPLY_CLAUSE_RE.test(clause));
+}
+
+const AVAILABILITY_HANDOFF_RE =
+  /\b(?:will|we'll|i'll|he'll|she'll|they'll)\s+(?:follow up|get back|reach out|be in touch|let you know|check|ask|find out|contact you|call you back|text you back)\b|\b(?:follow up|reach out|get back to you|be in touch)\b|\blet me\s+(?:check|ask|find out|look)\b|\bsomeone\b[^.?!]{0,50}\b(?:will|can)\s+(?:follow up|reach out|contact|call|text|check)\b|\b(?:team|owner)\b[^.?!]{0,50}\b(?:will|can)\s+(?:follow up|reach out|contact|call|text|check)\b/i;
+
+function replyHasBookingLink(reply: string): boolean {
+  if (replyMentionsBookingPage(reply)) return true;
+  const urls = [...reply.matchAll(/https?:\/\/[^\s)]+/gi)].map((match) => match[0]);
+  return urls.some((url) => /(?:book|schedule|calendar|appointment|reschedul)/i.test(url));
+}
+
+/**
+ * The deterministic send-time trigger for an availability question: the
+ * lead asked for open times and the model would hand the question off or
+ * promise a follow-up without sending a booking link. The calendar must
+ * be read for the asked window before that reply can go out.
+ */
+export function replyNeedsAvailabilityQuestionCheck(
+  reply: string,
+  customerText: string
+): boolean {
+  return (
+    customerTurnAsksAvailability(customerText) &&
+    AVAILABILITY_HANDOFF_RE.test(reply) &&
+    !replyHasBookingLink(reply)
+  );
+}
+
+
+const MONTHS: Record<string, number> = {
+  jan: 1,
+  january: 1,
+  feb: 2,
+  february: 2,
+  mar: 3,
+  march: 3,
+  apr: 4,
+  april: 4,
+  may: 5,
+  jun: 6,
+  june: 6,
+  jul: 7,
+  july: 7,
+  aug: 8,
+  august: 8,
+  sep: 9,
+  sept: 9,
+  september: 9,
+  oct: 10,
+  october: 10,
+  nov: 11,
+  november: 11,
+  dec: 12,
+  december: 12
+};
+
+function dayStartMs(ymd: Ymd, timeZone: string): number {
+  return (zonedWallToUtc(ymd.y, ymd.m, ymd.d, 0, 0, timeZone) as Date).getTime();
+}
+
+function unclearWindow(timeZone: string): AvailabilityQuestionWindow {
+  return {
+    status: "unverified",
+    detail: "window_unclear",
+    label: "the window you asked about",
+    timezone: timeZone
+  };
+}
+
+function explicitDateCandidates(
+  lower: string,
+  base: Ymd
+): { candidates: Array<{ ymd: Ymd; label: string; key: string }>; invalid: boolean } {
+  const candidates: Array<{ ymd: Ymd; label: string; key: string }> = [];
+  let invalid = false;
+  const add = (month: number, day: number, rawYear: string | undefined) => {
+    let year = rawYear ? Number(rawYear) : base.y;
+    if (year < 100) year += 2000;
+    if (!rawYear && Date.UTC(year, month - 1, day) < Date.UTC(base.y, base.m - 1, base.d)) {
+      year += 1;
+    }
+    // Revalidate in the resolved year, leap-aware: February 29 in a
+    // non-leap resolved year, April 31, and February 30 are impossible
+    // dates, never a rolled-over day and never a throw (Bugbot,
+    // PR #2590). A no-year February 29 asked after February rolls to
+    // the next year above and is checked in that year.
+    const resolved = new Date(Date.UTC(year, month - 1, day));
+    if (
+      month < 1 ||
+      month > 12 ||
+      day < 1 ||
+      day > 31 ||
+      resolved.getUTCMonth() !== month - 1 ||
+      resolved.getUTCDate() !== day
+    ) {
+      invalid = true;
+      return;
+    }
+    const ymd = { y: year, m: month, d: day };
+    const name = new Intl.DateTimeFormat("en-US", {
+      timeZone: "UTC",
+      month: "long",
+      day: "numeric"
+    }).format(new Date(Date.UTC(ymd.y, ymd.m - 1, ymd.d)));
+    candidates.push({ ymd, label: `on ${name}`, key: `date-${ymd.y}-${ymd.m}-${ymd.d}` });
+  };
+  for (const match of lower.matchAll(
+    /\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s+(\d{4}))?\b/g
+  )) {
+    add(MONTHS[match[1]], Number(match[2]), match[3]);
+  }
+  for (const match of lower.matchAll(
+    /\b(\d{1,2})(?:st|nd|rd|th)?\s+(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)(?:,?\s+(\d{4}))?\b/g
+  )) {
+    add(MONTHS[match[2]], Number(match[1]), match[3]);
+  }
+  for (const match of lower.matchAll(/\b(\d{1,2})\/(\d{1,2})(?:\/(\d{2,4}))?\b/g)) {
+    add(Number(match[1]), Number(match[2]), match[3]);
+  }
+  return { candidates, invalid };
+}
+
+/**
+ * True when a slot start falls inside the asked clear-date window.
+ */
+export function availabilityWindowIncludesSlot(
+  window: Extract<AvailabilityQuestionWindow, { status: "ok" }>,
+  slotMs: number
+): boolean {
+  return Number.isFinite(slotMs) && slotMs >= window.earliestMs && slotMs < window.latestMs;
+}
+
+const UNCLEAR_AVAILABILITY_WINDOW_RE =
+  /\b(?:christmas(?:\s+eve)?|new\s+years?(?:\s+(?:eve|day))?|new\s+year(?:'s\s+(?:eve|day))?|thanksgiving|halloween|independence\s+day|july\s+fourth|valentines?\s+day|valentine(?:'s\s+day)?|morning|afternoon|evening|tonight|noon|midnight|night|weekend|week|before|after|by|until|till|around|about|roughly|approximately|sometime|earlier|later)\b|\bish\b/;
+
+const AVAILABILITY_CLOCK_RE =
+  /\b\d{1,2}(?::[0-5]\d|\s?(?:a\.m\.|p\.m\.|am|pm))\b|\b(?:at|before|after|by|until|till|around)\s+\d{1,2}\b|\b\d{1,2}\s*o'clock\b/;
+
+/**
+ * A bare hour beside a standalone timezone abbreviation or zone
+ * word ("tomorrow 3 PST", "15 PST", "3 ET", "3 pacific", "3.30
+ * PST") is a clock cue, so the ask is not one clear whole day
+ * (Bugbot, PR #2590). The abbreviation must be its
+ * own token: letters inside a word ("3 upstairs") never count. A
+ * number that is the day of an explicit date is not an hour:
+ * "December 19 PST", "December 29 PST" (no such hour), and
+ * "12/19 PST" stay the one clear date they name.
+ */
+const BARE_HOUR_ZONE_RE =
+  /\b(\d{1,2})(?:[:.][0-5]\d)?\s*(?:pst|pdt|mst|mdt|cst|cdt|est|edt|et|pt|mt|ct|utc|gmt|hkt|pacific|eastern|central|mountain)(?:\s+time)?\b/g;
+
+function hasBareHourZoneClock(lower: string): boolean {
+  BARE_HOUR_ZONE_RE.lastIndex = 0;
+  for (const match of lower.matchAll(BARE_HOUR_ZONE_RE)) {
+    const before = lower.slice(0, match.index as number);
+    if (
+      Number(match[1]) > 23 ||
+      /(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+$/.test(
+        before
+      ) ||
+      /\d{1,2}\/$/.test(before)
+    ) {
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+
+/**
+ * A date range, a choice of days, or a start form is never the one
+ * clear date this parser checks: "29-30 December", "29 or 30
+ * December", "from 29 December", "January 5 to 7", "January 5-7",
+ * "between January 5 and 7", "January 5 through 7", "12/29-30",
+ * "from Friday", "through Friday", and "the 25th or 26th" all stay
+ * unverified instead of collapsing to the one day written in full
+ * (Bugbot, PR #2590). The connector may be a dash (hyphen, en, or
+ * em, as unicode escapes), "to", "or", "and", "and/or", "&",
+ * "through", or "until"/"till"; "from", "starting", "beginning",
+ * "between", and "through" before a date name a start or a span,
+ * not a single day, and neither do a comma list of days ("January
+ * 5, 6", "5, 6 January") or an onward suffix ("December 29
+ * onward"). A quantity after a bare day end is a count,
+ * not a second day ("tomorrow and 3 kids", "tomorrow from 2 to 3
+ * kids" keep their clear day), and a bare quantity range with no
+ * date beside it ("tomorrow, party of 4-6") matches nothing here.
+ */
+const AVAILABILITY_MONTH_PATTERN =
+  "jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|" +
+  "aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?";
+const AVAILABILITY_DATE_ATOM_PATTERN =
+  "(?:(?:" +
+  AVAILABILITY_MONTH_PATTERN +
+  ")\\s+\\d{1,2}(?:st|nd|rd|th)?(?:,?\\s+\\d{4})?" +
+  "|\\d{1,2}(?:st|nd|rd|th)?\\s+(?:" +
+  AVAILABILITY_MONTH_PATTERN +
+  ")(?:,?\\s+\\d{4})?" +
+  "|\\d{1,2}\\/\\d{1,2}(?:\\/\\d{2,4})?" +
+  "|(?:next|this)\\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)" +
+  "|today|tomorrow|monday|tuesday|wednesday|thursday|friday|saturday|sunday)";
+const AVAILABILITY_RANGE_CONNECTOR_PATTERN =
+  "(?:\\s?(?:-|\\u2013|\\u2014|&)\\s?|,?\\s+(?:and\\/or|to|or|and|through|until|till)\\s+)";
+const AVAILABILITY_DATE_RANGE_RE = new RegExp(
+  "\\b(?:(?:from|starting|beginning|between|through)\\s+(?:the\\s+)?(?:" +
+    AVAILABILITY_DATE_ATOM_PATTERN +
+    "|\\d{1,2}(?:st|nd|rd|th))\\b" +
+    "|" +
+    AVAILABILITY_DATE_ATOM_PATTERN +
+    AVAILABILITY_RANGE_CONNECTOR_PATTERN +
+    "(?:" +
+    AVAILABILITY_DATE_ATOM_PATTERN +
+    "|\\d{1,2}(?:st|nd|rd|th)?\\b(?!" +
+    QUANTITY_AFTER_BARE_HOUR_RE.source.slice(1) +
+    "))" +
+    "|\\d{1,2}(?:st|nd|rd|th)?" +
+    AVAILABILITY_RANGE_CONNECTOR_PATTERN +
+    AVAILABILITY_DATE_ATOM_PATTERN +
+    "|\\d{1,2}(?:st|nd|rd|th)" +
+    AVAILABILITY_RANGE_CONNECTOR_PATTERN +
+    "\\d{1,2}(?:st|nd|rd|th)\\b" +
+    "|" +
+    AVAILABILITY_DATE_ATOM_PATTERN +
+    "\\s*,\\s+\\d{1,2}(?:st|nd|rd|th)?\\b(?!" +
+    QUANTITY_AFTER_BARE_HOUR_RE.source.slice(1) +
+    ")(?!\\s?(?:-|\\u2013|\\u2014)\\s?\\d)" +
+    "|\\d{1,2}(?:st|nd|rd|th)?\\s*,\\s+\\d{1,2}(?:st|nd|rd|th)?\\s+(?:" +
+    AVAILABILITY_MONTH_PATTERN +
+    ")\\b" +
+    "|" +
+    AVAILABILITY_DATE_ATOM_PATTERN +
+    "\\s+(?:onwards?|plus)\\b)"
+);
+
+/**
+ * The one clear date an availability question asks about, if any.
+ *
+ * Final narrow rule for PR #2590: the calendar is checked only for a
+ * single clear date named as today, tomorrow, one weekday, or one
+ * specific date, with no time of day, clock, range, relation, holiday,
+ * weekend, week, or second day. Every other ask is unverified, so the
+ * caller sends the booking link or a cannot-confirm handoff and never
+ * claims nothing is open. A greeting segment is not the asked time of
+ * day. The time-confirmation guard above is unchanged.
+ */
+export function parseAvailabilityQuestionWindow(
+  customerText: string,
+  businessTimezone: string | null,
+  now: Date
+): AvailabilityQuestionWindow {
+  const text = availabilityQuestionText(customerText);
+  const lower = stripGreetingSegment(normalizeAvailabilityDateText(text));
+  const explicitZone = zoneHits(text)[0]?.tz ?? null;
+  const timeZone =
+    explicitZone ??
+    (businessTimezone && isValidTimeZone(businessTimezone) ? businessTimezone : null);
+  if (!timeZone) {
+    return {
+      status: "unverified",
+      detail: "timezone_unclear",
+      label: "the window you asked about",
+      timezone: null
+    };
+  }
+  if (
+    /\bunclearmaydate\b/.test(lower) ||
+    UNCLEAR_AVAILABILITY_WINDOW_RE.test(lower) ||
+    AVAILABILITY_CLOCK_RE.test(lower) ||
+    hasBareHourZoneClock(lower) ||
+    AVAILABILITY_DATE_RANGE_RE.test(lower) ||
+    CLOCK_RANGE_RE.test(lower) ||
+    BARE_RANGE_RE.test(lower)
+  ) {
+    return unclearWindow(timeZone);
+  }
+
+  const base = zonedYmd(now, timeZone);
+  const today = { y: base.y, m: base.m, d: base.d };
+  const candidates: Array<{ ymd: Ymd; label: string; key: string }> = [];
+  if (/\btoday\b/.test(lower)) candidates.push({ ymd: today, label: "today", key: "today" });
+  if (/\btomorrow\b/.test(lower)) {
+    candidates.push({ ymd: addDays(today, 1), label: "tomorrow", key: "tomorrow" });
+  }
+  for (const match of lower.matchAll(
+    /\b(next|this)?\s*(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b/g
+  )) {
+    const weekday = WEEKDAYS.indexOf(match[2]);
+    let offset = (weekday - base.weekday + 7) % 7;
+    if (match[1] === "next" && offset === 0) offset = 7;
+    const name = match[2][0].toUpperCase() + match[2].slice(1);
+    candidates.push({
+      ymd: addDays(today, offset),
+      label: `on ${name}`,
+      key: `${match[1] ?? ""}-${match[2]}`
+    });
+  }
+  const explicit = explicitDateCandidates(lower, today);
+  if (explicit.invalid) return unclearWindow(timeZone);
+  candidates.push(...explicit.candidates);
+
+  const distinct = new Map<string, { ymd: Ymd; label: string; key: string }>();
+  for (const candidate of candidates) {
+    if (!distinct.has(candidate.key)) distinct.set(candidate.key, candidate);
+  }
+  if (distinct.size !== 1) return unclearWindow(timeZone);
+
+  const [{ ymd, label }] = [...distinct.values()];
+  const earliestMs = Math.max(dayStartMs(ymd, timeZone), now.getTime());
+  const latestMs = dayStartMs(addDays(ymd, 1), timeZone);
+  if (latestMs <= now.getTime()) {
+    return { status: "unverified", detail: "window_past", label, timezone: timeZone };
+  }
+  return { status: "ok", earliestMs, latestMs, label, timezone: timeZone };
+}
+
 /** True when the reply includes a booking page, including a short link. */
 export function replyMentionsBookingPage(reply: string): boolean {
   BOOKING_URL_RE.lastIndex = 0;
@@ -881,6 +1519,37 @@ export function smsGuardCustomerPhone(args: {
 }): string | undefined {
   if (args.isStaff || args.ownerFallback) return undefined;
   return args.fromE164;
+}
+
+/**
+ * Who an SMS guard turn is answering. A staff turn, the owner-fallback
+ * turn, and the owner-operator turn are owner-facing: the availability
+ * question guard must not rewrite their ask as a customer booking
+ * answer or alert the owner about a lead who does not exist (Bugbot,
+ * PR #2590). Only a lead turn is guarded as a lead.
+ */
+export function smsGuardAudience(args: {
+  isStaff: boolean;
+  ownerFallback: boolean;
+}): "lead" | "owner" {
+  return args.isStaff || args.ownerFallback ? "owner" : "lead";
+}
+
+/**
+ * True when the lead's LATEST turn asks to move an existing booking.
+ * Earlier transcript lines never decide this: a reschedule mentioned
+ * days ago must not turn a later new-booking question into a
+ * reschedule-link answer (Bugbot, PR #2590).
+ */
+const AVAILABILITY_MOVE_RE =
+  /\breschedul|\bre-?book\b|\bmove\s+(?:it\b|back\s+(?:my|the|our|this|a|an)\s+(?:appointment|booking|call|meeting|session|visit)\b|(?:my|the|our|this|a|an)\s+(?:(?:booked|scheduled|existing|upcoming|current|confirmed)\s+)?(?:appointment|booking|meeting|call|session|visit)\b)|\bchange\s+(?:my|the|our|this|a|an)\s+(?:(?:booked|scheduled|existing|upcoming|current|confirmed)\s+)?(?:appointment|booking|meeting|time|call|session|visit)\b|\bpush\s+(?:it\b|(?:my|the|our|this|a|an)\s+(?:appointment|booking|call|meeting|session|visit)\b)|\bbump\s+(?:it\b|(?:my|the|our|this|a|an)\s+(?:appointment|booking|call|meeting|session|visit)\b)|\bdifferent\s+(?:time|day)(?!\s+zone)\b|\banother\s+(?:day|time)\b|\bcan(?:['\u2019]?t|not| not)\s+do\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|tomorrow|today)\b|\bsomething\s+came\s+up\b|\b(?:can(?:['\u2019]?t|not| not)|won['\u2019]?t|not\s+going\s+to)\s+make\s+(?:it(?!\s+(?:work|happen|up|out|through|right|count|official|big)\b)|(?:(?:the|my|our|this|a|an)\s+)?(?:(?:booked|scheduled|existing|upcoming|current|confirmed)\s+)?(?:appointment|booking|call|meeting|session|visit))\b|\bcancel\w*\s+(?:(?:my|the|our|this|a|an|tomorrow['\u2019]?s)\s+)?(?:(?:booked|scheduled|existing|upcoming|current|confirmed)\s+)?(?:appointment|booking|call|meeting|session|visit)\b|\b(?:need\s+to|want\s+to|have\s+to|please|can\s+you|could\s+you|i['\u2019]?d\s+like\s+to)\s+cancel\b(?!\s+(?:the\s+|my\s+|our\s+)?(?:service|account|subscription|plan|membership)\b)/i;
+
+export function availabilityQuestionRequestsMove(customerText: string): boolean {
+  const currentTurn = currentCustomerTurn(customerText);
+  // One shared matcher for the platform guard and the SMS fallback:
+  // "can't make my appointment" and "push my appointment" are move
+  // asks in both places, never a new-booking link (Bugbot, PR #2590).
+  return customerTurnRequestsReschedule(currentTurn) || AVAILABILITY_MOVE_RE.test(currentTurn);
 }
 
 function httpsUrl(url?: string): string | undefined {

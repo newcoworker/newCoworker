@@ -433,4 +433,30 @@ describe("availability guard default late-join calendar evidence", () => {
     expect(result.rewritten).toBe(true);
     expect(result.reason).toBe("late_join_meeting_not_active");
   });
+
+  it("availability question uses default calendar, native, and alert dependencies", async () => {
+    vi.mocked(getBusinessTimezone).mockResolvedValue("America/Phoenix");
+    vi.mocked(findCalendarSlots).mockResolvedValue({
+      ok: false,
+      detail: "calendar_not_connected"
+    });
+    vi.mocked(listSlotsForBusiness).mockResolvedValue({
+      ok: true,
+      timezone: "America/Phoenix",
+      durationMinutes: 30,
+      slots: []
+    });
+    const result = await guardOutgoingTimeConfirmation({
+      businessId: "11111111-1111-4111-8111-111111111111",
+      reply: "James will follow up with you on the schedule.",
+      customerText: "Do you have anything available tomorrow?",
+      now: new Date("2026-12-23T20:40:00-07:00"),
+      customerPhone: "+16025550123",
+      leadLabel: "Example Lead"
+    });
+    expect(findCalendarSlots).toHaveBeenCalled();
+    expect(listSlotsForBusiness).toHaveBeenCalled();
+    expect(result.availabilityQuestionOutcome).toBe("none");
+    expect(result.availabilityQuestionAlertSent).toBe(false);
+  });
 });

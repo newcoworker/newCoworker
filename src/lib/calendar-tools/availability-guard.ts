@@ -15,13 +15,19 @@ import { logger } from "@/lib/logger";
 import {
   applyAvailabilityEvidence,
   assertedBookingInstantsBySentence,
+  availabilityQuestionRequestsMove,
+  availabilityWindowIncludesSlot,
   currentCustomerTurn,
+  customerTurnAsksAvailability,
+  parseAvailabilityQuestionWindow,
+  replyNeedsAvailabilityQuestionCheck,
   customerTurnClaimsExistingBooking,
   parseCustomerTurn,
   parseRequestedInstants,
   replyAssertsExistingBooking,
   replyMentionsBookingPage,
   replyNeedsAvailabilityCheck,
+  tenantInstructionsForbidAutoReply,
   UNVERIFIED_TIME_REPLY,
   zonedWallToUtc,
   slotsFromUnknown,
@@ -31,7 +37,12 @@ import {
   type SlotInstant
 } from "../../../supabase/functions/_shared/availability_confirmation";
 import { inboundAsksToChangeBooking } from "../../../supabase/functions/_shared/knowledge_precedence";
-import { notifyAvailabilityHandoff } from "./availability-handoff";
+import {
+  notifyAvailabilityHandoff,
+  notifyAvailabilityQuestionHandoff,
+  type AvailabilityQuestionHandoff
+} from "./availability-handoff";
+import { schedulingLink } from "@/lib/booking-page/prompt-line";
 import {
   findCalendarSlots,
   getWorkspaceBusyBlocks,
@@ -77,6 +88,8 @@ type AvailabilityGuardDeps = {
     ids: AttendeeIdentifiers,
     now: Date
   ) => Promise<LateJoinCalendarEvidence>;
+  schedulingLink?: (businessId: string) => Promise<{ url: string } | null>;
+  notifyAvailabilityQuestion?: (input: AvailabilityQuestionHandoff) => Promise<boolean>;
 };
 
 /** Alert reason when the lead's own booking lookup fails outright. */
@@ -133,7 +146,42 @@ function ownerTurnPastesSchedule(text: string): boolean {
   return clocks.size > 1;
 }
 
-type AvailabilityGuardResult = { reply: string; rewritten: boolean; reason: string };
+type AvailabilityQuestionOutcome = "open" | "none" | "unverified" | "tenant_no_auto_reply";
+
+type AvailabilityGuardResult = {
+  reply: string;
+  rewritten: boolean;
+  reason: string;
+  /** Set when the deterministic availability-question guard handled the turn. */
+  availabilityQuestionOutcome?: AvailabilityQuestionOutcome;
+  /** True when a blanket tenant never-auto-reply instruction means no
+   * reply may be sent at all; reply is empty and the caller closes the
+   * turn without sending. */
+  suppressReply?: boolean;
+  /** True only when this guard sent the no-open-slot owner alert. */
+  availabilityQuestionAlertSent?: boolean;
+};
+
+type AvailabilityGuardArgs = {
+  businessId: string;
+  reply: string;
+  customerText: string;
+  now?: Date;
+  timezone?: string | null;
+  customerPhone?: string | null;
+  customerEmail?: string | null;
+  currentTurnText?: string | null;
+  audience?: "lead" | "owner";
+  /** Per-booking reschedule link, when the caller knows the lead's booking. */
+  rescheduleUrl?: string | null;
+  /** Tenant identity and soul text: link rules, plus the blanket
+   * never-auto-reply instruction check. Platform settings and flow
+   * suppression upstream still decide every other reply decision. */
+  tenantInstructionText?: string | null;
+  leadLabel?: string | null;
+  /** Inbound job arrival, the dedupe floor for an alert already sent. */
+  alertSinceIso?: string | null;
+};
 
 const SPEAKER_LINE_RE = /^(?:\[(Visitor|Owner)\]:|Texter:)\s*(.*)$/;
 
@@ -822,35 +870,292 @@ async function readLateJoinCalendarEvidence(
   };
 }
 
+
+function httpsLink(value: string | null | undefined): string | undefined {
+  const url = value?.trim() ?? "";
+  return /^https:\/\/\S+$/i.test(url) ? url : undefined;
+}
+
+function tenantNamedBookingLinks(text: string): { explicit?: string; named?: string } {
+  const urls: string[] = [];
+  let explicit: string | undefined;
+  for (const line of text.split("\n")) {
+    const found = [...line.matchAll(/https:\/\/[^\s)]+/gi)].map((match) =>
+      match[0].replace(/[.,;]+$/, "")
+    );
+    for (const url of found) {
+      if (!/(?:calendly\.com|cal\.com|setmore\.com|acuityscheduling\.com|vagaro\.com|\/book\/|book|schedule|reschedul)/i.test(url)) {
+        continue;
+      }
+      if (!urls.includes(url)) urls.push(url);
+      if (
+        !explicit &&
+        /\b(?:always|must|only)\b[^.\n]{0,60}\b(?:send|use)\b|\b(?:send|use)\s+(?:this|the following)\s+(?:booking\s+|scheduling\s+|reschedule\s+)?link\b/i.test(line)
+      ) {
+        explicit = url;
+      }
+    }
+  }
+  return { explicit, named: urls.length === 1 ? urls[0] : undefined };
+}
+
+async function resolveAvailabilityQuestionLink(
+  args: AvailabilityGuardArgs,
+  providerPageUrl: string | undefined,
+  deps?: AvailabilityGuardDeps
+): Promise<string | undefined> {
+  // Latest turn only, through the one shared move matcher the SMS
+  // fallback also uses: an earlier reschedule mention in the
+  // transcript must not turn a later new-booking question into a
+  // reschedule-link answer, and "can't make" / "push" wording counts
+  // the same here as in the fallback (Bugbot, PR #2590).
+  const moveContext = availabilityQuestionRequestsMove(args.customerText);
+  const reschedule = httpsLink(args.rescheduleUrl);
+  if (moveContext && reschedule) return reschedule;
+  const tenant = tenantNamedBookingLinks(args.tenantInstructionText ?? "");
+  if (tenant.explicit) return tenant.explicit;
+  if (providerPageUrl) return providerPageUrl;
+  try {
+    const load = deps?.schedulingLink ?? schedulingLink;
+    const link = await load(args.businessId);
+    const url = httpsLink(link?.url);
+    if (url) return url;
+  } catch (err) {
+    logger.warn("availability question scheduling link lookup failed", {
+      businessId: args.businessId,
+      error: err instanceof Error ? err.message : String(err)
+    });
+  }
+  // A new-booking ask never falls back to the reschedule link when no
+  // booking link exists; only a move ask may end on it.
+  return tenant.named ?? (moveContext ? reschedule : undefined);
+}
+
+function availabilityQuestionReply(args: {
+  outcome: "open" | "none" | "unverified";
+  windowLabel: string;
+  link?: string;
+  slots: SlotInstant[];
+  timezone: string | null;
+}): string {
+  if (args.outcome === "none") {
+    return (
+      `I checked the calendar for ${args.windowLabel} and do not see an open time in that window. ` +
+      "The owner will reach out to you about the schedule."
+    );
+  }
+  if (args.outcome === "unverified") {
+    return args.link
+      ? "I can't confirm availability from the calendar right now. " +
+          `Please use this booking link, which only shows times that are actually open: ${args.link}`
+      : "I can't confirm availability from the calendar right now, and I do not have a booking link to send here.";
+  }
+  if (args.link) {
+    return (
+      `Yes, there are open times ${args.windowLabel}. ` +
+      `You can pick one here: ${args.link}`
+    );
+  }
+  const named = args.slots
+    .slice(0, 3)
+    .map((slot) => formatBookingStart(slot.startIso, args.timezone))
+    .join(", ");
+  return `Yes, the calendar shows these open times ${args.windowLabel}: ${named}.`;
+}
+
+async function handleAvailabilityQuestion(
+  args: AvailabilityGuardArgs,
+  deps?: AvailabilityGuardDeps
+): Promise<AvailabilityGuardResult> {
+  const now = args.now ?? new Date();
+  let timezone = args.timezone ?? null;
+  if (!timezone) {
+    try {
+      const load = deps?.businessTimezone ?? getBusinessTimezone;
+      timezone = await load(args.businessId);
+    } catch {
+      timezone = null;
+    }
+  }
+  const window = parseAvailabilityQuestionWindow(args.customerText, timezone, now);
+  if (window.status === "unverified") {
+    const link = await resolveAvailabilityQuestionLink(args, undefined, deps);
+    return {
+      reply: availabilityQuestionReply({
+        outcome: "unverified",
+        windowLabel: window.label,
+        link,
+        slots: [],
+        timezone: window.timezone
+      }),
+      rewritten: true,
+      reason: `availability_question_${window.detail}`,
+      availabilityQuestionOutcome: "unverified",
+      availabilityQuestionAlertSent: false
+    };
+  }
+
+  // A provider read that cannot cover the whole asked window can prove
+  // an opening, never the absence of one. Cap the search at 62 days and
+  // treat a truncated empty read as unverified below.
+  const searchLatestMs = Math.min(window.latestMs, window.earliestMs + 62 * 86400000);
+  const truncated = searchLatestMs < window.latestMs;
+  const find = deps?.findSlots ?? findCalendarSlots;
+  const native = deps?.nativeSlots ?? listSlotsForBusiness;
+  let slots: SlotInstant[] = [];
+  let pageUrl: string | undefined;
+  let detail: string | null = null;
+  let nativeHorizonTruncated = false;
+  try {
+    const result = await find(args.businessId, {
+      earliest: new Date(window.earliestMs).toISOString(),
+      latest: new Date(searchLatestMs).toISOString(),
+      durationMinutes: DURATION_MINUTES,
+      timezone: window.timezone
+    });
+    pageUrl = pageUrlOf(result.data);
+    if (result.detail === "setmore_link_only" || result.detail === "business_hours_only") {
+      detail = result.detail;
+    } else if (!result.ok && result.detail === "calendar_not_connected") {
+      let listed: Awaited<ReturnType<NativeFn>>;
+      try {
+        listed = await native(args.businessId, DURATION_MINUTES, { nowOverride: now });
+      } catch {
+        listed = { ok: false, detail: "native_lookup_threw" };
+      }
+      if (!listed.ok || !listed.slots) {
+        detail = listed.detail ?? "native_unavailable";
+      } else {
+        slots = listed.slots;
+        nativeHorizonTruncated = window.latestMs > now.getTime() + 16 * 86400000;
+      }
+    } else if (!result.ok) {
+      detail = result.detail ?? "lookup_failed";
+    } else {
+      slots = slotsFromUnknown(result.data);
+    }
+  } catch {
+    detail = "lookup_threw";
+  }
+
+  const openSlots = slots
+    .filter((slot) => availabilityWindowIncludesSlot(window, Date.parse(slot.startIso)))
+    .sort((a, b) => Date.parse(a.startIso) - Date.parse(b.startIso));
+
+  if (!detail && openSlots.length > 0) {
+    const link = await resolveAvailabilityQuestionLink(args, pageUrl, deps);
+    return {
+      reply: availabilityQuestionReply({
+        outcome: "open",
+        windowLabel: window.label,
+        link,
+        slots: openSlots,
+        timezone: window.timezone
+      }),
+      rewritten: true,
+      reason: "availability_question_open",
+      availabilityQuestionOutcome: "open",
+      availabilityQuestionAlertSent: false
+    };
+  }
+
+  if (detail || truncated || nativeHorizonTruncated) {
+    const link = await resolveAvailabilityQuestionLink(args, pageUrl, deps);
+    return {
+      reply: availabilityQuestionReply({
+        outcome: "unverified",
+        windowLabel: window.label,
+        link,
+        slots: [],
+        timezone: window.timezone
+      }),
+      rewritten: true,
+      reason: `availability_question_${detail ?? "window_truncated"}`,
+      availabilityQuestionOutcome: "unverified",
+      availabilityQuestionAlertSent: false
+    };
+  }
+
+  let alertSent = false;
+  try {
+    const notify = deps?.notifyAvailabilityQuestion ?? notifyAvailabilityQuestionHandoff;
+    alertSent = await notify({
+      businessId: args.businessId,
+      reason: "availability_question_no_open_slots",
+      leadLabel: args.leadLabel,
+      customerPhone: args.customerPhone,
+      windowLabel: window.label,
+      inboundPreview: currentCustomerTurn(args.customerText),
+      alertSinceIso: args.alertSinceIso
+    });
+  } catch (err) {
+    logger.warn("availability question handoff notify failed", {
+      businessId: args.businessId,
+      error: err instanceof Error ? err.message : String(err)
+    });
+  }
+  return {
+    reply: availabilityQuestionReply({
+      outcome: "none",
+      windowLabel: window.label,
+      slots: [],
+      timezone: window.timezone
+    }),
+    rewritten: true,
+    reason: "availability_question_no_open_slots",
+    availabilityQuestionOutcome: "none",
+    availabilityQuestionAlertSent: alertSent
+  };
+}
+
 export async function guardOutgoingTimeConfirmation(
-  args: {
-    businessId: string;
-    reply: string;
-    customerText: string;
-    now?: Date;
-    timezone?: string | null;
-    customerPhone?: string | null;
-    customerEmail?: string | null;
-    /**
-     * The current turn on its own, when the caller knows it. The box
-     * chat worker builds customerText from the whole history, so it
-     * passes the owner's current turn separately: the paste detector
-     * runs on this, never on an earlier turn's pasted schedule. When
-     * absent, the whole customerText is the turn, which is what the
-     * inline owner chat already passes.
-     */
-    currentTurnText?: string | null;
-    /**
-     * Who the reply goes to. "owner" is dashboard owner chat: the reply
-     * is owner-facing, so a rewrite never fires the "lead accepted a
-     * time" alert, and a pasted staff schedule never runs the check.
-     * Every other caller is lead-facing and defaults to "lead".
-     */
-    audience?: "lead" | "owner";
-  },
+  args: AvailabilityGuardArgs,
   deps?: AvailabilityGuardDeps
 ): Promise<AvailabilityGuardResult> {
   const currentTurn = currentCustomerTurn(args.customerText);
+  if (args.audience !== "owner" && customerTurnAsksAvailability(args.customerText)) {
+    // Brian, Dec 30 2026: a tenant whose instructions say never
+    // auto-reply (KYP's RULE ZERO, exactly as James set it) must not
+    // start getting booking-link replies from this guard, whatever the
+    // model drafted. Only the small blanket-phrase set matches; a
+    // qualified rule never suppresses. No calendar read, no alert: the
+    // owner answers inbound texts himself, as configured.
+    if (tenantInstructionsForbidAutoReply(args.tenantInstructionText ?? "")) {
+      const result: AvailabilityGuardResult = {
+        reply: "",
+        rewritten: true,
+        reason: "availability_question_tenant_no_auto_reply",
+        availabilityQuestionOutcome: "tenant_no_auto_reply",
+        availabilityQuestionAlertSent: false,
+        suppressReply: true
+      };
+      logger.info("availability guard decision", {
+        businessId: args.businessId,
+        surface: "availability_guard",
+        intent: "availability_question",
+        rewritten: result.rewritten,
+        reason: result.reason,
+        hasPhone: Boolean(args.customerPhone?.trim()),
+        hasEmail: Boolean(args.customerEmail?.trim()),
+        bookingLookup: "skipped"
+      });
+      return result;
+    }
+    if (replyNeedsAvailabilityQuestionCheck(args.reply, args.customerText)) {
+      const result = await handleAvailabilityQuestion(args, deps);
+      logger.info("availability guard decision", {
+        businessId: args.businessId,
+        surface: "availability_guard",
+        intent: "availability_question",
+        rewritten: result.rewritten,
+        reason: result.reason,
+        hasPhone: Boolean(args.customerPhone?.trim()),
+        hasEmail: Boolean(args.customerEmail?.trim()),
+        bookingLookup: "skipped"
+      });
+      return result;
+    }
+  }
   const claimsExistingBooking = customerTurnClaimsExistingBooking(currentTurn);
   // An asserted booking time is not an availability affirmation, so
   // replyNeedsAvailabilityCheck stays silent on it (fix brief 1: the
