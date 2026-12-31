@@ -28,6 +28,16 @@ import {
 } from "../_shared/do_not_contact.ts";
 import { postOwnerManualCorrection } from "../_shared/owner_manual_context.ts";
 import {
+  handleOwnerAssignment,
+  type AssignmentMember,
+  type AssignmentRun
+} from "../_shared/owner_assignment.ts";
+import {
+  SCREENSHOT_REGISTRY_VAR,
+  selectScreenshotPaths
+} from "../_shared/ai_flows/screenshot_guard.ts";
+import { isRecipientOptedOut } from "../_shared/ai_flows/compliance.ts";
+import {
   inboundSmsBody,
   isHelpKeyword,
   isRcsInboundPayload,
@@ -6144,6 +6154,509 @@ serve(async (req: Request) => {
       });
     };
 
+    // Owner/manager assignment intercept: "Assign this lead to David:"
+    // plus a forwarded lead, handled deterministically BEFORE the staff
+    // reply gate and the owner reply relay, like the digit offer replies.
+    // With assistant replies off the gate used to store the text done and
+    // suppressed, so nobody was assigned and the parked run round-robined
+    // the lead overnight (Amy Laidlaw, 2026-12-31). With replies on the
+    // same deterministic path runs instead of a model turn. Non-assignment
+    // staff texts return null here and keep their exact old handling; the
+    // decision logic lives in _shared/owner_assignment.ts, this closure
+    // only wires its IO.
+    const tryOwnerAssignment = async (): Promise<Response | null> => {
+      if (!teamMember || !from || !businessId) return null;
+      const body = inboundSmsBody(payload);
+      // Sender settings for both sends (details to the assignee, reply to
+      // the sender), resolved once and only when a send actually happens.
+      let sendSettings: { profile: string; fromE164: string } | null = null;
+      const resolveSendSettings = async (): Promise<{
+        profile: string;
+        fromE164: string;
+      }> => {
+        if (sendSettings) return sendSettings;
+        const { data: settingsRow } = await supabase
+          .from("business_telnyx_settings")
+          .select("telnyx_messaging_profile_id, telnyx_sms_from_e164")
+          .eq("business_id", businessId)
+          .maybeSingle();
+        const settings = settingsRow as {
+          telnyx_messaging_profile_id?: string | null;
+          telnyx_sms_from_e164?: string | null;
+        } | null;
+        sendSettings = {
+          profile:
+            (settings?.telnyx_messaging_profile_id &&
+              settings.telnyx_messaging_profile_id.trim()) ||
+            messagingProfileId,
+          fromE164:
+            (settings?.telnyx_sms_from_e164 &&
+              settings.telnyx_sms_from_e164.trim()) ||
+            to ||
+            smsFromE164
+        };
+        return sendSettings;
+      };
+      // Run revisions captured by leadRuns for the bookkeeping CAS writes.
+      const runRevisions = new Map<string, number>();
+
+      const outcome = await handleOwnerAssignment(
+        { text: body, senderName: teamMember.name ?? null, senderPhone: from },
+        {
+          listMembers: async (): Promise<AssignmentMember[]> => {
+            const { data, error } = await supabase
+              .from("ai_flow_team_members")
+              .select("id, name, phone_e164, email, active")
+              .eq("business_id", businessId);
+            if (error) throw new Error(`roster read: ${error.message}`);
+            return ((data ?? []) as AssignmentMember[]).map((row) => ({
+              id: row.id,
+              name: row.name ?? "",
+              phone_e164: row.phone_e164 ?? "",
+              email: row.email ?? null,
+              active: row.active === true
+            }));
+          },
+          senderRole: async (members) => {
+            if (teamMemberKind === "owner") return "owner";
+            // Manager mirrors the dashboard claim tool: the sender's one
+            // roster row's email, then the business membership role. Two
+            // rows on one phone, or no email, stay staff.
+            const mine = members.filter((member) => member.phone_e164 === from);
+            if (mine.length !== 1) return "staff";
+            const email = mine[0].email?.trim().toLowerCase();
+            if (!email) return "staff";
+            const { data: bizRow2 } = await supabase
+              .from("businesses")
+              .select("owner_email")
+              .eq("id", businessId)
+              .maybeSingle();
+            const ownerEmail = (
+              bizRow2 as { owner_email?: string | null } | null
+            )?.owner_email
+              ?.trim()
+              .toLowerCase();
+            if (ownerEmail && ownerEmail === email) return "owner";
+            const { data: memberRow } = await supabase
+              .from("business_members")
+              .select("role, status")
+              .eq("business_id", businessId)
+              .eq("email", email)
+              .maybeSingle();
+            const membership = memberRow as {
+              role?: string | null;
+              status?: string | null;
+            } | null;
+            if (!membership || membership.status === "revoked") return "staff";
+            return membership.role === "manager" ? "manager" : "staff";
+          },
+          findContactByPhone: async (phone) => {
+            const { data, error } = await supabase
+              .from("contacts")
+              .select("customer_e164, display_name, alias_e164s, owner_employee_id")
+              .eq("business_id", businessId)
+              .or(`customer_e164.eq.${phone},alias_e164s.cs.{${phone}}`)
+              .maybeSingle();
+            if (error) throw new Error(`contact lookup: ${error.message}`);
+            return data ?? null;
+          },
+          searchContacts: async (name) => {
+            const escaped = name.replace(/[%_\\]/g, (ch) => `\\${ch}`);
+            const { data, error } = await supabase
+              .from("contacts")
+              .select("customer_e164, display_name, alias_e164s, owner_employee_id")
+              .eq("business_id", businessId)
+              .ilike("display_name", `%${escaped}%`)
+              .limit(25);
+            if (error) throw new Error(`contact search: ${error.message}`);
+            const rows = data ?? [];
+            return { rows, capped: rows.length >= 25 };
+          },
+          recentTexts: async () => {
+            const [outRes, inRes] = await Promise.all([
+              supabase
+                .from("sms_outbound_log")
+                .select("body, created_at")
+                .eq("business_id", businessId)
+                .eq("to_e164", from)
+                .order("created_at", { ascending: false })
+                .limit(12),
+              supabase
+                .from("sms_inbound_jobs")
+                .select("payload, created_at")
+                .eq("business_id", businessId)
+                .eq("customer_e164", from)
+                .neq("telnyx_event_id", eventId)
+                .order("created_at", { ascending: false })
+                .limit(12)
+            ]);
+            const stamped: Array<{ at: string; text: string }> = [];
+            for (const row of (outRes.data ?? []) as Array<{
+              body?: string | null;
+              created_at?: string | null;
+            }>) {
+              if (row.body?.trim()) {
+                stamped.push({ at: row.created_at ?? "", text: row.body });
+              }
+            }
+            for (const row of (inRes.data ?? []) as Array<{
+              payload?: { data?: { payload?: Record<string, unknown> } } | null;
+              created_at?: string | null;
+            }>) {
+              const text = inboundSmsBody(row.payload?.data?.payload ?? {});
+              if (text.trim()) {
+                stamped.push({ at: row.created_at ?? "", text });
+              }
+            }
+            stamped.sort((a, b) => a.at.localeCompare(b.at));
+            return stamped.slice(-12).map((entry) => entry.text);
+          },
+          setContactOwner: async (contact, member) => {
+            const { data, error } = await supabase
+              .from("contacts")
+              .update({
+                owner_employee_id: member.id,
+                updated_at: new Date().toISOString()
+              })
+              .eq("business_id", businessId)
+              .eq("customer_e164", contact.customer_e164)
+              .select("customer_e164");
+            if (error) throw new Error(`owner write: ${error.message}`);
+            if (!data || data.length === 0) {
+              throw new Error("owner write matched no contact row");
+            }
+          },
+          leadRuns: async (contact): Promise<AssignmentRun[]> => {
+            const phones = [
+              contact.customer_e164,
+              ...((contact.alias_e164s ?? []) as string[])
+            ].filter((phone) => /^\+[0-9]{7,15}$/.test(phone));
+            if (phones.length === 0) return [];
+            const orFilter = [...new Set(phones)]
+              .flatMap((phone) => [
+                `context->vars->>lead_phone.eq.${phone}`,
+                `context->trigger->>from.eq.${phone}`
+              ])
+              .join(",");
+            const { data, error } = await supabase
+              .from("ai_flow_runs")
+              .select("id, status, context, revision, flow_id")
+              .eq("business_id", businessId)
+              .or(orFilter)
+              .order("updated_at", { ascending: false })
+              .limit(20);
+            if (error) throw new Error(`lead runs: ${error.message}`);
+            type RunRow = {
+              id: string;
+              status: string;
+              context: Record<string, unknown> | null;
+              revision: number;
+              flow_id: string | null;
+            };
+            const rows = ((data ?? []) as RunRow[]).filter((row) => {
+              const vars = (row.context?.vars ?? {}) as Record<string, unknown>;
+              const trigger = (row.context?.trigger ?? {}) as Record<
+                string,
+                unknown
+              >;
+              const leadPhone =
+                typeof vars.lead_phone === "string" && vars.lead_phone.trim()
+                  ? vars.lead_phone.trim()
+                  : typeof trigger.from === "string"
+                    ? trigger.from.trim()
+                    : "";
+              return phones.includes(leadPhone);
+            });
+            for (const row of rows) runRevisions.set(row.id, row.revision);
+            // The newest run's flow route step carries the offer template
+            // and screenshot attach config the claim path would use.
+            let routeStep: AssignmentRun["routeStep"] = null;
+            const flowId = rows[0]?.flow_id;
+            if (flowId) {
+              const { data: flowRow } = await supabase
+                .from("ai_flows")
+                .select("definition")
+                .eq("business_id", businessId)
+                .eq("id", flowId)
+                .maybeSingle();
+              const findRouteStep = (node: unknown): AssignmentRun["routeStep"] => {
+                if (!node || typeof node !== "object") return null;
+                if (Array.isArray(node)) {
+                  for (const entry of node) {
+                    const found = findRouteStep(entry);
+                    if (found) return found;
+                  }
+                  return null;
+                }
+                const record = node as Record<string, unknown>;
+                if (
+                  record.type === "route_to_team" &&
+                  typeof record.offerTemplate === "string"
+                ) {
+                  return {
+                    offerTemplate: record.offerTemplate,
+                    attachScreenshot: record.attachScreenshot === true,
+                    attachScreenshots:
+                      record.attachScreenshots === "all" ||
+                      Array.isArray(record.attachScreenshots)
+                        ? (record.attachScreenshots as string[] | "all")
+                        : undefined
+                  };
+                }
+                for (const value of Object.values(record)) {
+                  const found = findRouteStep(value);
+                  if (found) return found;
+                }
+                return null;
+              };
+              routeStep = findRouteStep(
+                (flowRow as { definition?: unknown } | null)?.definition
+              );
+            }
+            return rows.map((row, index) => ({
+              id: row.id,
+              status: row.status,
+              context: row.context,
+              routeStep: index === 0 ? routeStep : null
+            }));
+          },
+          applyBookkeeping: async (contact, member, runs) => {
+            const nowMs = Date.now();
+            const nowIso = new Date(nowMs).toISOString();
+            let stampedRoutedRun = false;
+            for (const run of runs) {
+              if (!run.context) continue;
+              const routingRaw = run.context.routing;
+              const hasRouting =
+                routingRaw !== null &&
+                typeof routingRaw === "object" &&
+                !Array.isArray(routingRaw);
+              if (!hasRouting) continue;
+              const routing = parseRouting(routingRaw);
+              const trigger = (run.context.trigger ?? {}) as Record<
+                string,
+                unknown
+              >;
+              const isCadence =
+                trigger.channel === "tag_changed" &&
+                typeof trigger.tag === "string" &&
+                trigger.tag.trim().toLowerCase() === "needs follow up";
+              const liveOffer =
+                (run.status === "awaiting_agent" || run.status === "queued") &&
+                (typeof routing.offer_deadline_ms === "number" ||
+                  (typeof routing.offered === "string" &&
+                    routing.offered.length > 0) ||
+                  (Array.isArray(routing.offered_all) &&
+                    routing.offered_all.length > 0));
+              const revision = runRevisions.get(run.id);
+              if (revision === undefined) continue;
+              if (liveOffer && !isCadence) {
+                // Cancel the pending round-robin offer, stamped like a
+                // claim by the assignee. An owner directive overrides a
+                // claim still pending finalization, so unlike the
+                // dashboard claim bookkeeping this does not skip a run
+                // another teammate had started claiming.
+                const nextRouting = { ...routing };
+                nextRouting.claimed_by = member.phone_e164;
+                nextRouting.claimed_name = member.name;
+                nextRouting.claimed_at_ms = nowMs;
+                delete nextRouting.offer_deadline_ms;
+                delete nextRouting.offered;
+                delete nextRouting.offered_name;
+                delete nextRouting.offered_all;
+                delete nextRouting.offered_names;
+                const { error } = await supabase
+                  .from("ai_flow_runs")
+                  .update({
+                    status: "canceled",
+                    context: {
+                      ...run.context,
+                      routing: nextRouting,
+                      canceled: {
+                        by: "owner_assignment",
+                        at: nowIso,
+                        from_status: run.status
+                      }
+                    },
+                    claimed_at: null,
+                    respond_by_at: null,
+                    awaiting_agent_e164: null,
+                    updated_at: nowIso
+                  })
+                  .eq("id", run.id)
+                  .eq("business_id", businessId)
+                  .eq("revision", revision)
+                  .in("status", ["awaiting_agent", "queued"])
+                  .select("id");
+                if (error) console.error("owner assignment offer cancel", error);
+                stampedRoutedRun = true;
+              } else if (
+                !stampedRoutedRun &&
+                (!routing.claimed_by || routing.claimed_by === member.phone_e164)
+              ) {
+                // Stamp the newest routed run like a claim. A run parked
+                // before route_to_team has no routing yet and is left
+                // alone: routing later sees the contact owner and sends
+                // the lead to the assignee instead of the rotation. A
+                // terminal run another teammate already claimed keeps
+                // its claim stamp; the contact owner above is the
+                // reassignment record.
+                const nextRouting = { ...routing };
+                nextRouting.claimed_by = member.phone_e164;
+                nextRouting.claimed_name = member.name;
+                nextRouting.claimed_at_ms = nowMs;
+                const { error } = await supabase
+                  .from("ai_flow_runs")
+                  .update({
+                    context: { ...run.context, routing: nextRouting },
+                    updated_at: nowIso
+                  })
+                  .eq("id", run.id)
+                  .eq("business_id", businessId)
+                  .eq("revision", revision)
+                  .select("id");
+                if (error) console.error("owner assignment run stamp", error);
+                stampedRoutedRun = true;
+              }
+            }
+            await retireLiveUnownedAlertsForLead(supabase, {
+              businessId,
+              leadE164: contact.customer_e164,
+              claimedByE164: member.phone_e164,
+              memberId: member.id,
+              nowIso
+            });
+            await enqueueContactEventRuns(supabase, businessId, {
+              kind: "owner_assigned",
+              contact: { e164: contact.customer_e164 },
+              ownerName: member.name,
+              dedupeKey: `ce:owner:${contact.customer_e164}:${member.id}:${eventId}`
+            });
+          },
+          screenshotUrls: async (run) => {
+            const vars = (run.context?.vars ?? {}) as Record<string, unknown>;
+            // Same attach decision as the claim path: the route step's
+            // config when known, every published shot when the run has
+            // no route step to read. A step that attaches nothing stays
+            // text-only.
+            let attach: string[] | "all" | undefined;
+            if (run.routeStep) {
+              if (run.routeStep.attachScreenshots !== undefined) {
+                attach = run.routeStep.attachScreenshots;
+              } else if (!run.routeStep.attachScreenshot) {
+                return [];
+              }
+            } else {
+              attach = "all";
+            }
+            const paths = selectScreenshotPaths(
+              businessId,
+              vars[SCREENSHOT_REGISTRY_VAR],
+              attach,
+              vars.screenshot_path
+            );
+            const urls: string[] = [];
+            for (const path of paths) {
+              const { data: signed, error } = await supabase.storage
+                .from("aiflow-screenshots")
+                .createSignedUrl(path, 60 * 60);
+              if (error || !signed?.signedUrl) {
+                console.error(
+                  "owner assignment screenshot sign failed",
+                  error?.message ?? "no signed url"
+                );
+                continue;
+              }
+              urls.push(signed.signedUrl);
+            }
+            return urls;
+          },
+          sendDetails: async (member, text, mediaUrls) => {
+            const settings = await resolveSendSettings();
+            if (!telnyxApiKey || !settings.profile) return false;
+            // A teammate who texted STOP gets no details text, same as
+            // the offer path skipping opted-out recipients. The
+            // assignment itself still stands.
+            if (await isRecipientOptedOut(supabase, businessId, member.phone_e164)) {
+              return false;
+            }
+            const send = await sendQuotaReservedSms(
+              supabase,
+              businessId,
+              {
+                apiKey: telnyxApiKey,
+                messagingProfileId: settings.profile,
+                fromE164: settings.fromE164,
+                toE164: member.phone_e164,
+                text,
+                ...(mediaUrls.length > 0 ? { mediaUrls } : {}),
+                idempotencyKey: `${eventId}:owner-assignment-details`
+              },
+              { surface: "owner_assignment_details" }
+            );
+            if (!send.ok) {
+              console.error(
+                "owner assignment details",
+                send.status,
+                send.body.slice(0, 300)
+              );
+            }
+            return send.ok;
+          }
+        }
+      );
+      if (!outcome.handled) return null;
+
+      // Confirmation / clarifying question back to the sender, allowed
+      // with staff replies off: it answers their own instruction, it is
+      // not an assistant reply.
+      const settings = await resolveSendSettings();
+      let ackSent: string | null = null;
+      if (telnyxApiKey && settings.profile) {
+        const send = await sendQuotaReservedSms(
+          supabase,
+          businessId,
+          {
+            apiKey: telnyxApiKey,
+            messagingProfileId: settings.profile,
+            fromE164: settings.fromE164,
+            toE164: from,
+            text: outcome.replyText,
+            idempotencyKey: `${eventId}:owner-assignment`
+          },
+          { surface: "owner_assignment" }
+        );
+        if (send.ok) ackSent = outcome.replyText;
+        else {
+          console.error(
+            "owner assignment reply",
+            send.status,
+            send.body.slice(0, 300)
+          );
+        }
+      }
+      await persistOfferReplyJob({
+        supabase,
+        businessId,
+        eventId,
+        envelope,
+        from,
+        staffKind: teamMemberKind ?? "team",
+        staffName: teamMember.name ?? null,
+        ackSent
+      });
+      await telemetryRecord(supabase, "sms_owner_assignment", {
+        business_id: businessId,
+        event_id: eventId,
+        kind: outcome.kind,
+        staff_kind: teamMemberKind ?? "team"
+      });
+      return new Response(
+        JSON.stringify({ ok: true, owner_assignment: outcome.kind }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    };
+
     const tryOwnerApprovalWords = async (): Promise<Response | null> => {
       const body = inboundSmsBody(payload).trim();
       if (!looksLikeApprovalCommand(body) || !businessId || !from) return null;
@@ -6639,6 +7152,10 @@ serve(async (req: Request) => {
         {
           const approvedWords = await tryOwnerApprovalWords();
           if (approvedWords) return approvedWords;
+          // Assignment outranks the relay: an assign instruction must
+          // never be relayed verbatim to a customer with an open prompt.
+          const assigned = await tryOwnerAssignment();
+          if (assigned) return assigned;
           const relayed = await tryOwnerReplyRelay();
           if (relayed) return relayed;
         }
@@ -6893,6 +7410,11 @@ serve(async (req: Request) => {
     {
       const approvedWords = await tryOwnerApprovalWords();
       if (approvedWords) return approvedWords;
+      // Assignment before the relay and before the staff gate, so it
+      // works with assistant replies off and is never relayed verbatim
+      // to a customer with an open prompt.
+      const assigned = await tryOwnerAssignment();
+      if (assigned) return assigned;
       const relayed = await tryOwnerReplyRelay();
       if (relayed) return relayed;
     }
