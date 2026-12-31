@@ -969,34 +969,45 @@ function availabilityQuestionText(customerText: string): string {
 
 /**
  * Day-first May is a month only in a clear date form: capitalized
- * "May" followed by a year, clause-ending punctuation, or the end of
- * the text, or capitalized "May" after "of" or "in" ("2 May 2027",
- * "2 May?", "2nd of May"). A number plus the verb "may" ("2 may be
- * free"), an all-caps "MAY", or a doubtful capitalized form ("2 May
- * please") is not a date. An ordinal range before a place or rank
- * noun ("3rd or 4th floor/place/row/grade/level/unit/suite/apt") is
- * never date context either. Normalize clear May to the lowercase
- * month token the date regexes read, and mask the false forms so
- * they cannot create an ask or spoil another clear date (Bugbot,
- * PR #2590).
+ * "May" followed by a year, a timezone, clause-ending punctuation,
+ * or the end of the text, or capitalized "May" after "of" or "in"
+ * ("2 May 2027", "2 May PST", "2 May?", "2nd of May"). A number
+ * plus the verb "may be" or "may have" ("2 may be free") is not a
+ * date and never spoils another clear day. Every other masked
+ * number plus "may" form, including all-caps "MAY" and a doubtful
+ * capitalized form ("2 May please"), leaves a sentinel so the
+ * window stays unclear instead of collapsing to another single
+ * day. An ordinal range before a place or rank noun ("3rd or 4th
+ * floor/place/row/grade/level/unit/suite/apt") is never date
+ * context either. Collapse whitespace first, then use literal
+ * single spaces in these regexes, so repeated spaces cannot make
+ * matching polynomial (CodeQL, Bugbot, PR #2590).
  */
 function normalizeAvailabilityDateText(text: string): string {
+  const collapsed = text.replace(/\s+/g, " ");
   const maskFalseDateForms = (segment: string): string =>
     segment
-      .replace(/\b\d{1,2}(?:st|nd|rd|th)?\s+may\b/gi, (match) => " ".repeat(match.length))
       .replace(
-        /\b\d{1,2}(?:st|nd|rd|th)(?:\s?(?:-|\u2013|\u2014)\s?|\s+(?:to|or|and|through)\s+)\d{1,2}(?:st|nd|rd|th)\s+(?:floor|place|row|grade|level|unit|suite|apt)s?\b/gi,
+        /\b\d{1,2}(?:st|nd|rd|th)? (?:(?:of|in) )?may\b(?= (?:be|have)\b)/gi,
+        (match) => " ".repeat(match.length)
+      )
+      .replace(
+        /\b\d{1,2}(?:st|nd|rd|th)? (?:(?:of|in) )?may\b/gi,
+        " unclearmaydate "
+      )
+      .replace(
+        /\b\d{1,2}(?:st|nd|rd|th)(?: ?(?:-|\u2013|\u2014) ?| (?:to|or|and|through) )\d{1,2}(?:st|nd|rd|th) (?:floor|place|row|grade|level|unit|suite|apt)s?\b/gi,
         (match) => " ".repeat(match.length)
       );
   let normalized = "";
   let lastIndex = 0;
-  for (const match of text.matchAll(
-    /\b(\d{1,2}(?:st|nd|rd|th)?)\s+(?:(?:of|in)\s+May\b|May(?=\s*,?\s+\d{4}\b|\s*(?:[?.!,;:]|$)))/g
+  for (const match of collapsed.matchAll(
+    /\b(\d{1,2}(?:st|nd|rd|th)?) (?:(?:of|in) May\b|May(?=,? \d{4}\b| ?(?:[?.!,;:]|$)|,? (?:(?:[Pp][Ss][Tt]|[Pp][Dd][Tt]|[Pp][Tt]|[Ee][Ss][Tt]|[Ee][Dd][Tt]|[Ee][Tt]|[Cc][Ss][Tt]|[Cc][Dd][Tt]|[Cc][Tt]|[Mm][Ss][Tt]|[Mm][Dd][Tt]|[Mm][Tt]|[Hh][Kk][Tt]|[Uu][Tt][Cc]|[Gg][Mm][Tt]|[Pp]acific|[Ee]astern|[Cc]entral|[Mm]ountain)(?: [Tt]ime)?|[Hh]ong [Kk]ong|[Aa]merica\/[Ll]os_[Aa]ngeles|[Aa]merica\/[Nn]ew_[Yy]ork|[Aa]merica\/[Cc]hicago|[Aa]merica\/[Dd]enver|[Aa]sia\/[Hh]ong_[Kk]ong)\b))/g
   )) {
-    normalized += maskFalseDateForms(text.slice(lastIndex, match.index)) + `${match[1]} may`;
+    normalized += maskFalseDateForms(collapsed.slice(lastIndex, match.index)) + `${match[1]} may`;
     lastIndex = (match.index as number) + match[0].length;
   }
-  normalized += maskFalseDateForms(text.slice(lastIndex));
+  normalized += maskFalseDateForms(collapsed.slice(lastIndex));
   return normalized.toLowerCase();
 }
 
@@ -1437,6 +1448,7 @@ export function parseAvailabilityQuestionWindow(
     };
   }
   if (
+    /\bunclearmaydate\b/.test(lower) ||
     UNCLEAR_AVAILABILITY_WINDOW_RE.test(lower) ||
     AVAILABILITY_CLOCK_RE.test(lower) ||
     hasBareHourZoneClock(lower) ||

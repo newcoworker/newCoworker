@@ -1830,3 +1830,65 @@ describe("PR #2590 round 13 false-positive narrowing", () => {
     ).toMatchObject({ status: "ok", label: "tomorrow" });
   });
 });
+
+describe("PR #2590 round 14 masked May and timezone narrowing", () => {
+  it("never lets a masked number plus May collapse to another single day", () => {
+    for (const text of [
+      "Anything tomorrow, 2 May please?",
+      "Anything tomorrow or 2 May please?",
+      "Anything Friday, 2 may please?",
+      "Anything tomorrow, 2 MAY please?",
+      "Anything tomorrow, 2nd of may?",
+      "Anything 2 May or tomorrow?"
+    ]) {
+      expect(parseAvailabilityQuestionWindow(text, "America/Phoenix", NOW), text).toMatchObject({
+        status: "unverified",
+        detail: "window_unclear"
+      });
+    }
+    for (const text of [
+      "Anything tomorrow, 2 may be free?",
+      "Anything tomorrow, 2 May be free?",
+      "Anything tomorrow, 2 MAY have openings?",
+      "Anything Friday, 2 may have openings?"
+    ]) {
+      expect(parseAvailabilityQuestionWindow(text, "America/Phoenix", NOW), text).toMatchObject({
+        status: "ok"
+      });
+    }
+  });
+
+  it("keeps a timezone after day-first May as the same clear date", () => {
+    for (const [text, timezone] of [
+      ["Anything 2 May PST?", "America/Los_Angeles"],
+      ["Anything 2 May, PST?", "America/Los_Angeles"],
+      ["Anything 2 May pacific time?", "America/Los_Angeles"],
+      ["Anything 2 May eastern time?", "America/New_York"],
+      ["Anything 2nd of May PST?", "America/Los_Angeles"],
+      ["Anything 2 in May PST?", "America/Los_Angeles"],
+      ["Anything 2 May 2027 PST?", "America/Los_Angeles"]
+    ] as const) {
+      expect(customerTurnAsksAvailability(text), text).toBe(true);
+      expect(parseAvailabilityQuestionWindow(text, "America/Phoenix", NOW), text).toMatchObject({
+        status: "ok",
+        label: "on May 2",
+        timezone
+      });
+    }
+  });
+
+  it("collapses repeated whitespace before May date parsing", () => {
+    const clear = `Anything 2${" ".repeat(200)}May\t PST?`;
+    expect(customerTurnAsksAvailability(clear)).toBe(true);
+    expect(parseAvailabilityQuestionWindow(clear, "America/Phoenix", NOW)).toMatchObject({
+      status: "ok",
+      label: "on May 2",
+      timezone: "America/Los_Angeles"
+    });
+    const verb = `Anything tomorrow, 2${" ".repeat(200)}may\t be free?`;
+    expect(parseAvailabilityQuestionWindow(verb, "America/Phoenix", NOW)).toMatchObject({
+      status: "ok",
+      label: "tomorrow"
+    });
+  });
+});
