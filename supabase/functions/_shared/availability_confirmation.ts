@@ -951,7 +951,7 @@ export type AvailabilityQuestionWindow =
 // segment, holiday, date, or clock that follows it (lupe review,
 // PR #2590).
 const AVAILABILITY_TEMPORAL_RE =
-  /\b(?:today|tonight|tomorrow|week|weekend|monday|tuesday|wednesday|thursday|friday|saturday|sunday|christmas|new\s+year|thanksgiving|halloween|morning|afternoon|evening|noon|midnight)\b|\b\d{1,2}\/\d{1,2}(?:\/\d{2,4})?\b|\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+\d{1,2}(?:st|nd|rd|th)?\b/i;
+  /\b(?:today|tonight|tomorrow|week|weekend|monday|tuesday|wednesday|thursday|friday|saturday|sunday|christmas|new\s+year|thanksgiving|halloween|morning|afternoon|evening|noon|midnight)\b|\b\d{1,2}\/\d{1,2}(?:\/\d{2,4})?\b|\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+\d{1,2}(?:st|nd|rd|th)?\b|\b\d{1,2}(?:st|nd|rd|th)?\s+(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b|\b\d{1,2}(?:st|nd|rd|th)(?:\s?(?:-|\u2013|\u2014)\s?|\s+(?:to|or|and|through)\s+)\d{1,2}(?:st|nd|rd|th)\b/i;
 
 // "Anything" alone is not an availability ask: "anything on the
 // pricing?" and "anything by the pool?" carry only a bare relation
@@ -959,7 +959,7 @@ const AVAILABILITY_TEMPORAL_RE =
 // the window parser honors (a day, segment, holiday, or date form) or
 // an explicit availability/booking term (lupe review, PR #2590).
 const AVAILABILITY_ANYTHING_RE =
-  /\b(?:today|tonight|tomorrow|week|weekend|monday|tuesday|wednesday|thursday|friday|saturday|sunday|christmas|new\s+year|thanksgiving|halloween|independence\s+day|july\s+fourth|valentine|morning|afternoon|evening|noon|midnight|open|available|availability|openings?|slots?|book(?:ing|ed)?|appointments?|schedul(?:e|ed|ing)|times?)\b|\b\d{1,2}\/\d{1,2}(?:\/\d{2,4})?\b|\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+\d{1,2}(?:st|nd|rd|th)?\b/i;
+  /\b(?:today|tonight|tomorrow|week|weekend|monday|tuesday|wednesday|thursday|friday|saturday|sunday|christmas|new\s+year|thanksgiving|halloween|independence\s+day|july\s+fourth|valentine|morning|afternoon|evening|noon|midnight|open|available|availability|openings?|slots?|book(?:ing|ed)?|appointments?|schedul(?:e|ed|ing)|times?)\b|\b\d{1,2}\/\d{1,2}(?:\/\d{2,4})?\b|\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+\d{1,2}(?:st|nd|rd|th)?\b|\b\d{1,2}(?:st|nd|rd|th)?\s+(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b|\b\d{1,2}(?:st|nd|rd|th)(?:\s?(?:-|\u2013|\u2014)\s?|\s+(?:to|or|and|through)\s+)\d{1,2}(?:st|nd|rd|th)\b/i;
 
 function availabilityQuestionText(customerText: string): string {
   return currentCustomerTurn(customerText)
@@ -1016,7 +1016,8 @@ export function customerTurnAsksAvailability(customerText: string): boolean {
         QUANTITY_AFTER_BARE_HOUR_RE.source.slice(1) +
         ")"
     ).test(lower) ||
-    /\b\d{1,2}(?::[0-5]\d|\s?(?:a\.m\.|p\.m\.|am|pm))\b/.test(lower);
+    /\b\d{1,2}(?::[0-5]\d|\s?(?:a\.m\.|p\.m\.|am|pm))\b/.test(lower) ||
+    hasBareHourZoneClock(lower);
   // Temporal context reads the greeting-stripped text: the segment
   // word inside "good morning/afternoon/evening" is a greeting, not
   // a time window, so it cannot supply booking context by itself.
@@ -1214,22 +1215,27 @@ function explicitDateCandidates(
   const candidates: Array<{ ymd: Ymd; label: string; key: string }> = [];
   let invalid = false;
   const add = (month: number, day: number, rawYear: string | undefined) => {
-    const probe = new Date(Date.UTC(2024, month - 1, day));
+    let year = rawYear ? Number(rawYear) : base.y;
+    if (year < 100) year += 2000;
+    if (!rawYear && Date.UTC(year, month - 1, day) < Date.UTC(base.y, base.m - 1, base.d)) {
+      year += 1;
+    }
+    // Revalidate in the resolved year, leap-aware: February 29 in a
+    // non-leap resolved year, April 31, and February 30 are impossible
+    // dates, never a rolled-over day and never a throw (Bugbot,
+    // PR #2590). A no-year February 29 asked after February rolls to
+    // the next year above and is checked in that year.
+    const resolved = new Date(Date.UTC(year, month - 1, day));
     if (
       month < 1 ||
       month > 12 ||
       day < 1 ||
       day > 31 ||
-      probe.getUTCMonth() !== month - 1 ||
-      probe.getUTCDate() !== day
+      resolved.getUTCMonth() !== month - 1 ||
+      resolved.getUTCDate() !== day
     ) {
       invalid = true;
       return;
-    }
-    let year = rawYear ? Number(rawYear) : base.y;
-    if (year < 100) year += 2000;
-    if (!rawYear && Date.UTC(year, month - 1, day) < Date.UTC(base.y, base.m - 1, base.d)) {
-      year += 1;
     }
     const ymd = { y: year, m: month, d: day };
     const name = new Intl.DateTimeFormat("en-US", {
@@ -1272,6 +1278,101 @@ const AVAILABILITY_CLOCK_RE =
   /\b\d{1,2}(?::[0-5]\d|\s?(?:a\.m\.|p\.m\.|am|pm))\b|\b(?:at|before|after|by|until|till|around)\s+\d{1,2}\b|\b\d{1,2}\s*o'clock\b/;
 
 /**
+ * A bare hour beside a standalone timezone abbreviation or zone
+ * word ("tomorrow 3 PST", "15 PST", "3 ET", "3 pacific", "3.30
+ * PST") is a clock cue, so the ask is not one clear whole day
+ * (Bugbot, PR #2590). The abbreviation must be its
+ * own token: letters inside a word ("3 upstairs") never count. A
+ * number that is the day of an explicit date is not an hour:
+ * "December 19 PST", "December 29 PST" (no such hour), and
+ * "12/19 PST" stay the one clear date they name.
+ */
+const BARE_HOUR_ZONE_RE =
+  /\b(\d{1,2})(?:[:.][0-5]\d)?\s*(?:pst|pdt|mst|mdt|cst|cdt|est|edt|et|pt|mt|ct|utc|gmt|hkt|pacific|eastern|central|mountain)(?:\s+time)?\b/g;
+
+function hasBareHourZoneClock(lower: string): boolean {
+  BARE_HOUR_ZONE_RE.lastIndex = 0;
+  for (const match of lower.matchAll(BARE_HOUR_ZONE_RE)) {
+    const before = lower.slice(0, match.index as number);
+    if (
+      Number(match[1]) > 23 ||
+      /(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+$/.test(
+        before
+      ) ||
+      /\d{1,2}\/$/.test(before)
+    ) {
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+
+/**
+ * A date range, a choice of days, or a start form is never the one
+ * clear date this parser checks: "29-30 December", "29 or 30
+ * December", "from 29 December", "January 5 to 7", "January 5-7",
+ * "between January 5 and 7", "January 5 through 7", "12/29-30",
+ * "from Friday", "through Friday", and "the 25th or 26th" all stay
+ * unverified instead of collapsing to the one day written in full
+ * (Bugbot, PR #2590). The connector may be a dash (hyphen, en, or
+ * em, as unicode escapes), "to", "or", "and", "and/or", "&",
+ * "through", or "until"/"till"; "from", "starting", "beginning",
+ * "between", and "through" before a date name a start or a span,
+ * not a single day, and neither do a comma list of days ("January
+ * 5, 6", "5, 6 January") or an onward suffix ("December 29
+ * onward"). A quantity after a bare day end is a count,
+ * not a second day ("tomorrow and 3 kids", "tomorrow from 2 to 3
+ * kids" keep their clear day), and a bare quantity range with no
+ * date beside it ("tomorrow, party of 4-6") matches nothing here.
+ */
+const AVAILABILITY_MONTH_PATTERN =
+  "jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|" +
+  "aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?";
+const AVAILABILITY_DATE_ATOM_PATTERN =
+  "(?:(?:" +
+  AVAILABILITY_MONTH_PATTERN +
+  ")\\s+\\d{1,2}(?:st|nd|rd|th)?(?:,?\\s+\\d{4})?" +
+  "|\\d{1,2}(?:st|nd|rd|th)?\\s+(?:" +
+  AVAILABILITY_MONTH_PATTERN +
+  ")(?:,?\\s+\\d{4})?" +
+  "|\\d{1,2}\\/\\d{1,2}(?:\\/\\d{2,4})?" +
+  "|(?:next|this)\\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)" +
+  "|today|tomorrow|monday|tuesday|wednesday|thursday|friday|saturday|sunday)";
+const AVAILABILITY_RANGE_CONNECTOR_PATTERN =
+  "(?:\\s?(?:-|\\u2013|\\u2014|&)\\s?|,?\\s+(?:and\\/or|to|or|and|through|until|till)\\s+)";
+const AVAILABILITY_DATE_RANGE_RE = new RegExp(
+  "\\b(?:(?:from|starting|beginning|between|through)\\s+(?:the\\s+)?(?:" +
+    AVAILABILITY_DATE_ATOM_PATTERN +
+    "|\\d{1,2}(?:st|nd|rd|th))\\b" +
+    "|" +
+    AVAILABILITY_DATE_ATOM_PATTERN +
+    AVAILABILITY_RANGE_CONNECTOR_PATTERN +
+    "(?:" +
+    AVAILABILITY_DATE_ATOM_PATTERN +
+    "|\\d{1,2}(?:st|nd|rd|th)?\\b(?!" +
+    QUANTITY_AFTER_BARE_HOUR_RE.source.slice(1) +
+    "))" +
+    "|\\d{1,2}(?:st|nd|rd|th)?" +
+    AVAILABILITY_RANGE_CONNECTOR_PATTERN +
+    AVAILABILITY_DATE_ATOM_PATTERN +
+    "|\\d{1,2}(?:st|nd|rd|th)" +
+    AVAILABILITY_RANGE_CONNECTOR_PATTERN +
+    "\\d{1,2}(?:st|nd|rd|th)\\b" +
+    "|" +
+    AVAILABILITY_DATE_ATOM_PATTERN +
+    "\\s*,\\s+\\d{1,2}(?:st|nd|rd|th)?\\b(?!" +
+    QUANTITY_AFTER_BARE_HOUR_RE.source.slice(1) +
+    ")(?!\\s?(?:-|\\u2013|\\u2014)\\s?\\d)" +
+    "|\\d{1,2}(?:st|nd|rd|th)?\\s*,\\s+\\d{1,2}(?:st|nd|rd|th)?\\s+(?:" +
+    AVAILABILITY_MONTH_PATTERN +
+    ")\\b" +
+    "|" +
+    AVAILABILITY_DATE_ATOM_PATTERN +
+    "\\s+(?:onwards?|plus)\\b)"
+);
+
+/**
  * The one clear date an availability question asks about, if any.
  *
  * Final narrow rule for PR #2590: the calendar is checked only for a
@@ -1304,6 +1405,8 @@ export function parseAvailabilityQuestionWindow(
   if (
     UNCLEAR_AVAILABILITY_WINDOW_RE.test(lower) ||
     AVAILABILITY_CLOCK_RE.test(lower) ||
+    hasBareHourZoneClock(lower) ||
+    AVAILABILITY_DATE_RANGE_RE.test(lower) ||
     CLOCK_RANGE_RE.test(lower) ||
     BARE_RANGE_RE.test(lower)
   ) {

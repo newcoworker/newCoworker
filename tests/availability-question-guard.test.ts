@@ -1587,3 +1587,183 @@ describe("PR #2590 round 12 final narrow clear-date rule", () => {
     }
   });
 });
+
+describe("PR #2590 round 12 followup: ranges, impossible dates, bare hour zones", () => {
+  it("leaves day-first and partial date ranges and start forms unverified", async () => {
+    for (const text of [
+      "Anything 29-30 December?",
+      "Anything 29\u201330 December?",
+      "Anything 29 or 30 December?",
+      "Anything 29 and 30 December?",
+      "Anything 29 to 30 December?",
+      "Anything 29 through 30 December?",
+      "Anything between 29 and 30 December?",
+      "Anything from 29 December?",
+      "Anything 29th or 30th December?",
+      "Anything 29 & 30 December?",
+      "Anything 5 Jan - 7 Jan?",
+      "Anything January 5 to January 7?",
+      "Anything January 5 to 7?",
+      "Anything January 5-7?",
+      "Anything January 5\u20137?",
+      "Anything January 5 or 7th?",
+      "Anything January 5 and 7?",
+      "Anything January 5 and/or 7?",
+      "Anything January 5 & 7?",
+      "Anything between January 5 and 7?",
+      "Anything from January 5 until January 7?",
+      "Anything from January 5?",
+      "Anything January 5 through 7?",
+      "Anything January 5 through January 7?",
+      "Anything December 29, or 30th?",
+      "Anything 12/29-30?",
+      "Anything 12/29 to 30?",
+      "Anything from 12/29?",
+      "Anything from Friday?",
+      "Anything through Friday?",
+      "Anything Friday through Sunday?",
+      "Anything between Friday and Sunday?",
+      "Anything Friday the 25th or 26th?",
+      "Anything on the 25th or 26th?",
+      "Anything starting Friday?",
+      "Anything starting December 29?",
+      "Anything January 5, 6?",
+      "Anything January 5, 6, or 7?",
+      "Anything 5, 6 January?",
+      "Anything December 29, 30?",
+      "Anything 29, 30 December?",
+      "Anything December 29 onward?",
+      "Anything December 29 onwards?"
+    ]) {
+      expect(customerTurnAsksAvailability(text), text).toBe(true);
+      expect(parseAvailabilityQuestionWindow(text, "America/Phoenix", NOW), text).toMatchObject({
+        status: "unverified",
+        detail: "window_unclear"
+      });
+    }
+    const { result, injected } = await run({ customerText: "Anything 29-30 December?" });
+    expect(result.availabilityQuestionOutcome).toBe("unverified");
+    expect(result.reply).toContain(LINK);
+    expect(result.reply.toLowerCase()).not.toContain("do not see an open");
+    expect(injected.findSlots).not.toHaveBeenCalled();
+    expect(injected.notifyAvailabilityQuestion).not.toHaveBeenCalled();
+  });
+
+  it("keeps one clear date and quantity ranges clear", () => {
+    for (const [text, label] of [
+      ["Anything on 29 December?", "on December 29"],
+      ["Anything on December 29 and I need a call?", "on December 29"],
+      ["Anything tomorrow for 4-6 people?", "tomorrow"],
+      ["Anything tomorrow from 2 to 3 kids?", "tomorrow"],
+      ["Anything tomorrow between 2-3 kids?", "tomorrow"],
+      ["Anything tomorrow, 4-6 people?", "tomorrow"],
+      ["Anything tomorrow, 3 people?", "tomorrow"],
+      ["Anything December 29, 2026?", "on December 29"]
+    ] as const) {
+      expect(customerTurnAsksAvailability(text), text).toBe(true);
+      expect(parseAvailabilityQuestionWindow(text, "America/Phoenix", NOW), text).toMatchObject({
+        status: "ok",
+        label
+      });
+    }
+  });
+
+  it("revalidates the resolved year and never throws on an impossible date", () => {
+    for (const text of [
+      "Anything on 29 February 2026?",
+      "Anything on February 29, 2026?",
+      "Anything on 2/29/26?",
+      "Anything on April 31, 2027?",
+      "Anything on 31 April 2027?",
+      "Anything on February 30, 2028?"
+    ]) {
+      expect(() =>
+        parseAvailabilityQuestionWindow(text, "America/Phoenix", NOW)
+      ).not.toThrow();
+      expect(parseAvailabilityQuestionWindow(text, "America/Phoenix", NOW), text).toMatchObject({
+        status: "unverified",
+        detail: "window_unclear"
+      });
+    }
+    const january2026 = new Date("2026-01-05T12:00:00-07:00");
+    const january2027 = new Date("2027-01-05T12:00:00-07:00");
+    for (const now of [january2026, january2027]) {
+      expect(
+        parseAvailabilityQuestionWindow("Anything on February 29?", "America/Phoenix", now)
+      ).toMatchObject({ status: "unverified", detail: "window_unclear" });
+    }
+    for (const text of [
+      "Anything on 29 February 2028?",
+      "Anything on February 29, 2028?",
+      "Anything on 2/29/28?"
+    ]) {
+      expect(parseAvailabilityQuestionWindow(text, "America/Phoenix", NOW), text).toMatchObject({
+        status: "ok",
+        label: "on February 29"
+      });
+    }
+    const december2027 = new Date("2027-12-23T12:00:00-07:00");
+    expect(
+      parseAvailabilityQuestionWindow("Anything on February 29?", "America/Phoenix", december2027)
+    ).toMatchObject({ status: "ok", label: "on February 29" });
+  });
+
+  it("treats a bare hour with a timezone abbreviation as a clock cue", () => {
+    for (const zone of [
+      "PST",
+      "PDT",
+      "MST",
+      "MDT",
+      "CST",
+      "CDT",
+      "EST",
+      "EDT",
+      "ET",
+      "PT",
+      "MT",
+      "CT",
+      "UTC",
+      "GMT",
+      "HKT"
+    ]) {
+      const text = `Anything tomorrow 3 ${zone}?`;
+      expect(customerTurnAsksAvailability(text), text).toBe(true);
+      expect(parseAvailabilityQuestionWindow(text, "America/Phoenix", NOW), text).toMatchObject({
+        status: "unverified",
+        detail: "window_unclear"
+      });
+    }
+    for (const text of [
+      "Anything tomorrow 3PST?",
+      "Anything tomorrow 15 PST?",
+      "Anything tomorrow 3pm ET?",
+      "Anything tomorrow 3 pacific?",
+      "Anything tomorrow 3 eastern time?",
+      "Anything tomorrow 3.30 PST?"
+    ]) {
+      expect(parseAvailabilityQuestionWindow(text, "America/Phoenix", NOW), text).toMatchObject({
+        status: "unverified",
+        detail: "window_unclear"
+      });
+    }
+    expect(customerTurnAsksAvailability("Anything 3 PST?")).toBe(true);
+    expect(
+      parseAvailabilityQuestionWindow("Anything 3 PST?", "America/Phoenix", NOW)
+    ).toMatchObject({ status: "unverified", detail: "window_unclear" });
+  });
+
+  it("keeps a clear date with a zone and zone-letter words clear", () => {
+    for (const [text, label] of [
+      ["Anything tomorrow PST?", "tomorrow"],
+      ["Anything on December 19 PST?", "on December 19"],
+      ["Anything on December 29 PST?", "on December 29"],
+      ["Anything on 12/19 PST?", "on December 19"],
+      ["Anything tomorrow for 3 upstairs rooms?", "tomorrow"]
+    ] as const) {
+      expect(parseAvailabilityQuestionWindow(text, "America/Phoenix", NOW), text).toMatchObject({
+        status: "ok",
+        label
+      });
+    }
+  });
+});
