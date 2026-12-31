@@ -3,7 +3,4 @@
  * intercept (Deno) and the dashboard claim tool (Node) run the exact same
  * matcher. "David" must resolve to Dave Lane identically on both surfaces.
  */
-export {
-  matchByFoldedName,
-  type FoldedNameMatch
-} from "../../../supabase/functions/_shared/lead_name_match";
+export { matchByFoldedName } from "../../../supabase/functions/_shared/lead_name_match";

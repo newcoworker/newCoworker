@@ -730,5 +730,9 @@ describe("telnyx-sms-inbound assignment intercept wiring", () => {
       src.indexOf("await tryOwnerReplyRelay()")
     );
     expect(relayAt).toBeGreaterThan(interceptAt);
+    // The recent-texts context read routes sms_outbound_log to the
+    // tenant box for a vps tenant; central is the supabase-mode copy.
+    expect(src).toContain("edgeIsVpsReadMode(supabase, businessId)");
+    expect(src).toContain('table: "sms_outbound_log"');
   });
 });

@@ -33,6 +33,10 @@ import {
   type AssignmentRun
 } from "../_shared/owner_assignment.ts";
 import {
+  edgeIsVpsReadMode,
+  edgeReadMovedRows
+} from "../_shared/residency.ts";
+import {
   SCREENSHOT_REGISTRY_VAR,
   selectScreenshotPaths
 } from "../_shared/ai_flows/screenshot_guard.ts";
@@ -6273,28 +6277,52 @@ serve(async (req: Request) => {
             return { rows, capped: rows.length >= 25 };
           },
           recentTexts: async () => {
-            const [outRes, inRes] = await Promise.all([
-              supabase
-                .from("sms_outbound_log")
-                .select("body, created_at")
-                .eq("business_id", businessId)
-                .eq("to_e164", from)
-                .order("created_at", { ascending: false })
-                .limit(12),
-              supabase
-                .from("sms_inbound_jobs")
-                .select("payload, created_at")
-                .eq("business_id", businessId)
-                .eq("customer_e164", from)
-                .neq("telnyx_event_id", eventId)
-                .order("created_at", { ascending: false })
-                .limit(12)
-            ]);
+            // sms_outbound_log is purged from central for a vps tenant,
+            // and this context decides which lead "this lead" means, so
+            // the outbound leg routes to the tenant box there. The
+            // throwing read is deliberate: a failed box read lands in
+            // handleOwnerAssignment's clarify path instead of resolving
+            // the lead from a thread with its newest texts missing.
+            const outboundRows = (await edgeIsVpsReadMode(supabase, businessId))
+              ? await edgeReadMovedRows<{
+                  body?: string | null;
+                  created_at?: string | null;
+                }>(supabase, businessId, {
+                  table: "sms_outbound_log",
+                  columns: ["body", "created_at"],
+                  filters: [
+                    { column: "business_id", op: "eq", value: businessId },
+                    { column: "to_e164", op: "eq", value: from }
+                  ],
+                  order: [{ column: "created_at", ascending: false }],
+                  limit: 12
+                })
+              : await (async () => {
+                  const { data, error } = await supabase
+                    .from("sms_outbound_log")
+                    .select("body, created_at")
+                    .eq("business_id", businessId)
+                    .eq("to_e164", from)
+                    .order("created_at", { ascending: false })
+                    .limit(12);
+                  if (error) {
+                    throw new Error(`recent texts: ${error.message}`);
+                  }
+                  return (data ?? []) as Array<{
+                    body?: string | null;
+                    created_at?: string | null;
+                  }>;
+                })();
+            const inRes = await supabase
+              .from("sms_inbound_jobs")
+              .select("payload, created_at")
+              .eq("business_id", businessId)
+              .eq("customer_e164", from)
+              .neq("telnyx_event_id", eventId)
+              .order("created_at", { ascending: false })
+              .limit(12);
             const stamped: Array<{ at: string; text: string }> = [];
-            for (const row of (outRes.data ?? []) as Array<{
-              body?: string | null;
-              created_at?: string | null;
-            }>) {
+            for (const row of outboundRows) {
               if (row.body?.trim()) {
                 stamped.push({ at: row.created_at ?? "", text: row.body });
               }
