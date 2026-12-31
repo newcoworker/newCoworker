@@ -1177,6 +1177,55 @@ export function choiceAfterOutreachReplyGuard(
 }
 
 /**
+ * Deterministic rescue for two HQ inbox tiers the live model drifts on
+ * (NCPO-148, Dec 31 2026 nightly): an unpaid invoice with an amount due and
+ * a due date is billing even when stage 2 said automated_important (stage 3
+ * would demote it to a silent label, so the bill would never text), and a
+ * vendor price/surcharge/fee/rate change notice that asks nothing of us is
+ * automated_notice even when stage 2 said automated_bulk. Narrow by
+ * construction: paid receipts, add-payment-method deadlines, hosting
+ * notices, and failed/declined charges never move into billing here, and
+ * marketing never leaves bulk. Only fires when the target tier exists in
+ * the author's category set, so other flows are untouched.
+ */
+export function choiceAfterInboxClassifyGuard(
+  choice: string,
+  categories: { value: string }[],
+  text: string
+): string {
+  const has = (value: string) => categories.some((category) => category.value === value);
+  if (choice === "automated_important" && has("billing")) {
+    const unpaidInvoice =
+      /\binvoice\b/i.test(text) &&
+      /\b(amount|balance|total)\s+due\b[^.\n]*(\d|usd|\$)/i.test(text) &&
+      /\b(due\s+(in|on|by)|pay\s+by|payment\s+due|due\s+date)\b/i.test(text);
+    const excluded =
+      /\b(receipt|paid|payment\s+(received|processed|successful)|thanks\s+for\s+your\s+payment)\b/i.test(
+        text
+      ) ||
+      /\b(add|update)\b[^.\n]*\bpayment\s+method\b/i.test(text) ||
+      /\b(hosting|hostinger|kvm|vps|server)\b/i.test(text) ||
+      /\b(failed|declined)\b/i.test(text);
+    if (unpaidInvoice && !excluded) return "billing";
+  }
+  if (choice === "automated_bulk" && has("automated_notice")) {
+    const changeNotice =
+      /\b(surcharge|price\s+(increase|change|update)|pricing\s+(change|update)|fee\s+(change|increase|update)|rate\s+(change|increase|update)|new\s+(rate|price|fee))\b/i.test(
+        text
+      ) &&
+      /\b(starting|effective|applies|automatically|future\s+invoices)\b/i.test(text);
+    const asksNothing =
+      /\b(no\s+action\s+(is\s+)?(needed|required)|nothing\s+(for\s+you\s+)?to\s+do)\b/i.test(
+        text
+      );
+    const marketing =
+      /\b(sale|discount|promo|promotion|newsletter|shop\s+now|unsubscribe|save\s+\d)/i.test(text);
+    if (changeNotice && asksNothing && !marketing) return "automated_notice";
+  }
+  return choice;
+}
+
+/**
  * Build the Gemini classification prompt: pick EXACTLY ONE category value for
  * the message. Kept in the same strict-JSON style as extraction so the same
  * response parsing/backoff plumbing serves both.

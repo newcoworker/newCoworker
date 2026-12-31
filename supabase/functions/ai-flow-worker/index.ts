@@ -216,6 +216,7 @@ import { resolveRcsAgentId } from "../_shared/channel_settings.ts";
 import {
   buildClassifyPrompt,
   buildExtractionPrompt,
+  choiceAfterInboxClassifyGuard,
   choiceAfterOutreachReplyGuard,
   CLASSIFY_UNCLEAR,
   parseClassifyChoice,
@@ -12508,7 +12509,11 @@ async function classifyStep(
       }
     }
   }
-  const choice = choiceAfterOutreachReplyGuard(parsed, action.categories, action.text);
+  const choice = choiceAfterInboxClassifyGuard(
+    choiceAfterOutreachReplyGuard(parsed, action.categories, action.text),
+    action.categories,
+    action.text
+  );
   scope.vars[action.saveAs] = choice;
   const platformIntent = await recordFlowPlatformIntent(
     supabase,

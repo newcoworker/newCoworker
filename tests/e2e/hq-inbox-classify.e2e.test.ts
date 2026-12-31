@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   buildClassifyPrompt,
+  choiceAfterInboxClassifyGuard,
   parseClassifyChoice
 } from "../../supabase/functions/_shared/ai_flows/engine";
 import { buildHqInboxTriageDefinition } from "../../scripts/oneshot/hq-inbox-triage-definition";
@@ -56,7 +57,13 @@ async function classify(text: string): Promise<string> {
   const raw2 = await geminiJson(
     buildClassifyPrompt(STAGE2_CATEGORIES, text, STAGE2_QUESTION)
   );
-  return parseClassifyChoice(raw2, STAGE2_CATEGORIES);
+  // Mirror the worker's deterministic post-classify guard (NCPO-148), so
+  // these rows assert the tier production would file, not the raw model pick.
+  return choiceAfterInboxClassifyGuard(
+    parseClassifyChoice(raw2, STAGE2_CATEGORIES),
+    STAGE2_CATEGORIES,
+    text
+  );
 }
 
 /**

@@ -5,6 +5,7 @@ import {
   buildExtractionPrompt,
   CLASSIFY_UNCLEAR,
   parseClassifyChoice,
+  choiceAfterInboxClassifyGuard,
   choiceAfterOutreachReplyGuard,
   OUTREACH_REPLY_MARKER,
   buildNowScope,
@@ -1432,6 +1433,68 @@ describe("buildClassifyPrompt / parseClassifyChoice", () => {
     expect(choiceAfterOutreachReplyGuard("automated_bulk", inbox, "Take me off your list")).toBe(
       "automated_bulk"
     );
+  });
+
+  it("deterministically rescues the two drift-prone HQ inbox tiers", () => {
+    const inbox = [
+      { value: "billing" },
+      { value: "billing_receipt" },
+      { value: "automated_important" },
+      { value: "automated_notice" },
+      { value: "automated_bulk" }
+    ];
+    const bill =
+      "Invoice 4021 due in 3 days\nAmount due 480.00 USD. Please pay by Friday to avoid interruption.";
+    expect(choiceAfterInboxClassifyGuard("automated_important", inbox, bill)).toBe("billing");
+    const surcharge =
+      "Action required: surcharge starting Dec 1\nStarting December 1, a 3% surcharge applies to all widget orders. No action is needed from you; the surcharge appears automatically on future invoices.";
+    expect(choiceAfterInboxClassifyGuard("automated_bulk", inbox, surcharge)).toBe(
+      "automated_notice"
+    );
+    // Neighbours that must not be pulled into billing.
+    for (const text of [
+      "Your receipt from Acme\nThanks for your payment. Amount 200.00 USD.",
+      "Invoice paid\nPayment received. Amount due 0.00 USD, due date was Friday.",
+      "Add a payment method by Friday\nInvoice 4021, amount due 480.00 USD. Add a payment method to avoid interruption.",
+      "Your KVM 2 plan has expired\nInvoice amount due 24.49 USD. Renew now to keep your server.",
+      "Invoice 4021\nAmount due 480.00 USD. Your card was declined, please pay by Friday."
+    ]) {
+      expect(choiceAfterInboxClassifyGuard("automated_important", inbox, text)).toBe(
+        "automated_important"
+      );
+    }
+    // Marketing stays bulk even from a known vendor, and a rate notice that
+    // actually asks for something is not rescued either.
+    expect(
+      choiceAfterInboxClassifyGuard(
+        "automated_bulk",
+        inbox,
+        "Our biggest sale of the year starts now\nSave 30% on all widgets. Shop the sale now. Unsubscribe any time."
+      )
+    ).toBe("automated_bulk");
+    expect(
+      choiceAfterInboxClassifyGuard(
+        "automated_bulk",
+        inbox,
+        "Surcharge starting Dec 1\nPlease reply to accept the new surcharge before it applies."
+      )
+    ).toBe("automated_bulk");
+    // Other choices, and category sets without the target tier, are untouched.
+    expect(choiceAfterInboxClassifyGuard("billing", inbox, bill)).toBe("billing");
+    expect(
+      choiceAfterInboxClassifyGuard(
+        "automated_important",
+        inbox.filter((category) => category.value !== "billing"),
+        bill
+      )
+    ).toBe("automated_important");
+    expect(
+      choiceAfterInboxClassifyGuard(
+        "automated_bulk",
+        inbox.filter((category) => category.value !== "automated_notice"),
+        surcharge
+      )
+    ).toBe("automated_bulk");
   });
 
   it("falls back to unclear on hallucinated values, missing keys, and junk", () => {
