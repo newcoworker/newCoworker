@@ -27,7 +27,11 @@
  * run-detail audit view, revision-gated optimistic write. Never throws.
  */
 
-import { callOutcomeCompanionVars, callOutcomeLabel } from "./call_outcome_meta.ts";
+import {
+  callOutcomeAnsweredBy,
+  callOutcomeCompanionVars,
+  callOutcomeLabel
+} from "./call_outcome_meta.ts";
 
 /** Outcomes a voice-path resume can deliver (sweep adds "no_answer" on timeout). */
 export type PlaceCallOutcome = "transferred" | "answered" | "no_answer";
@@ -530,15 +534,21 @@ export type FlowRunLink = {
  *
  * `reason` sharpens the coarse outcome (a machine answering rides `no_answer`
  * with a voicemail reason, for instance). It is written alongside the outcome
- * as the two companion vars every place_ai_call step declares, so a template
+ * as the companion vars every place_ai_call step declares, so a template
  * reading `{{vars.call_outcome_label}}` after a call that completed NORMALLY
  * sees the same thing it would after a refusal, rather than an empty string.
+ *
+ * `answeredBy` names the teammate who actually answered a live handoff when
+ * the writer can prove it (the reach ladder's bridged rung). Without it a
+ * transferred outcome still writes the exact "a teammate" fallback, so the
+ * team alert never invents a name and never keeps a stale one.
  */
 export async function resumeFlowRunWithCallOutcome(
   supabase: AnyClient,
   link: FlowRunLink | null | undefined,
   outcome: PlaceCallOutcome,
-  reason?: string | null
+  reason?: string | null,
+  answeredBy?: string | null
 ): Promise<boolean> {
   const runId = typeof link?.run_id === "string" ? link.run_id : "";
   if (!runId) return false;
@@ -577,7 +587,7 @@ export async function resumeFlowRunWithCallOutcome(
       run.context?.vars && typeof run.context.vars === "object"
         ? (run.context.vars as Record<string, unknown>)
         : {};
-    const [reasonVar, labelVar] = callOutcomeCompanionVars(saveAs);
+    const [reasonVar, labelVar, answeredByVar] = callOutcomeCompanionVars(saveAs);
     const nextContext = {
       ...(run.context ?? {}),
       vars: {
@@ -588,6 +598,7 @@ export async function resumeFlowRunWithCallOutcome(
         // attempt would be worse than none.
         [reasonVar]: reason ?? "",
         [labelVar]: callOutcomeLabel(outcome, reason),
+        [answeredByVar]: callOutcomeAnsweredBy(outcome, answeredBy),
         [marker]: "1"
       },
       waiting_call: {

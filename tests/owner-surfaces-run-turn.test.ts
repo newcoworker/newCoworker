@@ -167,6 +167,44 @@ describe("staff mode is asked first, and asked about the right surface", () => {
       expect(staffModeEnabled).toHaveBeenCalledWith(BIZ, surfaceKey);
     }
   );
+
+  // Item B: staff replies off must not silence a direct owner/team question
+  // about a lead or handoff over SMS. Claim replies, Stop, and chatter stay
+  // silent exactly as before, and other surfaces keep their own gate.
+  it("still answers a direct lead question over SMS when staff replies are off", async () => {
+    vi.mocked(staffModeEnabled).mockResolvedValue(false);
+    const out = await runOwnerSurfaceTurn(
+      args({
+        surfaceKey: "sms",
+        history: [{ role: "user", content: "Which teammate did you connect the lead to?" }]
+      })
+    );
+    expect(out).toMatchObject({ kind: "reply" });
+    expect(runInlineChatTurn).toHaveBeenCalled();
+  });
+
+  it.each(["1, Gabrielle", "2", "STOP", "Thanks, sounds good"])(
+    "stays silent over SMS for %s when staff replies are off",
+    async (content) => {
+      vi.mocked(staffModeEnabled).mockResolvedValue(false);
+      const out = await runOwnerSurfaceTurn(
+        args({ surfaceKey: "sms", history: [{ role: "user", content }] })
+      );
+      expect(out).toEqual({ kind: "silent", reason: "staff_mode_off" });
+      expect(runInlineChatTurn).not.toHaveBeenCalled();
+    }
+  );
+
+  it("keeps the staff gate on other surfaces even for a lead question", async () => {
+    vi.mocked(staffModeEnabled).mockResolvedValue(false);
+    const out = await runOwnerSurfaceTurn(
+      args({
+        surfaceKey: "slack",
+        history: [{ role: "user", content: "Which teammate did you connect the lead to?" }]
+      })
+    );
+    expect(out).toEqual({ kind: "silent", reason: "staff_mode_off" });
+  });
 });
 
 describe("the surface's own configuration is what gets applied", () => {

@@ -358,14 +358,16 @@ describe("tree: varsProducedByStep for place_ai_call", () => {
     expect(varsProducedByStep({ ...base, saveAs: "attempt_1" } as UiFlowStep)).toEqual([
       "attempt_1",
       "attempt_1_reason",
-      "attempt_1_label"
+      "attempt_1_label",
+      "attempt_1_answered_by"
     ]);
   });
   it("defaults to call_outcome and its companions", () => {
     expect(varsProducedByStep(base)).toEqual([
       "call_outcome",
       "call_outcome_reason",
-      "call_outcome_label"
+      "call_outcome_label",
+      "call_outcome_answered_by"
     ]);
   });
 });

@@ -34,12 +34,13 @@ describe("bridge outcome-label mirror stays in lockstep", () => {
     }
   );
 
-  it("writes both companion vars alongside the outcome", () => {
+  it("writes the companion vars alongside the outcome", () => {
     // A resume that sets only the coarse outcome leaves a template reading
     // {{vars.call_outcome_label}} empty after a call that ended NORMALLY,
     // while the same template after a refusal reads fine.
     expect(BRIDGE_SRC).toContain("`${saveAs}_reason`");
     expect(BRIDGE_SRC).toContain("`${saveAs}_label`");
+    expect(BRIDGE_SRC).toContain("`${saveAs}_answered_by`");
     expect(BRIDGE_SRC).toContain("callOutcomeLabelMirror(outcome)");
   });
 

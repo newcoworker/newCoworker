@@ -13,6 +13,7 @@ import {
   readLeadAddress,
   type LeadTypeLabel
 } from "../../../supabase/functions/_shared/ai_flows/lead_alert_header";
+import { liveHandoffAnsweredBy } from "../../../supabase/functions/_shared/ai_flows/call_outcome_meta";
 
 const LOOKBACK_MS = 14 * 24 * 60 * 60 * 1000;
 const RUN_LIMIT = 8;
@@ -22,6 +23,10 @@ type LeadFact = {
   leadType: LeadTypeLabel;
   address: string;
   phone: string;
+  /** Who a live handoff connected this lead to, when proven. */
+  connectedTo: string;
+  /** Who claimed this lead, when a claim landed. */
+  claimedBy: string;
 };
 
 type LeadFactsDb = {
@@ -59,6 +64,12 @@ function readPhone(vars: Record<string, unknown>, trigger: Record<string, unknow
   return typeof from === "string" ? from.trim() : "";
 }
 
+function readClaimedBy(vars: Record<string, unknown>): string {
+  const claimed = vars.claimed_agent;
+  const name = typeof claimed === "string" ? claimed.trim() : "";
+  return name && name !== "none" ? name : "";
+}
+
 function factsFromRunContext(context: unknown): LeadFact | null {
   const ctx = asRecord(context);
   const trigger = asRecord(ctx.trigger);
@@ -68,8 +79,14 @@ function factsFromRunContext(context: unknown): LeadFact | null {
   const leadType = readCanonicalLeadType(vars);
   const address = readLeadAddress(vars);
   const phone = readPhone(vars, trigger);
-  if (!name && !phone && leadType === "" && !address) return null;
-  return { name, leadType, address, phone };
+  // The "a teammate" fallback is not a name: when the answerer is unknown
+  // the fact stays absent and the model must say so, never invent a person.
+  const connectedTo = liveHandoffAnsweredBy(vars) ?? "";
+  const claimedBy = readClaimedBy(vars);
+  if (!name && !phone && leadType === "" && !address && !connectedTo && !claimedBy) {
+    return null;
+  }
+  return { name, leadType, address, phone, connectedTo, claimedBy };
 }
 
 function formatRecentLeadFactsBlock(rows: readonly { context: unknown }[]): string | null {
@@ -77,13 +94,20 @@ function formatRecentLeadFactsBlock(rows: readonly { context: unknown }[]): stri
   for (const row of rows) {
     const fact = factsFromRunContext(row.context);
     if (!fact) continue;
-    const bits = [fact.name, fact.leadType, fact.address, fact.phone].filter(Boolean);
+    const bits = [
+      fact.name,
+      fact.leadType,
+      fact.address,
+      fact.phone,
+      fact.connectedTo ? `connected live to ${fact.connectedTo}` : "",
+      fact.claimedBy ? `claimed by ${fact.claimedBy}` : ""
+    ].filter(Boolean);
     lines.push(`- ${bits.join(", ")}`);
     if (lines.length >= RUN_LIMIT) break;
   }
   if (lines.length === 0) return null;
   return [
-    "RECENT LEAD FACTS (from this business's flow runs). Answer buyer/seller and property address from this list. Never invent a lead type or an address that is not listed here.",
+    "RECENT LEAD FACTS (from this business's flow runs). Answer buyer/seller, property address, who a lead was connected live to, and who claimed a lead from this list. Never invent a lead type, an address, or a person's name that is not listed here. If who answered a handoff is not listed, say you do not have that recorded.",
     ...lines
   ].join("\n");
 }

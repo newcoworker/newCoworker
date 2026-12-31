@@ -287,8 +287,10 @@ import {
 } from "../_shared/ai_flows/steps.ts";
 import {
   CALL_REASON,
+  callOutcomeAnsweredBy,
   callOutcomeCompanionVars,
-  callOutcomeLabel
+  callOutcomeLabel,
+  nameLiveHandoffTeammate
 } from "../_shared/ai_flows/call_outcome_meta.ts";
 import {
   waitCallFinishedOwnership,
@@ -17247,9 +17249,11 @@ async function waitForCallStep(
     // yet" beside its own "no_call" outcome. The two also default to the same
     // `call_outcome` var name, so a flow using both steps would otherwise
     // strand the earlier call's label next to this step's outcome.
-    const [waitReasonVar, waitLabelVar] = callOutcomeCompanionVars(action.saveAs);
+    const [waitReasonVar, waitLabelVar, waitAnsweredByVar] =
+      callOutcomeCompanionVars(action.saveAs);
     scope.vars[waitReasonVar] = "";
     scope.vars[waitLabelVar] = callOutcomeLabel(outcome);
+    scope.vars[waitAnsweredByVar] = callOutcomeAnsweredBy(outcome);
     scope.vars[action.marker] = "1";
     // The standard fields are always published (as "none"), so count only the
     // ones the AI genuinely came away with.
@@ -17903,10 +17907,13 @@ async function placeAiCallStep(
   // same call. Reason tokens come from CALL_REASON; a raw string still works
   // (the label falls back to the outcome's own phrase).
   const setOutcome = (outcome: string, reason: string): void => {
-    const [reasonVar, labelVar] = callOutcomeCompanionVars(action.saveAs);
+    const [reasonVar, labelVar, answeredByVar] = callOutcomeCompanionVars(action.saveAs);
     scope.vars[action.saveAs] = outcome;
     scope.vars[reasonVar] = reason;
     scope.vars[labelVar] = callOutcomeLabel(outcome, reason);
+    // Refusals never connected anyone; clearing here keeps a retry attempt
+    // from inheriting the previous attempt's answerer.
+    scope.vars[answeredByVar] = callOutcomeAnsweredBy(outcome);
     scope.vars[action.marker] = "1";
   };
 
@@ -19344,10 +19351,17 @@ async function routeToTeamStep(
     const mmsUrls = wantsScreenshots(action)
       ? await screenshotMmsUrls(supabase, run, scope, action.attachScreenshots)
       : [];
-    let offerText = renderTemplate(
-      action.offerTemplate,
-      agentScope(scope, agent, formatInTimeZone(deadlineMs, offerWindow?.timezone || "UTC")),
-      { collapseEmpty: true }
+    // Name the teammate who actually answered a live handoff in this run:
+    // offer copy hardcodes "connected them LIVE to a teammate", which left
+    // the owner asking who took the lead (Dec 19). Unknown answerer keeps
+    // the authored fallback exactly.
+    let offerText = nameLiveHandoffTeammate(
+      renderTemplate(
+        action.offerTemplate,
+        agentScope(scope, agent, formatInTimeZone(deadlineMs, offerWindow?.timezone || "UTC")),
+        { collapseEmpty: true }
+      ),
+      scope.vars
     );
     // If this teammate ALREADY holds a live offer from another run, lead with
     // a heads-up: a single "1" only answers the newest offer, so without it
@@ -19422,7 +19436,10 @@ async function maybeOwnerDirect(
   scope.vars.claimed_agent = "none";
   scope.vars.claimed_agent_phone = "none";
   scope.vars.claimed_agent_eta_minutes = "0";
-  const body = renderTemplate(action.ownerDirectTemplate, scope, { collapseEmpty: true });
+  const body = nameLiveHandoffTeammate(
+    renderTemplate(action.ownerDirectTemplate, scope, { collapseEmpty: true }),
+    scope.vars
+  );
   appendActionTaken(
     scope,
     `kept for the owner (${action.ownerDirectWhen.var} matched the keep-for-owner rule), not offered to the team`
@@ -19792,7 +19809,10 @@ async function remindOrOwnerFallback(
       details,
       claimHint: reminderClaimHint(pendingForAgent, leadShortLabel(leadLabel))
     });
-    reminder = reconcileHomeLightPendingContact(reminder, scope.vars);
+    reminder = nameLiveHandoffTeammate(
+      reconcileHomeLightPendingContact(reminder, scope.vars),
+      scope.vars
+    );
     const claimLine = homeLightReminderClaimLine(scope.vars);
     // The details template can already carry the same call-only notice once
     // its "Claim: claim message sent" line was rewritten; say it once.
@@ -20105,8 +20125,11 @@ async function routeBroadcastStep(
   for (const agent of sendable) {
     // While the HomeLight contact details are still missing, the offer says
     // they are pending from HomeLight, never "none".
-    let offerText = reconcileHomeLightPendingContact(
-      renderTemplate(action.offerTemplate, agentScope(scope, agent, deadlineText), { collapseEmpty: true }),
+    let offerText = nameLiveHandoffTeammate(
+      reconcileHomeLightPendingContact(
+        renderTemplate(action.offerTemplate, agentScope(scope, agent, deadlineText), { collapseEmpty: true }),
+        scope.vars
+      ),
       scope.vars
     );
     // Same multi-offer heads-up as the single path, per recipient.
@@ -21525,7 +21548,10 @@ async function ownerDirectResume(
 
   // Timeout: send the next reminder, or finish after the final one.
   const alertBody = action.ownerDirectTemplate
-    ? renderTemplate(action.ownerDirectTemplate, scope, { collapseEmpty: true })
+    ? nameLiveHandoffTeammate(
+        renderTemplate(action.ownerDirectTemplate, scope, { collapseEmpty: true }),
+        scope.vars
+      )
     : "";
   const nudges = typeof routing.owner_nudges === "number" ? routing.owner_nudges : 0;
   if (nudges === 0 && forward) {

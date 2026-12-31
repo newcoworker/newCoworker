@@ -83,6 +83,7 @@ import {
   wrongPersonOnCall,
   type FlowRunLink
 } from "../_shared/ai_flows/call_outcome.ts";
+import { answeredByFromReachContext } from "../_shared/ai_flows/call_outcome_meta.ts";
 import {
   flagContactPhoneUnreachable,
   isContactPhoneUnreachable,
@@ -2386,7 +2387,16 @@ async function handleHandoffLifecycle(
           : outcome === "no_answer" && silenceHangup
             ? CALL_REASON.SILENT
           : undefined;
-      await resumeFlowRunWithCallOutcome(supabase, obCtx.flow_run, outcome, reason);
+      // When the bridge's own resume lost the race, this hangup write is
+      // the one that lands, so it must carry who answered too: the reach
+      // ladder's bridged rung on the session context proves it.
+      await resumeFlowRunWithCallOutcome(
+        supabase,
+        obCtx.flow_run,
+        outcome,
+        reason,
+        answeredByFromReachContext(obSess?.context)
+      );
       if (wrongPerson === true) {
         // The person who answered is not the contact. Flag the number
         // through the normal contact update path so later flows skip it,

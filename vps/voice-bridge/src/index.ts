@@ -1351,7 +1351,8 @@ function callOutcomeLabelMirror(
 async function resumeFlowRunWithCallOutcome(
   supabase: SupabaseClient,
   link: FlowRunLink,
-  outcome: "transferred" | "answered" | "no_answer"
+  outcome: "transferred" | "answered" | "no_answer",
+  answeredBy?: string | null
 ): Promise<boolean> {
   const runId = typeof link.run_id === "string" ? link.run_id : "";
   if (!runId) return false;
@@ -1400,6 +1401,15 @@ async function resumeFlowRunWithCallOutcome(
         // ladder can reuse one outcome var across attempts.
         [`${saveAs}_reason`]: "",
         [`${saveAs}_label`]: callOutcomeLabelMirror(outcome),
+        // Who actually answered the live handoff, mirroring
+        // callOutcomeAnsweredBy in call_outcome_meta.ts: the proven name
+        // on a transferred call, exactly "a teammate" when the transfer
+        // connected but the answerer is unknown, empty otherwise. Always
+        // overwritten so a retry attempt never inherits a stale name.
+        [`${saveAs}_answered_by`]:
+          outcome === "transferred"
+            ? (answeredBy?.trim() ? answeredBy.trim() : "a teammate")
+            : "",
         [marker]: "1"
       },
       waiting_call: {
@@ -2551,7 +2561,15 @@ async function bootGeminiCall(args: {
         // bridged human conversation can outlive the run's wait ceiling.
         await stampTransferInitiated(supabase, callControlId);
         if (intakeFlowRun) {
-          await resumeFlowRunWithCallOutcome(supabase, intakeFlowRun, "transferred");
+          // result.connectedName is the teammate who genuinely answered
+          // and was bridged in, so the run (and the team alert it sends
+          // next) can name her instead of saying "a teammate".
+          await resumeFlowRunWithCallOutcome(
+            supabase,
+            intakeFlowRun,
+            "transferred",
+            result.connectedName
+          );
         }
         return { ok: true, detail: `connected to ${result.connectedName}` };
       },

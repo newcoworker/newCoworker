@@ -92,6 +92,35 @@ describe("loadRecentLeadFactsBlock", () => {
     expect(await loadRecentLeadFactsBlock("biz-1", runsDb("throw"))).toBeNull();
   });
 
+  it("says who a live handoff connected the lead to, and who claimed it", async () => {
+    const rows = [
+      {
+        context: {
+          vars: {
+            lead_name: "Herb Wuesthoff",
+            lead_phone: "+14805550110",
+            call_outcome: "transferred",
+            call_outcome_answered_by: "Gabrielle Mota",
+            claimed_agent: "Gabrielle Mota"
+          }
+        }
+      },
+      {
+        context: {
+          vars: {
+            lead_name: "Unknown Answerer",
+            call_outcome: "transferred",
+            call_outcome_answered_by: "a teammate"
+          }
+        }
+      }
+    ];
+    const block = await loadRecentLeadFactsBlock("biz-1", runsDb({ data: rows, error: null }));
+    expect(block).toContain("connected live to Gabrielle Mota");
+    expect(block).toContain("claimed by Gabrielle Mota");
+    expect(block).not.toContain("connected live to a teammate");
+  });
+
   it("uses the service client when no database is injected", async () => {
     const db = runsDb({ data: [SELLER], error: null });
     vi.mocked(createSupabaseServiceClient).mockResolvedValue(db as never);

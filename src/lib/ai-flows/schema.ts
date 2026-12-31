@@ -4383,7 +4383,7 @@ export function validateDefinitionSemantics(def: AiFlowDefinition): string[] {
       vars.add(step.saveAs ?? "reply_text");
     } else if (step.type === "place_ai_call") {
       // The call outcome (transferred/answered/no_answer/not_placed/failed)
-      // becomes a var for later `when` branches, alongside the two companion
+      // becomes a var for later `when` branches, alongside the companion
       // vars every call also produces (see callOutcomeCompanionVars).
       const outcomeVar = step.saveAs ?? "call_outcome";
       vars.add(outcomeVar);
@@ -4393,7 +4393,7 @@ export function validateDefinitionSemantics(def: AiFlowDefinition): string[] {
     } else if (step.type === "wait_for_call") {
       const outcomeVar = step.saveAs ?? "call_outcome";
       vars.add(outcomeVar);
-      // Same two companions place_ai_call publishes, because the RUN produces
+      // Same companions place_ai_call publishes, because the RUN produces
       // them here too: this step shares the awaiting_call park and the timeout
       // sweep, so its "no_call" outcome reaches callOutcomeLabel and lands as
       // {{vars.<saveAs>_label}} ("no call came in"). Registering them only for

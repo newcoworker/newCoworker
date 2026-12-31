@@ -17,6 +17,13 @@
  *                                 these get templated into texts a teammate
  *                                 reads, and "Result: no_answer" is not
  *                                 something to send a person
+ *   {{vars.call_outcome_answered_by}}
+ *                                 who actually answered the live handoff,
+ *                                 for the team alert that follows. A name
+ *                                 when the reach ladder proved who picked
+ *                                 up, exactly "a teammate" when a transfer
+ *                                 connected but the answerer is unknown,
+ *                                 and empty when nobody was connected live
  *
  * This module is the single source of truth for all three, imported by the
  * authoring validator (src/lib/ai-flows), the run tree, the worker, and the
@@ -97,12 +104,104 @@ export const CALL_REASON = {
 export type CallOutcomeReason = (typeof CALL_REASON)[keyof typeof CALL_REASON];
 
 /**
- * The two vars a `place_ai_call` step produces alongside its outcome. Derived
+ * The vars a `place_ai_call` step produces alongside its outcome. Derived
  * from the step's own `saveAs` so two call steps in one flow with different
- * outcome vars also get their own reason/label.
+ * outcome vars also get their own reason/label/answered_by.
  */
-export function callOutcomeCompanionVars(outcomeVar: string): [string, string] {
-  return [`${outcomeVar}_reason`, `${outcomeVar}_label`];
+export function callOutcomeCompanionVars(
+  outcomeVar: string
+): [string, string, string] {
+  return [
+    `${outcomeVar}_reason`,
+    `${outcomeVar}_label`,
+    `${outcomeVar}_answered_by`
+  ];
+}
+
+/** The exact fallback when a transfer connected but nobody proved who answered. */
+export const UNKNOWN_HANDOFF_ANSWERER = "a teammate";
+
+/**
+ * The answered_by companion value for an outcome. Only a transferred call
+ * connected the lead to a person, so only it names anyone: the proven
+ * answerer when one is supplied, the exact "a teammate" fallback when the
+ * transfer connected but the answerer is unknown (a single-target transfer
+ * resumes at initiation, before anyone has picked up). Every other outcome
+ * is empty, so a retry attempt can never inherit a stale name.
+ */
+export function callOutcomeAnsweredBy(
+  outcome: string,
+  answeredBy?: string | null
+): string {
+  if (outcome !== "transferred") return "";
+  const name = typeof answeredBy === "string" ? answeredBy.trim() : "";
+  return name || UNKNOWN_HANDOFF_ANSWERER;
+}
+
+/**
+ * Who answered the live handoff, from the reach ladder's session stamps:
+ * `context.reach_bridged.attempt` indexes `context.reach_targets.targets`,
+ * stamped by the bridge only when that teammate genuinely answered and was
+ * bridged in. Null when the stamps cannot prove an answerer, never a guess
+ * from the ladder order (the first rung is who rang first, not who picked
+ * up).
+ */
+export function answeredByFromReachContext(
+  context: Record<string, unknown> | null | undefined
+): string | null {
+  const bridged = context?.reach_bridged as { attempt?: unknown } | null | undefined;
+  const attempt = bridged?.attempt;
+  if (typeof attempt !== "number" || !Number.isInteger(attempt) || attempt < 0) {
+    return null;
+  }
+  const reachTargets = context?.reach_targets as { targets?: unknown } | null | undefined;
+  const targets = reachTargets?.targets;
+  if (!Array.isArray(targets)) return null;
+  const target = targets[attempt] as { name?: unknown } | null | undefined;
+  const name = typeof target?.name === "string" ? target.name.trim() : "";
+  return name || null;
+}
+
+/**
+ * The proven answerer named in a run's vars, or null. Scans every
+ * `<outcome>_answered_by` companion whose outcome is "transferred": the
+ * fallback "a teammate" is not a name, and an answered_by beside any other
+ * outcome is stale from an earlier attempt and must not be repeated.
+ */
+export function liveHandoffAnsweredBy(
+  vars: Record<string, unknown>
+): string | null {
+  for (const [key, value] of Object.entries(vars)) {
+    if (!key.endsWith("_answered_by")) continue;
+    const outcomeVar = key.slice(0, -"_answered_by".length);
+    if (vars[outcomeVar] !== "transferred") continue;
+    const name = typeof value === "string" ? value.trim() : "";
+    if (name && name !== UNKNOWN_HANDOFF_ANSWERER) return name;
+  }
+  return null;
+}
+
+/**
+ * Name the teammate who actually answered in a team alert. Flow offer copy
+ * hardcodes "connected them LIVE to a teammate" (the Dec 19 alert that
+ * prompted this), so the generic phrase is substituted in place when the
+ * answerer is known; when the wording has no generic phrase, one factual
+ * line is appended instead. Unknown answerer: the text is returned exactly
+ * as authored, keeping the "a teammate" fallback.
+ */
+export function nameLiveHandoffTeammate(
+  text: string,
+  vars: Record<string, unknown>
+): string {
+  const name = liveHandoffAnsweredBy(vars);
+  if (!name) return text;
+  const substituted = text.replace(
+    /\b(connected(?:[^.\n]*?)\bto )a teammate\b/gi,
+    `$1${name}`
+  );
+  if (substituted !== text) return substituted;
+  if (text.includes(name)) return text;
+  return `${text}\nConnected live to ${name}.`;
 }
 
 /**
