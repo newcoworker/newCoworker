@@ -1767,3 +1767,66 @@ describe("PR #2590 round 12 followup: ranges, impossible dates, bare hour zones"
     }
   });
 });
+
+describe("PR #2590 round 13 false-positive narrowing", () => {
+  it("does not read a number plus verb may as the month May", () => {
+    for (const text of [
+      "Anything 2 may be free?",
+      "Anything 2 May be free?",
+      "Anything 2 MAY be free?",
+      "Anything 2 May please?",
+      "Anything 2-3 may be free?",
+      "Anything 2nd of may?",
+      "Anything 2 in may be free?"
+    ]) {
+      expect(customerTurnAsksAvailability(text), text).toBe(false);
+    }
+    expect(customerTurnAsksAvailability("Anything tomorrow, 2 may be free?")).toBe(true);
+    expect(
+      parseAvailabilityQuestionWindow(
+        "Anything tomorrow, 2 may be free?",
+        "America/Phoenix",
+        NOW
+      )
+    ).toMatchObject({ status: "ok", label: "tomorrow" });
+  });
+
+  it("keeps only clear capitalized day-first May dates", () => {
+    for (const text of [
+      "Anything 2 May?",
+      "Anything 2 May, please?",
+      "Anything 2 May 2027?",
+      "Anything 2nd of May?",
+      "Anything 2 in May?"
+    ]) {
+      expect(customerTurnAsksAvailability(text), text).toBe(true);
+      expect(parseAvailabilityQuestionWindow(text, "America/Phoenix", NOW), text).toMatchObject({
+        status: "ok",
+        label: "on May 2"
+      });
+    }
+    expect(customerTurnAsksAvailability("Anything 2-3 May?")).toBe(true);
+    expect(
+      parseAvailabilityQuestionWindow("Anything 2-3 May?", "America/Phoenix", NOW)
+    ).toMatchObject({ status: "unverified", detail: "window_unclear" });
+  });
+
+  it("never treats an ordinal range before a place or rank noun as a date", () => {
+    for (const noun of ["floor", "place", "row", "grade", "level", "unit", "suite", "apt"]) {
+      const text = `Anything on the 3rd or 4th ${noun}?`;
+      expect(customerTurnAsksAvailability(text), text).toBe(false);
+    }
+    expect(customerTurnAsksAvailability("Anything on the 3rd or 4th floors?")).toBe(false);
+    expect(customerTurnAsksAvailability("Anything on the 3rd or 4th?")).toBe(true);
+    expect(
+      parseAvailabilityQuestionWindow("Anything on the 3rd or 4th?", "America/Phoenix", NOW)
+    ).toMatchObject({ status: "unverified", detail: "window_unclear" });
+    expect(
+      parseAvailabilityQuestionWindow(
+        "Anything tomorrow on the 3rd or 4th floor?",
+        "America/Phoenix",
+        NOW
+      )
+    ).toMatchObject({ status: "ok", label: "tomorrow" });
+  });
+});

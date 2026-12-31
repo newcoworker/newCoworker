@@ -968,6 +968,39 @@ function availabilityQuestionText(customerText: string): string {
 }
 
 /**
+ * Day-first May is a month only in a clear date form: capitalized
+ * "May" followed by a year, clause-ending punctuation, or the end of
+ * the text, or capitalized "May" after "of" or "in" ("2 May 2027",
+ * "2 May?", "2nd of May"). A number plus the verb "may" ("2 may be
+ * free"), an all-caps "MAY", or a doubtful capitalized form ("2 May
+ * please") is not a date. An ordinal range before a place or rank
+ * noun ("3rd or 4th floor/place/row/grade/level/unit/suite/apt") is
+ * never date context either. Normalize clear May to the lowercase
+ * month token the date regexes read, and mask the false forms so
+ * they cannot create an ask or spoil another clear date (Bugbot,
+ * PR #2590).
+ */
+function normalizeAvailabilityDateText(text: string): string {
+  const maskFalseDateForms = (segment: string): string =>
+    segment
+      .replace(/\b\d{1,2}(?:st|nd|rd|th)?\s+may\b/gi, (match) => " ".repeat(match.length))
+      .replace(
+        /\b\d{1,2}(?:st|nd|rd|th)(?:\s?(?:-|\u2013|\u2014)\s?|\s+(?:to|or|and|through)\s+)\d{1,2}(?:st|nd|rd|th)\s+(?:floor|place|row|grade|level|unit|suite|apt)s?\b/gi,
+        (match) => " ".repeat(match.length)
+      );
+  let normalized = "";
+  let lastIndex = 0;
+  for (const match of text.matchAll(
+    /\b(\d{1,2}(?:st|nd|rd|th)?)\s+(?:(?:of|in)\s+May\b|May(?=\s*,?\s+\d{4}\b|\s*(?:[?.!,;:]|$)))/g
+  )) {
+    normalized += maskFalseDateForms(text.slice(lastIndex, match.index)) + `${match[1]} may`;
+    lastIndex = (match.index as number) + match[0].length;
+  }
+  normalized += maskFalseDateForms(text.slice(lastIndex));
+  return normalized.toLowerCase();
+}
+
+/**
  * "Good morning" is a greeting, not the asked segment: drop the
  * segment word from the greeting phrase so "Good morning! Anything
  * tomorrow?" asks about tomorrow, not tomorrow morning, and a
@@ -1021,7 +1054,8 @@ export function customerTurnAsksAvailability(customerText: string): boolean {
   // Temporal context reads the greeting-stripped text: the segment
   // word inside "good morning/afternoon/evening" is a greeting, not
   // a time window, so it cannot supply booking context by itself.
-  const temporal = AVAILABILITY_TEMPORAL_RE.test(stripGreetingSegment(lower)) || clockContext;
+  const dateContext = stripGreetingSegment(normalizeAvailabilityDateText(text));
+  const temporal = AVAILABILITY_TEMPORAL_RE.test(dateContext) || clockContext;
   // "Available/availability" followed by a relation word and a
   // non-time object names a place, color, or count, never a booking
   // window: "available on Amazon", "availability on the 2nd floor",
@@ -1086,7 +1120,7 @@ export function customerTurnAsksAvailability(customerText: string): boolean {
   if (
     anything &&
     !nonTimeAvailabilityObject &&
-    (AVAILABILITY_ANYTHING_RE.test(stripGreetingSegment(lower)) || clockContext)
+    (AVAILABILITY_ANYTHING_RE.test(dateContext) || clockContext)
   ) {
     return true;
   }
@@ -1389,7 +1423,7 @@ export function parseAvailabilityQuestionWindow(
   now: Date
 ): AvailabilityQuestionWindow {
   const text = availabilityQuestionText(customerText);
-  const lower = stripGreetingSegment(text.toLowerCase());
+  const lower = stripGreetingSegment(normalizeAvailabilityDateText(text));
   const explicitZone = zoneHits(text)[0]?.tz ?? null;
   const timeZone =
     explicitZone ??
