@@ -28,6 +28,11 @@ import { seedBusiness, serviceDb } from "./harness";
  * handoff row at all, so the guard could not see it. The ended-media
  * case now has a 2-minute grace, and the bridge records a single-leg
  * transfer marker on the reservation that the sweeps skip while live.
+ *
+ * Dec 30 2026: an outbound voicemail leg had its handoff session marked
+ * done seconds before the Telnyx hangup webhook settled it. A sweep in
+ * that gap reported a false stuck reservation. A done handoff now gets
+ * the same 2-minute webhook grace on every sweep arm.
  */
 
 process.env.NEXT_PUBLIC_SUPABASE_URL =
@@ -43,9 +48,10 @@ async function reserve(db: SupabaseClient, businessId: string, periodStart: stri
     p_business_id: businessId,
     p_call_control_id: callControlId,
     p_tier: "standard",
-    // The suite holds several in-flight legs at once (a finished one, a live
-    // one, and an aged grant). 3 is the old probe cap and refuses the fourth.
-    p_max_concurrent: 10,
+    // The suite holds several in-flight legs at once (finished, live,
+    // aged-grant, transferred, and done-handoff-grace cases). 3 is the old
+    // probe cap and refuses later fixtures.
+    p_max_concurrent: 20,
     p_stripe_period_start: periodStart,
     p_tier_cap_seconds: TIER_CAP_SECONDS
   });
@@ -60,14 +66,17 @@ async function seedHandoff(
   businessId: string,
   callControlId: string,
   status: string,
-  fromE164: string
+  fromE164: string,
+  timestamps?: { createdAt?: Date; updatedAt?: Date }
 ) {
   const { error } = await db.from("voice_handoff_sessions").insert({
     call_control_id: callControlId,
     business_id: businessId,
     from_e164: fromE164,
     chain_from_e164: fromE164,
-    status
+    status,
+    ...(timestamps?.createdAt ? { created_at: timestamps.createdAt.toISOString() } : {}),
+    ...(timestamps?.updatedAt ? { updated_at: timestamps.updatedAt.toISOString() } : {})
   });
   if (error) throw new Error(`seed handoff ${status}: ${error.message}`);
 }
@@ -172,7 +181,8 @@ describe("finished warm-call reservations settle", () => {
       business_id: businessId,
       from_e164: "+15551212000",
       chain_from_e164: "+15551212000",
-      status: "done"
+      status: "done",
+      updated_at: new Date(Date.now() - 3 * 60 * 1000).toISOString()
     });
     if (sessErr) throw new Error(`seed done session: ${sessErr.message}`);
 
@@ -279,7 +289,8 @@ describe("finished warm-call reservations settle", () => {
       business_id: businessId,
       from_e164: "+15555550102",
       chain_from_e164: "+15555550102",
-      status: "done"
+      status: "done",
+      updated_at: new Date(Date.now() - 3 * 60 * 1000).toISOString()
     });
     if (sessErr) throw new Error(`seed session: ${sessErr.message}`);
 
@@ -628,6 +639,141 @@ describe("finished warm-call reservations settle", () => {
     expect(await stateOf(db, callControlId)).toBe("settled");
   });
 
+
+  it("waits for the hangup webhook after an outbound voicemail handoff finishes", async () => {
+    // Dec 30 2026 shape: media ended, the handoff flipped done, and the
+    // sweep ran in the same second as the hangup webhook. The webhook
+    // must remain the settler so carrier duration and zone data land
+    // before finalize, with exactly one 60-second charge.
+    const callControlId = await reserve(db, businessId, periodStart, "voicemail-done-race");
+    const startedAt = new Date(Date.now() - 70 * 1000);
+    const mediaEndedAt = new Date(Date.now() - 10 * 1000);
+    const { error: activateErr } = await db
+      .from("voice_reservations")
+      .update({
+        state: "active",
+        answer_issued_at: startedAt.toISOString(),
+        ws_connected_at: startedAt.toISOString()
+      })
+      .eq("call_control_id", callControlId);
+    if (activateErr) throw new Error(`activate reservation: ${activateErr.message}`);
+    await seedEndedMedia(db, businessId, callControlId, mediaEndedAt);
+    await seedHandoff(db, businessId, callControlId, "done", "+15555550112");
+
+    const { data: transcript, error: transcriptErr } = await db
+      .from("voice_call_transcripts")
+      .insert({
+        business_id: businessId,
+        call_control_id: callControlId,
+        caller_e164: "+15555550112",
+        model: "itest",
+        status: "completed",
+        direction: "outbound",
+        started_at: startedAt.toISOString(),
+        ended_at: mediaEndedAt.toISOString()
+      })
+      .select("id")
+      .single();
+    if (transcriptErr) throw new Error(`seed transcript: ${transcriptErr.message}`);
+    const { error: turnsErr } = await db.from("voice_call_transcript_turns").insert([
+      {
+        transcript_id: (transcript as { id: string }).id,
+        role: "assistant",
+        content: "Hello, this is a reminder.",
+        turn_index: 0
+      }
+    ]);
+    if (turnsErr) throw new Error(`seed turns: ${turnsErr.message}`);
+
+    const raced = await sweep(db);
+    expect(raced.ids).not.toContain(callControlId);
+    expect(raced.unsettled_ids).not.toContain(callControlId);
+    expect(await stateOf(db, callControlId)).toBe("active");
+    const { data: beforeWebhook, error: beforeErr } = await db
+      .from("voice_settlements")
+      .select("call_control_id")
+      .eq("call_control_id", callControlId);
+    if (beforeErr) throw new Error(`settlement read: ${beforeErr.message}`);
+    expect(beforeWebhook).toHaveLength(0);
+
+    // Hangup webhook path, one second after the sweep in production.
+    const { error: settleErr } = await db.from("voice_settlements").insert({
+      call_control_id: callControlId,
+      business_id: businessId,
+      bridge_media_ended_at: mediaEndedAt.toISOString(),
+      telnyx_ended_at: new Date().toISOString(),
+      first_signal_at: mediaEndedAt.toISOString()
+    });
+    if (settleErr) throw new Error(`seed settlement: ${settleErr.message}`);
+    const { data: finalized, error: finalizeErr } = await db.rpc(
+      "voice_try_finalize_settlement",
+      { p_call_control_id: callControlId }
+    );
+    if (finalizeErr) throw new Error(`finalize: ${finalizeErr.message}`);
+    expect(finalized).toMatchObject({ ok: true, billable_seconds: 60 });
+    expect(await stateOf(db, callControlId)).toBe("settled");
+
+    const after = await sweep(db);
+    expect(after.ids).not.toContain(callControlId);
+    expect(after.unsettled_ids).not.toContain(callControlId);
+    const { data: charges, error: chargesErr } = await db
+      .from("voice_settlements")
+      .select("billable_seconds, finalized_at")
+      .eq("call_control_id", callControlId);
+    if (chargesErr) throw new Error(`settlement read: ${chargesErr.message}`);
+    expect(charges).toHaveLength(1);
+    expect(charges?.[0]).toMatchObject({ billable_seconds: 60 });
+    expect(charges?.[0]?.finalized_at).not.toBeNull();
+  });
+
+  it("applies the done-handoff grace with no media row, then settles after 2 minutes", async () => {
+    const recentId = await reserve(db, businessId, periodStart, "done-no-media-recent");
+    await markAnswered(db, recentId);
+    await seedHandoff(db, businessId, recentId, "done", "+15555550113");
+
+    const oldId = await reserve(db, businessId, periodStart, "done-no-media-old");
+    await markAnswered(db, oldId);
+    await seedHandoff(db, businessId, oldId, "done", "+15555550114", {
+      createdAt: new Date(Date.now() - 10 * 60 * 1000),
+      updatedAt: new Date(Date.now() - 3 * 60 * 1000)
+    });
+
+    const body = await sweep(db);
+    expect(body.ids).not.toContain(recentId);
+    expect(body.unsettled_ids).not.toContain(recentId);
+    expect(body.ids).toContain(oldId);
+    expect(body.unsettled_ids).not.toContain(oldId);
+    expect(await stateOf(db, recentId)).toBe("active");
+    expect(await stateOf(db, oldId)).toBe("settled");
+  });
+
+  it("recent done handoff blocks ended-media and abandoned-transfer arms", async () => {
+    const endedMediaId = await reserve(db, businessId, periodStart, "done-ended-media-10m");
+    await markAnswered(db, endedMediaId);
+    await seedEndedMedia(
+      db,
+      businessId,
+      endedMediaId,
+      new Date(Date.now() - 10 * 60 * 1000)
+    );
+    await seedHandoff(db, businessId, endedMediaId, "done", "+15555550115");
+
+    const abandonedId = await reserve(db, businessId, periodStart, "done-abandoned-5h");
+    await markAnswered(db, abandonedId);
+    const abandonedAt = new Date(Date.now() - 5 * 60 * 60 * 1000);
+    await seedEndedMedia(db, businessId, abandonedId, abandonedAt);
+    await seedMarker(db, abandonedId, abandonedAt);
+    await seedHandoff(db, businessId, abandonedId, "done", "+15555550116");
+
+    const body = await sweep(db);
+    expect(body.ids).not.toContain(endedMediaId);
+    expect(body.unsettled_ids).not.toContain(endedMediaId);
+    expect(body.ids).not.toContain(abandonedId);
+    expect(body.unsettled_ids).not.toContain(abandonedId);
+    expect(await stateOf(db, endedMediaId)).toBe("active");
+    expect(await stateOf(db, abandonedId)).toBe("active");
+  });
+
   it("does not settle a live single-leg transfer whose AI media ended", async () => {
     // transfer_to_owner shape: no handoff row, marker on the reservation,
     // media ended 2.5 minutes ago (past the grace) while the caller and
@@ -815,7 +961,9 @@ describe("finished warm-call reservations settle", () => {
   it("done handoff does not settle a later live single-leg transfer", async () => {
     const callControlId = await reserve(db, businessId, periodStart, "done-plus-marker");
     await markAnswered(db, callControlId);
-    await seedHandoff(db, businessId, callControlId, "done", "+15555550111");
+    await seedHandoff(db, businessId, callControlId, "done", "+15555550111", {
+      updatedAt: new Date(Date.now() - 3 * 60 * 1000)
+    });
     const mediaEndedAt = new Date(Date.now() - 10 * 60 * 1000);
     await seedEndedMedia(db, businessId, callControlId, mediaEndedAt);
     await seedMarker(db, callControlId, mediaEndedAt);
