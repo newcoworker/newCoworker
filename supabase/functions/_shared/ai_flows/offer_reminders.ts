@@ -72,6 +72,14 @@ export type ReminderTextArgs = {
    * lead pending, so the reply is unambiguous.
    */
   claimHint: string;
+  /**
+   * What the reminder is asking. "claim" (the default) is the unclaimed-lead
+   * nudge. "spoke_check" repeats the spoke question instead and never
+   * invites a claim: a claim only means ownership, and inviting the named
+   * claim form here is what got read as a spoke confirmation (Dec 25 2026).
+   * The claimHint is ignored for a spoke check.
+   */
+  kind?: "claim" | "spoke_check";
 };
 
 /** "Daniel Villanueva (+14802949456)", degrading as facts are missing. */
@@ -92,22 +100,33 @@ export function reminderText(args: ReminderTextArgs): string {
   const header = leadHeader(args.leadLabel, args.leadPhone);
   const detailBlock = args.details?.trim() ? `${args.details.trim()}\n` : "";
   const handover = args.ownerLabel || "the owner";
+  // A spoke check asks its question again, bare digits only. Naming the
+  // lead in the reply ("1, <name>") is the claim form, and a claim only
+  // means ownership, never that they spoke.
+  const spokeCheck = args.kind === "spoke_check";
+  const ask = spokeCheck
+    ? "Did you speak with them yet? Reply 1 for yes, 2 for no."
+    : args.claimHint;
 
   if (isFinal) {
     const body =
       `${FINAL_REMINDER_BANNER}\n` +
-      `FINAL REMINDER: ${header} is still unclaimed.\n` +
+      (spokeCheck
+        ? `FINAL REMINDER: ${header}.\n`
+        : `FINAL REMINDER: ${header} is still unclaimed.\n`) +
       detailBlock +
-      `\n${args.claimHint}\n` +
+      `\n${ask}\n` +
       `No answer in ${args.intervalMinutes} minutes and this goes to ${handover}.`;
     // The banner carries the urgency now, so nothing else wears asterisks.
     return stripEmphasis(body);
   }
 
   return (
-    `*REMINDER ${args.round} of ${args.rounds}*: ${header} is *still unclaimed*.\n` +
+    (spokeCheck
+      ? `*REMINDER ${args.round} of ${args.rounds}*: ${header}.\n`
+      : `*REMINDER ${args.round} of ${args.rounds}*: ${header} is *still unclaimed*.\n`) +
     detailBlock +
-    `\n${args.claimHint}\n` +
+    `\n${ask}\n` +
     `Another reminder in ${args.intervalMinutes} minutes.`
   );
 }

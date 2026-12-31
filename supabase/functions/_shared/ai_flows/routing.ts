@@ -174,6 +174,17 @@ export type OfferRouting = {
    */
   claim_timeframe?: string;
   /**
+   * The claim reply NAMED the lead ("1, <name>"), the claim form, as
+   * opposed to a bare "1" answering the question the offer asked. Set:
+   * webhook, only when it resolved a typed lead name (live or late claim);
+   * cleared by the webhook on a bare-digit claim and by the worker once
+   * the claim finalizes. Read by the worker on a spoke-check step, where a
+   * named claim sets ownership only and must never count as confirming
+   * they spoke (see spoke_check.ts). Absent means the reply was not a
+   * named claim.
+   */
+  claim_named?: boolean;
+  /**
    * Reason the passer stated ("2, out of town" → "out of town"). Set: webhook
    * on a comma'd pass. Cleared: worker after folding it into pass_reasons
    * (and defensively by every other reply stamper, so a stale reason can
@@ -373,6 +384,7 @@ export function parseRouting(raw: unknown): OfferRouting {
     delete out.first_to_claim;
   }
   if ("late_claim" in out && typeof out.late_claim !== "boolean") delete out.late_claim;
+  if ("claim_named" in out && typeof out.claim_named !== "boolean") delete out.claim_named;
   if ("late_claimed" in out && typeof out.late_claimed !== "boolean") delete out.late_claimed;
   if ("auto_assigned" in out && typeof out.auto_assigned !== "boolean") {
     delete out.auto_assigned;

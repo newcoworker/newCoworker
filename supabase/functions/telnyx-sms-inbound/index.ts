@@ -1283,6 +1283,10 @@ async function tryAgentClaimWithTimeframe(args: LiveClaimArgs): Promise<Response
   prevRouting.last_event = "claim";
   prevRouting.reply_from = from;
   prevRouting.claim_timeframe = timeframe;
+  // Named claim form ("1, <name>") vs a bare answer: on a spoke-check step
+  // the named form sets ownership only, never a spoke confirmation.
+  if (args.resolvedOffer) prevRouting.claim_named = true;
+  else delete prevRouting.claim_named;
   // Broadcast: stamp the claimer into routing.offered/offered_name so the
   // worker's shared claim finalization sees them exactly like a single-offer
   // claim (offered_all stays intact, the worker reads the LOSING offerees
@@ -2126,6 +2130,9 @@ async function tryLateClaim(args: LateClaimArgs): Promise<Response | null> {
   routing.last_event = "claim";
   routing.reply_from = from;
   routing.offered = from;
+  // Same named-vs-bare distinction as the live path (see spoke_check.ts).
+  if (matched.namedLabel) routing.claim_named = true;
+  else delete routing.claim_named;
   if (memberName) routing.offered_name = memberName;
   // ETA the teammate stated ("1, 2 hours") → the worker appends it to the owner's
   // claim notice. Cleared when none so a re-claim never carries a stale ETA.
@@ -5530,6 +5537,9 @@ serve(async (req: Request) => {
           }
           prevRouting.last_event = claimed ? "claim" : "reject";
           prevRouting.reply_from = from;
+          // A bare digit answers the question asked (on a spoke check, a
+          // bare "1" confirms spoke); it is never a named claim.
+          delete prevRouting.claim_named;
           if (isBroadcast && claimed) {
             // Stamp the claimer into offered/offered_name so the worker's
             // shared claim finalization sees a normal claim; offered_all

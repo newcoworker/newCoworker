@@ -111,6 +111,7 @@ export function applyWarmCallRestart(routing: OfferRouting, from: string): numbe
   routing.reply_from = from;
   routing.offered = from;
   delete routing.claim_timeframe;
+  delete routing.claim_named;
   delete routing.pass_reason;
   delete routing.expired_call_prompt_at_ms;
   delete routing.expired_call_owner_e164;
