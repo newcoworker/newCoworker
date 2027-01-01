@@ -1189,20 +1189,29 @@ export function inboxClassifyGuardText(newestText: unknown): string | null {
 }
 
 const PAID_SIGNAL =
-  /\b(?:your\s+receipt|receipt\s+(?:from|for)|receipt\s+#\s*\d+|payment\s+receipt|paid\s+in\s+full|already\s+paid|(?:has\s+been|have\s+been|was|were|is|are)\s+paid|paid\s+on\s+(?:\d|jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b|marked\s+as\s+paid|payment\b(?:[^.,;\n]|\.(?=\d)){0,40}?\b(?:received|processed|successful)\b|thanks\s+for\s+your\s+payment)\b/gi;
+  /\b(?:your\s+receipt|receipt\s+(?:from|for)|receipt\s+#\s*\d+|payment\s+receipt|paid\s+in\s+full|already\s+paid|(?:has\s+been|have\s+been|was|were|is|are)\s+paid|paid\s+on\s+(?:\d|jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b|marked\s+as\s+paid|payment\b(?:[^.,;\n]|\.(?=\d)){0,40}?\b(?:received|processed|successful)\b|(?:thanks|thank\s+you)\s+for\s+your\s+payment)\b/gi;
 const PAID_NEGATION =
   /\b(?:not|never|no|yet\s+to\s+be|must\s+still\s+be|will\s+be|to\s+be|should\s+be|must\s+be)\b/i;
 
 /**
  * True only for an affirmative paid statement about this invoice. Paid
- * wording inside a conditional clause (if, unless, when, once, provided,
- * in case, should it be) is stripped with that clause alone, never from
+ * wording inside a conditional clause (if, unless, conditional when,
+ * once, provided that / provided you / provided we / provided payment,
+ * in case, should you be) is stripped with that clause alone, never from
  * an earlier unrelated marker through the end of the line, so later paid
- * proof still counts. A statement negated or put in the future (not,
+ * proof still counts. Nonconditional wording keeps its proof: "the
+ * invoice provided was paid" and "the date when the invoice was paid"
+ * are affirmative. A statement negated or put in the future (not,
  * never, no, yet to be, must still be, will be, to be, should be, must
- * be), a deadline ("is paid by Friday", "is paid on time"), a receipt
+ * be), a question ("Have you already paid?"), a deadline ("is paid by
+ * Friday", "is paid by the 15th", "is paid on time"), a receipt
  * mentioned as terms ("paid on receipt"), or paid wording about prior
- * or other invoices does not count. "Paid on" counts only before a date,
+ * or other invoices does not count; "past due" describes this invoice,
+ * so "your past due invoice has been paid" counts, unlike "past
+ * invoices". "No" after invoice, inv, order, account, ref, or # is a
+ * number abbreviation, never a negation. Clause splitting never splits
+ * on a decimal point (or thousands comma) inside an amount. "Paid on"
+ * counts only before a date,
  * never "paid on time", "paid on or before", or "paid on receipt".
  * Receipt counts as paid only as a document ("your receipt", "receipt
  * from", "receipt for", "here is your receipt", "receipt #", "payment
@@ -1212,20 +1221,40 @@ const PAID_NEGATION =
  * terms like "due within 30 days of receipt" stay billing.
  */
 function hasAffirmativePaidStatement(text: string): boolean {
-  const unconditional = text.replace(
-    /\b(?:if|unless|when|once|provided(?:\s+that)?|in\s+case(?:\s+of)?|should\s+(?:it|this|that))\b(?:[^.,;\n]|\.(?=\d))*/gi,
+  // Protect nonconditional "the date when ..." from the conditional strip:
+  // only a when that introduces a condition strips its clause.
+  const protectedText = text.replace(
+    /\b(date|time|day|moment)\s+when\b/gi,
+    "$1 whence"
+  );
+  const unconditional = protectedText.replace(
+    /\b(?:if|unless|when|once|provided\s+(?:that|you|we|payment)|in\s+case(?:\s+of)?|should\s+(?:it|this|that|you|we|they|he|she))\b(?:[^.,;\n]|\.(?=\d))*/gi,
     " "
   );
+  // "Invoice No" and friends are number abbreviations, not negations.
+  const withoutNumberNo = (value: string) =>
+    value.replace(/\b(?:invoice|inv|order|account|ref)\s+no\b|#\s*no\b/gi, " ");
   const signal = new RegExp(PAID_SIGNAL.source, "gi");
   let match: RegExpExecArray | null;
   while ((match = signal.exec(unconditional)) !== null) {
     const before = unconditional.slice(0, match.index);
-    const clauseStart = Math.max(
-      before.lastIndexOf("."),
-      before.lastIndexOf(";"),
-      before.lastIndexOf("\n"),
-      before.lastIndexOf(",")
-    );
+    // Last clause boundary before the signal, never splitting on a
+    // decimal point or thousands comma inside an amount.
+    let clauseStart = -1;
+    for (let i = before.length - 1; i >= 0; i--) {
+      const ch = before[i];
+      if (ch === ";" || ch === "\n" || ch === "?" || ch === "!") {
+        clauseStart = i;
+        break;
+      }
+      if (
+        (ch === "." || ch === ",") &&
+        !(/\d/.test(before[i - 1] ?? "") && /\d/.test(before[i + 1] ?? ""))
+      ) {
+        clauseStart = i;
+        break;
+      }
+    }
     const clause = before
       .slice(clauseStart + 1)
       .replace(/^[\s\S]*\b(?:and|but)\s+/i, "");
@@ -1233,13 +1262,24 @@ function hasAffirmativePaidStatement(text: string): boolean {
       match.index + match[0].length,
       match.index + match[0].length + 30
     );
-    if (PAID_NEGATION.test(clause) || PAID_NEGATION.test(match[0])) continue;
-    if (/\b(?:prior|previous|other|earlier|past)\b/i.test(clause)) continue;
+    // A question is not proof of payment.
+    const sentenceTail = unconditional.slice(match.index + match[0].length);
+    const terminator = sentenceTail.search(/[.!?\n]/);
+    if (terminator >= 0 && sentenceTail[terminator] === "?") continue;
+    if (
+      PAID_NEGATION.test(withoutNumberNo(clause)) ||
+      PAID_NEGATION.test(withoutNumberNo(match[0]))
+    ) {
+      continue;
+    }
+    if (/\b(?:prior|previous|other|earlier|past(?![-\s]+due\b))\b/i.test(clause)) {
+      continue;
+    }
     if (/^were\s+paid$/i.test(match[0]) && /\b(?:invoices|bills)\b/i.test(clause)) {
       continue;
     }
     if (
-      /^\s+(?:by\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|tomorrow|the\s+end|\d)|on\s+(?:time|receipt|or\s+before)\b)/i.test(
+      /^\s+(?:by\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|tomorrow|the\s+end|the\s+\d{1,2}(?:st|nd|rd|th)?|next\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|week|month)|(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+\d{1,2}(?:st|nd|rd|th)?|\d)|on\s+(?:time|receipt|or\s+before)\b)/i.test(
         after
       ) &&
       /^(?:is|are)\s+paid$/i.test(match[0])
@@ -1251,7 +1291,7 @@ function hasAffirmativePaidStatement(text: string): boolean {
       const beforeReceipt = clause + match[0].slice(0, receiptAt);
       const afterClause = unconditional
         .slice(match.index + match[0].length)
-        .split(/[.,;\n]/)[0];
+        .split(/[;\n,]|(?<!\d)\.|\.(?!\d)/)[0];
       if (
         /\b(?:of|from|after|upon|on)\s+$/i.test(beforeReceipt) ||
         /^\s+records?\b/i.test(afterClause) ||
@@ -1281,12 +1321,13 @@ function hasAffirmativePaidStatement(text: string): boolean {
  * current message only (see inboxClassifyGuardText); null text rescues
  * nothing. Paid wording excludes a bill only as an affirmative statement
  * about this invoice (see hasAffirmativePaidStatement). Zero due means
- * the due amount value itself is 0, 0.0, or 0.00, directly after due, a
- * colon, "is", "of", or "=", never a sub-dollar amount or a zero
- * elsewhere on the line. Marketing plurals block the notice rescue, and
- * sale or sales counts as a marketing noun phrase (holiday sale, flash
- * sale, sale of the year, sale ends), while sales team, sales rep, and
- * sales department never count.
+ * the due amount value itself is 0, 0.0, or 0.00, directly after due
+ * (allowing "today", "is", "of", a colon, "=", or parentheses around
+ * the amount), never a sub-dollar amount or a zero elsewhere on the
+ * line. Marketing plurals block the notice rescue, and sale or sales
+ * counts only in promotional phrases (holiday sale, flash sale, sale
+ * ends, on sale, percent off), while ordinary sales wording (all
+ * sales, sales orders, sales invoice, sales@) never counts.
  */
 export function choiceAfterInboxClassifyGuard(
   choice: string,
@@ -1306,10 +1347,10 @@ export function choiceAfterInboxClassifyGuard(
       // a colon, "is", "of", or "=", with words allowed only before that
       // colon or equals sign. The lookahead keeps $0.50 sub-dollar, not
       // zero, and a zero elsewhere on the line never counts.
-      /\b(?:amount|balance|total)\s+due(?:\s+(?:is|of))?\s*[:=]?\s*(?:\$|usd\s*)?0+(?:\.0+)?(?!\d|\.\d|%)/i.test(
+      /\b(?:amount|balance|total)\s+due(?:\s+(?:today|now|currently))?(?:\s+(?:is|of))?\s*[:=]?\s*\(?\s*(?:\$|usd\s*)?0+(?:\.0+)?(?!\d|\.\d|%)/i.test(
         text
       ) ||
-      /\b(?:amount|balance|total)\s+due(?:\s+[a-z]+)*\s*[:=]\s*(?:\$|usd\s*)?0+(?:\.0+)?(?!\d|\.\d|%)/i.test(
+      /\b(?:amount|balance|total)\s+due(?:\s+[a-z]+)*\s*[:=]\s*\(?\s*(?:\$|usd\s*)?0+(?:\.0+)?(?!\d|\.\d|%)/i.test(
         text
       ) ||
       /\b(add|update)\b[^.\n]*\bpayment\s+method\b/i.test(text) ||
@@ -1328,19 +1369,17 @@ export function choiceAfterInboxClassifyGuard(
         text
       );
     // Marketing nouns in singular and plural forms block the rescue.
-    // Sale or sales counts as a marketing noun phrase (holiday sale,
-    // flash sale, sale of the year, sale ends) once the non-marketing
-    // compounds sales team, sales rep, sales department, sales tax, and
-    // point of sale are removed, so those never block it. The trailing
-    // boundaries keep "prompt" out.
-    const marketingText = text.replace(
-      /\b(?:point[-\s]of[-\s]sale|sales\s+(?:team|reps?|representatives?|department|dept\.?|tax))\b/gi,
-      " "
-    );
+    // Sale or sales counts only in promotional phrases (holiday sale,
+    // flash sale, sale of the year, sale ends, sale event, on sale,
+    // percent off). Ordinary sales wording (all sales, sales orders,
+    // sales invoice, a sales@ address, sales team) never blocks it.
     const marketing =
       /\b(discounts?|discounted|promos?|promotions?|promotional|newsletters?|shop\s+now|unsubscribe|save\s+\d+)\b/i.test(
-        marketingText
-      ) || /\bsales?\b/i.test(marketingText);
+        text
+      ) ||
+      /\b(?:(?:holiday|flash|biggest|annual|summer|winter|spring|fall|clearance|weekend)\s+sales?|sales?\s+(?:ends?|event|of\s+the\s+year)|on\s+sale|\d+\s*%\s*off|percent\s+off)\b/i.test(
+        text
+      );
     if (changeNotice && asksNothing && !marketing) return "automated_notice";
   }
   return choice;

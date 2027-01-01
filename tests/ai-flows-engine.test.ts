@@ -1637,7 +1637,7 @@ describe("buildClassifyPrompt / parseClassifyChoice", () => {
       "Unless this invoice was paid, please pay now.",
       "When this invoice is paid, we will close it.",
       "Once payment is received, we will close it.",
-      "Provided this invoice was paid, please disregard.",
+      "Provided that this invoice was paid, please disregard.",
       "In case this invoice was paid, please disregard.",
       "Should it be paid already, please disregard."
     ]) {
@@ -1751,6 +1751,139 @@ describe("buildClassifyPrompt / parseClassifyChoice", () => {
           `Invoice 4021\n${paid} Amount due 480.00 USD, due date Friday.`
         )
       ).toBe("automated_important");
+    }
+  });
+
+  // Round 6 (Jan 1 2027 Bugbot): one test per unresolved review thread.
+  const round6Inbox = [
+    { value: "billing" },
+    { value: "automated_important" },
+    { value: "automated_notice" },
+    { value: "automated_bulk" }
+  ];
+  const round6Bill = (line: string) =>
+    choiceAfterInboxClassifyGuard(
+      "automated_important",
+      round6Inbox,
+      `Invoice 4021\nAmount due 480.00 USD, due date Friday. ${line}`
+    );
+  const round6Notice = (line: string) =>
+    choiceAfterInboxClassifyGuard(
+      "automated_bulk",
+      round6Inbox,
+      `Surcharge starting Dec 1\nStarting December 1, a 3% surcharge applies. No action is needed. ${line}`
+    );
+
+  it("round 6: Invoice No is a number, not a negation (thread 5117832115)", () => {
+    expect(round6Bill("Invoice No 4021 was paid.")).toBe("automated_important");
+    expect(round6Bill("Invoice No: 4021 is paid in full.")).toBe("automated_important");
+  });
+
+  it("round 6: ordinary sales wording is not marketing (thread 5117832121)", () => {
+    expect(round6Notice("It applies to all sales.")).toBe("automated_notice");
+    expect(round6Notice("It applies to sales orders.")).toBe("automated_notice");
+    expect(round6Notice("Questions: sales@example.com.")).toBe("automated_notice");
+  });
+
+  it("round 6: should-you disclaimer is conditional (thread 5117832124)", () => {
+    expect(round6Bill("Should you have already paid, please disregard this notice.")).toBe(
+      "billing"
+    );
+  });
+
+  it("round 6: zero due after intervening words (thread 5117832127)", () => {
+    expect(round6Bill("Amount due today $0.00.")).toBe("automated_important");
+    expect(round6Bill("Amount due today is $0.00.")).toBe("automated_important");
+  });
+
+  it("round 6: provided participle keeps paid proof (thread 5117832130)", () => {
+    expect(round6Bill("The invoice provided was paid.")).toBe("automated_important");
+  });
+
+  it("round 6: number abbreviations never negate paid proof (thread 5117875287)", () => {
+    for (const line of [
+      "Inv No 4021 was paid.",
+      "Order No 4021 was paid.",
+      "Account No 4021 was paid.",
+      "Ref No 4021 was paid.",
+      "# No 4021 was paid."
+    ]) {
+      expect(round6Bill(line)).toBe("automated_important");
+    }
+    // A real negation still counts.
+    expect(round6Bill("No payment received yet.")).toBe("billing");
+  });
+
+  it("round 6: dated payment deadlines are not settled (thread 5117875293)", () => {
+    for (const line of [
+      "Please ensure this invoice is paid by the 15th.",
+      "Please ensure this invoice is paid by January 15.",
+      "Please ensure this invoice is paid by next Friday."
+    ]) {
+      expect(round6Bill(line)).toBe("billing");
+    }
+  });
+
+  it("round 6: thank you for your payment is paid (thread 5117875298)", () => {
+    expect(round6Bill("Thank you for your payment.")).toBe("automated_important");
+  });
+
+  it("round 6: decimal points do not split clauses (thread 5117875304)", () => {
+    expect(round6Bill("Your previous balance of 480.00 USD was paid.")).toBe("billing");
+    // Clause boundaries at the very start or end of the text still work.
+    expect(
+      choiceAfterInboxClassifyGuard(
+        "automated_important",
+        round6Inbox,
+        ".Paid in full. Invoice 4021 amount due 480 USD, due date Friday."
+      )
+    ).toBe("automated_important");
+    expect(round6Bill("Balance 480.Paid in full.")).toBe("automated_important");
+  });
+
+  it("round 6: paid questions are not settlement (thread 5117875311)", () => {
+    expect(round6Bill("Have you already paid?")).toBe("billing");
+    expect(round6Bill("Was this invoice paid?")).toBe("billing");
+    expect(round6Bill("Is it paid?")).toBe("billing");
+  });
+
+  it("round 6: nonconditional when and provided keep proof (thread 5117875314)", () => {
+    expect(round6Bill("This shows the date when the invoice was paid.")).toBe(
+      "automated_important"
+    );
+    expect(round6Bill("The receipt provided with this note confirms it was paid.")).toBe(
+      "automated_important"
+    );
+    // Conditional forms still strip.
+    expect(round6Bill("When this invoice is paid, we will close it.")).toBe("billing");
+    expect(round6Bill("Provided that this invoice was paid, please disregard.")).toBe(
+      "billing"
+    );
+    expect(round6Bill("Provided you have already paid, please disregard.")).toBe("billing");
+  });
+
+  it("round 6: past due invoice has been paid (thread 5117875316)", () => {
+    expect(round6Bill("Your past due invoice has been paid.")).toBe("automated_important");
+    expect(round6Bill("Your past invoices were paid.")).toBe("billing");
+  });
+
+  it("round 6: parenthesized zero due is zero (thread 5117875323)", () => {
+    expect(round6Bill("Amount due ($0.00).")).toBe("automated_important");
+    expect(round6Bill("Amount due is ($0.00).")).toBe("automated_important");
+  });
+
+  it("round 6: sales orders and sales invoice are not marketing (thread 5117875327)", () => {
+    expect(round6Notice("It appears on sales orders.")).toBe("automated_notice");
+    expect(round6Notice("It appears on each sales invoice.")).toBe("automated_notice");
+    // Promotional sale phrases still block the rescue.
+    for (const line of [
+      "Our holiday sale is on.",
+      "Our flash sale is on.",
+      "The sale ends Friday.",
+      "Widgets are on sale.",
+      "Get 20 percent off."
+    ]) {
+      expect(round6Notice(line)).toBe("automated_bulk");
     }
   });
 
