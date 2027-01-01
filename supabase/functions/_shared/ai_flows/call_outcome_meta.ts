@@ -250,24 +250,42 @@ export function liveHandoffAnsweredBy(
   return winnerNames.size === 1 ? winners[0].name : null;
 }
 
+/** Companion suffixes that identify a call beside its outcome var. */
+const CALL_COMPANION_SUFFIXES = [
+  "_answered_by",
+  "_continue",
+  "_reason",
+  "_label"
+] as const;
+
 /**
- * The single call outcome var an alert template references, via
- * {{vars.<outcome>}} or {{vars.<outcome>_answered_by}}, or undefined
- * when it references none or several (recency then decides). A
+ * The single call outcome var an alert template references, or undefined
+ * when it references none or several (recency then decides). Any
+ * reference to the call counts: the bare outcome, any companion
+ * ({{vars.<outcome>_label}}, _reason, _continue, _answered_by), and
+ * dotted forms of either ({{vars.<outcome>_answered_by.first}}). A
  * reference only counts when that outcome's answered_by companion is
- * actually present in vars, so {{vars.lead_name}} never matches.
+ * actually present in vars, so {{vars.lead_name}} never matches, and a
+ * var that itself ends in a companion suffix keeps its own answerer
+ * when referenced bare.
  */
 function referencedOutcomeVar(
   template: string | undefined,
   vars: Record<string, unknown>
 ): string | undefined {
   const refs = new Set<string>();
-  for (const match of template?.matchAll(/\{\{\s*vars\.([A-Za-z0-9_]+)\s*\}\}/g) ?? []) {
+  for (const match of template?.matchAll(
+    /\{\{\s*vars\.([A-Za-z0-9_]+)(?:\.[A-Za-z0-9_]+)*\s*\}\}/g
+  ) ?? []) {
     const ref = match[1];
-    const base = ref.endsWith("_answered_by")
-      ? ref.slice(0, -"_answered_by".length)
-      : ref;
-    if (vars[`${base}_answered_by`] !== undefined) refs.add(base);
+    if (vars[`${ref}_answered_by`] !== undefined) {
+      refs.add(ref);
+      continue;
+    }
+    const suffix = CALL_COMPANION_SUFFIXES.find((s) => ref.endsWith(s));
+    if (!suffix) continue;
+    const base = ref.slice(0, -suffix.length);
+    if (base && vars[`${base}_answered_by`] !== undefined) refs.add(base);
   }
   return refs.size === 1 ? [...refs][0] : undefined;
 }
@@ -295,9 +313,16 @@ export function nameLiveHandoffTeammate(
   // Skip the appended line only when the copy already names the answerer
   // as a whole name. A substring match is not a mention: the lead
   // "Gabrielle Motamed" contains "Gabrielle Mota", and skipping there
-  // would leave the alert never saying who was connected.
+  // would leave the alert never saying who was connected. Hyphen and
+  // apostrophe are name characters on both sides, so "Ann-Marie" is not
+  // a mention of "Ann" (or of "Marie") and "O'Brien" is not a mention
+  // of "Brien", while a name carrying that punctuation still matches
+  // when it appears whole.
   const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const wholeName = new RegExp(`(?<![A-Za-z0-9_])${escaped}(?![A-Za-z0-9_])`, "i");
+  const wholeName = new RegExp(
+    `(?<![A-Za-z0-9_'\\u2019-])${escaped}(?![A-Za-z0-9_'\\u2019-])`,
+    "i"
+  );
   if (wholeName.test(text)) return text;
   return `${text}\nConnected live to ${name}.`;
 }

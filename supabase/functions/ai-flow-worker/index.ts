@@ -19828,9 +19828,14 @@ async function remindOrOwnerFallback(
       details,
       claimHint: reminderClaimHint(pendingForAgent, leadShortLabel(leadLabel))
     });
+    // The authored detailsTemplate is rendered into the reminder above,
+    // so it rides along as the template: a details line referencing one
+    // call's outcome or answerer pins that teammate instead of recency
+    // naming a different person than the reminder already named.
     reminder = nameLiveHandoffTeammate(
       reconcileHomeLightPendingContact(reminder, scope.vars),
-      scope.vars
+      scope.vars,
+      `${config.detailsTemplate ?? ""}\n${reminder}`
     );
     const claimLine = homeLightReminderClaimLine(scope.vars);
     // The details template can already carry the same call-only notice once

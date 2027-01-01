@@ -267,6 +267,53 @@ describe("naming the teammate in the handoff alert", () => {
     );
   });
 
+  it("reads companion and dotted references as pinning that call", () => {
+    const vars = {
+      attempt_1: "transferred",
+      attempt_1_answered_by: "Gabrielle Mota",
+      attempt_1_answered_by_at: "2026-12-19T10:00:00.000Z",
+      attempt_2: "transferred",
+      attempt_2_answered_by: "Dave Lane",
+      attempt_2_answered_by_at: "2026-12-19T11:00:00.000Z"
+    };
+    // Every companion of a call identifies that call, not just the bare
+    // outcome and answered_by: recency would name Dave Lane instead.
+    for (const ref of [
+      "attempt_1_label",
+      "attempt_1_reason",
+      "attempt_1_continue",
+      "attempt_1_answered_by.first",
+      "attempt_1_label.first",
+      "attempt_1.first"
+    ]) {
+      expect(
+        nameLiveHandoffTeammate(offer, vars, `Call: {{vars.${ref}}}`)
+      ).toContain("connected them LIVE to Gabrielle Mota");
+    }
+    // A longer var that merely starts with a companion name, and a
+    // companion of a call that is not in vars, pin nothing.
+    expect(
+      nameLiveHandoffTeammate(offer, vars, "{{vars.attempt_1_label_extra}}")
+    ).toContain("connected them LIVE to Dave Lane");
+    expect(
+      nameLiveHandoffTeammate(offer, vars, "{{vars.attempt_10_label}}")
+    ).toContain("connected them LIVE to Dave Lane");
+    expect(nameLiveHandoffTeammate(offer, vars, "{{vars._label}}")).toContain(
+      "connected them LIVE to Dave Lane"
+    );
+    // An outcome var that itself ends in a companion suffix keeps its own
+    // answerer when referenced bare.
+    const suffixVars = {
+      ...vars,
+      attempt_1_label: "transferred",
+      attempt_1_label_answered_by: "Priya Shah",
+      attempt_1_label_answered_by_at: "2026-12-19T09:00:00.000Z"
+    };
+    expect(
+      nameLiveHandoffTeammate(offer, suffixVars, "{{vars.attempt_1_label}}")
+    ).toContain("connected them LIVE to Priya Shah");
+  });
+
   it("appends the line when the name is only a substring of the lead name", () => {
     const vars = { call_outcome: "transferred", call_outcome_answered_by: "Gabrielle Mota" };
     const text = "New lead: Gabrielle Motamed. Reply 1 to claim.";
@@ -293,6 +340,39 @@ describe("naming the teammate in the handoff alert", () => {
     const substring = "New lead: Mary-Jane O'Neilson. Reply 1 to claim.";
     expect(nameLiveHandoffTeammate(substring, punctVars)).toBe(
       `${substring}\nConnected live to Mary-Jane O'Neil.`
+    );
+  });
+
+  it("treats hyphen and apostrophe as name characters on both sides", () => {
+    // A longer hyphenated or apostrophe name that contains the answerer
+    // name is a different person, whichever side the punctuation sits on.
+    const cases: Array<[string, string]> = [
+      ["Ann", "New lead: Ann-Marie. Reply 1 to claim."],
+      ["Marie", "New lead: Ann-Marie. Reply 1 to claim."],
+      ["Brien", "New lead: O'Brien. Reply 1 to claim."],
+      ["O", "New lead: O'Brien. Reply 1 to claim."]
+    ];
+    for (const [answerer, text] of cases) {
+      const vars = { call_outcome: "transferred", call_outcome_answered_by: answerer };
+      expect(nameLiveHandoffTeammate(text, vars)).toBe(
+        `${text}\nConnected live to ${answerer}.`
+      );
+    }
+    // A name that itself carries the punctuation still counts as a
+    // mention when it appears whole.
+    const hyphenVars = {
+      call_outcome: "transferred",
+      call_outcome_answered_by: "Ann-Marie"
+    };
+    const hyphenText = "Ann-Marie has Herb. Reply 1 to claim.";
+    expect(nameLiveHandoffTeammate(hyphenText, hyphenVars)).toBe(hyphenText);
+    const apostropheVars = {
+      call_outcome: "transferred",
+      call_outcome_answered_by: "O'Brien"
+    };
+    const apostropheText = "O'Brien has Herb. Reply 1 to claim.";
+    expect(nameLiveHandoffTeammate(apostropheText, apostropheVars)).toBe(
+      apostropheText
     );
   });
 });
@@ -466,6 +546,16 @@ describe("wiring", () => {
   it("the worker names the answerer in route offers", () => {
     const src = read("supabase/functions/ai-flow-worker/index.ts");
     expect(src).toContain("nameLiveHandoffTeammate");
+  });
+
+  it("the reminder passes its authored details template for pinning", () => {
+    const src = read("supabase/functions/ai-flow-worker/index.ts");
+    const start = src.indexOf("reminder = nameLiveHandoffTeammate(");
+    expect(start).toBeGreaterThan(-1);
+    // The authored detailsTemplate is rendered into the reminder, so it
+    // must ride along as the template argument: a details line that
+    // references one call pins that teammate instead of recency picking.
+    expect(src.slice(start, start + 500)).toContain("config.detailsTemplate");
   });
 
   it("the voice bridge passes the reach answerer into the resume", () => {
