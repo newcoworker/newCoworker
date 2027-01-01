@@ -51,7 +51,7 @@ function evidence(over: Partial<SuppressedSmsEvidence> = {}): SuppressedSmsEvide
   return {
     leadReplied: false,
     teamAlerted: false,
-    runs: [{ status: "done", earliestClaimAt: null }],
+    runs: [{ status: "failed", earliestClaimAt: null }],
     ...over
   };
 }
@@ -128,6 +128,83 @@ describe("decideSuppressedSmsBackstop", () => {
     expect(decideSuppressedSmsBackstop(candidate(), evidence({ teamAlerted: true }), NOW)).toEqual(
       { action: "handled", reason: "team_alerted" }
     );
+  });
+
+  it("handled when an owning run completed normally, even with no send", () => {
+    // A designed early end or skip finishes done with nothing to reply
+    // or route. That completion is the handling, not a silent swallow.
+    expect(
+      decideSuppressedSmsBackstop(
+        candidate(),
+        evidence({ runs: [{ status: "done", earliestClaimAt: null }] }),
+        NOW
+      )
+    ).toEqual({ action: "handled", reason: "run_completed" });
+    // One normally completed owner is enough beside a failed owner.
+    expect(
+      decideSuppressedSmsBackstop(
+        candidate(),
+        evidence({
+          runs: [
+            { status: "failed", earliestClaimAt: null },
+            { status: "done", earliestClaimAt: null }
+          ]
+        }),
+        NOW
+      )
+    ).toEqual({ action: "handled", reason: "run_completed" });
+  });
+
+  it("waits when a completed owner has a still-active sibling owner", () => {
+    // A done sibling must not claim the marker while another owning run
+    // may still reply, route, or fail: the active sibling keeps the
+    // usual run_active wait, and its timeout still alerts.
+    const donePlusActive = evidence({
+      runs: [
+        { status: "done", earliestClaimAt: null },
+        { status: "running", earliestClaimAt: null }
+      ]
+    });
+    expect(decideSuppressedSmsBackstop(candidate(), donePlusActive, NOW)).toEqual({
+      action: "wait",
+      reason: "run_active"
+    });
+    const old = candidate({
+      replyDecisionFinalAt: new Date(NOW - SMS_SUPPRESSED_BACKSTOP_MAX_WAIT_MS).toISOString()
+    });
+    expect(decideSuppressedSmsBackstop(old, donePlusActive, NOW)).toEqual({
+      action: "alert",
+      reason: "run_active_timeout"
+    });
+    // Inside grace the pair waits out grace like any active owner.
+    const fresh = candidate({
+      replyDecisionFinalAt: new Date(NOW - 60_000).toISOString()
+    });
+    expect(decideSuppressedSmsBackstop(fresh, donePlusActive, NOW)).toEqual({
+      action: "wait",
+      reason: "grace"
+    });
+  });
+
+  it("waits when a completed owner has a parked sibling owner", () => {
+    // Parked for a future resume past the max wait: the done sibling
+    // does not end the wait early.
+    const old = candidate({
+      replyDecisionFinalAt: new Date(NOW - SMS_SUPPRESSED_BACKSTOP_MAX_WAIT_MS).toISOString()
+    });
+    const donePlusParked = evidence({
+      runs: [
+        { status: "done", earliestClaimAt: null },
+        {
+          status: "queued",
+          earliestClaimAt: new Date(NOW + 2 * 60 * 60_000).toISOString()
+        }
+      ]
+    });
+    expect(decideSuppressedSmsBackstop(old, donePlusParked, NOW)).toEqual({
+      action: "wait",
+      reason: "run_active"
+    });
   });
 
   it("waits out the grace window after the decision", () => {
@@ -447,7 +524,7 @@ describe("decideSuppressedSmsBackstop", () => {
     }
   });
 
-  it("alerts run_terminal when a parked run later finishes without handling", () => {
+  it("handled when a parked run later completes normally without a send", () => {
     const old = candidate({
       replyDecisionFinalAt: new Date(NOW - 3 * 60 * 60_000).toISOString()
     });
@@ -464,8 +541,8 @@ describe("decideSuppressedSmsBackstop", () => {
       ]
     });
     expect(decideSuppressedSmsBackstop(old, done, NOW)).toEqual({
-      action: "alert",
-      reason: "run_terminal"
+      action: "handled",
+      reason: "run_completed"
     });
   });
 
@@ -498,6 +575,13 @@ describe("decideSuppressedSmsBackstop", () => {
   it("alerts when every owning run is terminal or gone with no reply or alert", () => {
     expect(
       decideSuppressedSmsBackstop(candidate(), evidence({ runs: [{ status: "failed", earliestClaimAt: null }] }), NOW)
+    ).toEqual({ action: "alert", reason: "run_terminal" });
+    expect(
+      decideSuppressedSmsBackstop(
+        candidate(),
+        evidence({ runs: [{ status: "canceled", earliestClaimAt: null }] }),
+        NOW
+      )
     ).toEqual({ action: "alert", reason: "run_terminal" });
     expect(decideSuppressedSmsBackstop(candidate(), evidence({ runs: [] }), NOW)).toEqual({
       action: "alert",
@@ -636,6 +720,18 @@ describe("sweepSuppressedSmsBackstop", () => {
   it("stamps handled rows without alerting when the flow replied", async () => {
     const { deps, calls } = makeDeps({
       loadEvidence: async () => evidence({ leadReplied: true })
+    });
+    const summary = await sweepSuppressedSmsBackstop(deps);
+    expect(summary.handled).toBe(1);
+    expect(calls.claimed).toHaveLength(1);
+    expect(calls.alerts).toHaveLength(0);
+    expect(calls.telemetry).toHaveLength(0);
+  });
+
+  it("stamps handled rows without alerting when the owning run completed", async () => {
+    const { deps, calls } = makeDeps({
+      loadEvidence: async () =>
+        evidence({ runs: [{ status: "done", earliestClaimAt: null }] })
     });
     const summary = await sweepSuppressedSmsBackstop(deps);
     expect(summary.handled).toBe(1);
@@ -1115,14 +1211,14 @@ describe("email and voice-summary team evidence", () => {
     ).toEqual(["call-1", "call-2"]);
   });
 
-  it("still alerts when a parked run finishes with no email or summary evidence", () => {
+  it("still alerts when a parked run fails with no email or summary evidence", () => {
     const decision = decideSuppressedSmsBackstop(
       referral(),
       evidence({
         teamAlerted:
           suppressedSmsEmailTeamEvidence(referral(), [], teamEmails) ||
           suppressedSmsVoiceSummaryTeamEvidence(referral(), ["call-1"], []),
-        runs: [{ status: "done", earliestClaimAt: null, parkResumeAt: null }]
+        runs: [{ status: "failed", earliestClaimAt: null, parkResumeAt: null }]
       }),
       NOW
     );

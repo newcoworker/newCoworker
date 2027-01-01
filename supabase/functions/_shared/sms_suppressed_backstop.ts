@@ -5,8 +5,12 @@
  * When a suppressing AiFlow owns the turn, the webhook records the owning
  * run ids on the job (suppressing_run_ids) and stamps the decision final.
  * The owning run is then responsible for replying to the lead or notifying
- * or routing the team. Runs fail, park, get canceled, or finish without a
- * send step, and before this sweep that text simply vanished.
+ * or routing the team. Runs fail, park, or get canceled, and before this
+ * sweep that text simply vanished. A run that completes normally is
+ * handled even when it sends nothing, once no owning run is still
+ * active or parked: a designed early end or skip has already decided
+ * there is nothing to reply to or route, but a still-active sibling
+ * owner may yet act or fail, so it keeps the wait below first.
  *
  * The sms-inbound-worker runs this sweep on every tick. For each suppressed
  * job past the grace window it checks the evidence:
@@ -24,6 +28,9 @@
  *     run (the session's flow_run link or a step result's
  *     call_control_id): the summary texts carry a null run_id, so the
  *     call is the tie, and a summary for some other call never counts;
+ *   - an owning run with status done (normal completion, including a
+ *     designed early end or skip with no send), counted only when no
+ *     owning run is still active or parked;
  *   - a delivered notifications row stamped with this job id (team
  *     alerted, including a prior backstop alert). A notification stamped
  *     only with an owning run id does not count: a reused run can notify
@@ -344,6 +351,7 @@ export type SuppressedSmsBackstopDecision = {
   reason:
     | "lead_replied"
     | "team_alerted"
+    | "run_completed"
     | "grace"
     | "run_active"
     | "run_terminal"
@@ -446,13 +454,21 @@ export function decideSuppressedSmsBackstop(
   if (evidence.leadReplied) return { action: "handled", reason: "lead_replied" };
   if (evidence.teamAlerted) return { action: "handled", reason: "team_alerted" };
 
+  const runActive = evidence.runs.some((run) =>
+    SMS_SUPPRESSED_BACKSTOP_ACTIVE_RUN_STATUSES.has(run.status)
+  );
+  // A completed owner counts as handled only once no owning run is
+  // still active or parked. While a sibling may still reply, route,
+  // or fail, it keeps the grace and run_active wait below, so the
+  // done sibling cannot claim the marker and silence a later alert.
+  if (!runActive && evidence.runs.some((run) => run.status === "done")) {
+    return { action: "handled", reason: "run_completed" };
+  }
+
   const anchorMs = Date.parse(candidate.replyDecisionFinalAt ?? candidate.createdAt);
   const ageMs = nowMs - anchorMs;
   if (ageMs < SMS_SUPPRESSED_BACKSTOP_GRACE_MS) return { action: "wait", reason: "grace" };
 
-  const runActive = evidence.runs.some((run) =>
-    SMS_SUPPRESSED_BACKSTOP_ACTIVE_RUN_STATUSES.has(run.status)
-  );
   if (runActive && nowMs < suppressedSmsBackstopActiveDeadlineMs(candidate, evidence)) {
     return { action: "wait", reason: "run_active" };
   }
