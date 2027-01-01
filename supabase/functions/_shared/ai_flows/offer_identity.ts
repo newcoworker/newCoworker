@@ -225,12 +225,36 @@ export function askBackLabels(candidates: readonly OfferCandidate[]): string[] {
  * matched loosely: an offer with no name cannot be the one they meant by
  * name.
  */
+/**
+ * Words that ANSWER an offer question rather than name a lead: yes/no to
+ * "did you speak", pass to a claim offer. A comma reply like "2, no" or
+ * "1, yes" must never run the partial lead-name matcher on the answer
+ * word: "no" is a prefix of Noah, "yes" of Yessica, "pass" of Passion,
+ * "spoke" of Spokane, and the partial rung would pick that different
+ * pending lead instead of recording the answer on the offer the teammate
+ * meant (Bugbot, PR #2599 round 3). The guard is on the whole normalized
+ * text, so a full name that merely starts with one of these words
+ * ("Yes Smith") still matches as a name.
+ */
+const OFFER_ANSWER_TEXTS = new Set([
+  "yes", "yep", "yeah", "yup", "ya", "sure", "ok", "okay", "correct",
+  "no", "nope", "nah", "not yet", "not", "yet", "have not", "havent",
+  "have not yet", "did not", "didnt", "no answer", "no response",
+  "pass", "passing", "spoke", "spoken", "talked", "i spoke", "we spoke",
+  "claim", "claimed", "take it", "mine"
+]);
+
+/** True when the comma'd text answers the question instead of naming a lead. */
+export function isOfferAnswerText(text: string): boolean {
+  return OFFER_ANSWER_TEXTS.has(normalizeLeadName(text));
+}
+
 export function matchOfferByLeadName(
   candidates: readonly OfferCandidate[],
   query: string
 ): OfferNameMatch {
   const q = normalizeLeadName(query);
-  if (!q) return { kind: "none" };
+  if (!q || isOfferAnswerText(query)) return { kind: "none" };
   const scored = candidates
     .map((c) => ({ c, n: normalizeLeadName(c.leadLabel) }))
     .filter((x) => x.n.length > 0);
@@ -247,6 +271,52 @@ export function matchOfferByLeadName(
     return { kind: "one", runId: partial[0].c.runId, label: partial[0].c.leadLabel };
   }
   if (partial.length > 1) return { kind: "ambiguous", labels: displayLabels(partial.map((x) => x.c)) };
+  return { kind: "none" };
+}
+
+/**
+ * Resolve a digit-first named reply ("1, Jane" / "2, Jane") against live
+ * offers, with the strictness the digit carries.
+ *
+ * A pass ("2") and a spoke answer ("1" on a spoke-check step) resolve a
+ * name ONLY on a full first-name or full-name match: a prefix fragment or
+ * a surname alone must never reject or spoke-confirm a lead the teammate
+ * may not have meant ("2, Dan" is not Daniel, "2, Smith" is not Jane
+ * Smith). An ordinary claim ("1" on a claim offer) keeps the partial
+ * matcher above, so "1, Dan" still claims Daniel. In a mixed set the
+ * strictness is per candidate, and a full-name exact hit still wins over
+ * every looser hit, exactly as in matchOfferByLeadName. Answer words
+ * never match at all (see isOfferAnswerText).
+ */
+export function matchNamedOfferReply(
+  candidates: readonly OfferCandidate[],
+  query: string,
+  digit: "1" | "2"
+): OfferNameMatch {
+  const q = normalizeLeadName(query);
+  if (!q || isOfferAnswerText(query)) return { kind: "none" };
+  const scored = candidates
+    .map((c) => ({ c, n: normalizeLeadName(c.leadLabel) }))
+    .filter((x) => x.n.length > 0);
+  if (scored.length === 0) return { kind: "none" };
+  const exact = scored.filter((x) => x.n === q);
+  if (exact.length === 1) {
+    return { kind: "one", runId: exact[0].c.runId, label: exact[0].c.leadLabel };
+  }
+  if (exact.length > 1) {
+    return { kind: "ambiguous", labels: displayLabels(exact.map((x) => x.c)) };
+  }
+  const hits = scored.filter((x) => {
+    const strict = digit === "2" || x.c.spokeCheck === true;
+    if (strict) return x.n.split(" ")[0] === q;
+    return x.n.includes(q) || x.n.split(" ").some((token) => token.startsWith(q));
+  });
+  if (hits.length === 1) {
+    return { kind: "one", runId: hits[0].c.runId, label: hits[0].c.leadLabel };
+  }
+  if (hits.length > 1) {
+    return { kind: "ambiguous", labels: displayLabels(hits.map((x) => x.c)) };
+  }
   return { kind: "none" };
 }
 
@@ -375,5 +445,79 @@ export function unmatchedClaimText(
   return (
     `${taken}${still} ${labels.length} unclaimed leads: ${joinLabels(labels)}. ` +
     `Reply "1, <name>" to say which one you are taking.`
+  );
+}
+
+/**
+ * Texted back when a named PASS ("2, Jane") fits more than one pending
+ * lead. It must list the leads and ask for "2, <name>" again, in pass or
+ * spoke wording: reusing the claim text told a teammate who meant to
+ * pass to reply "1, <name>" and that the lead is theirs, so following
+ * the prompt claimed the lead instead (Bugbot, PR #2599 round 3).
+ */
+export function ambiguousPassText(
+  labels: readonly string[],
+  kind: OfferReplyKind = "claim"
+): string {
+  if (kind === "spoke_check") {
+    return (
+      `Which one? ${joinLabels(labels)}. ` +
+      'Reply "2, <name>" with a bit more of the name for no.'
+    );
+  }
+  if (kind === "mixed") {
+    return (
+      `Which one? ${joinLabels(labels)}. ` +
+      'Reply "2, <name>" with a bit more of the name to pass or say no.'
+    );
+  }
+  return (
+    `Which one? ${joinLabels(labels)}. ` +
+    'Reply "2, <name>" with a bit more of the name to pass on that lead.'
+  );
+}
+
+/**
+ * Texted back when a named PASS ("2, Jane") matches no live offer. The
+ * named form says WHICH lead, so an unmatched name must ask again with
+ * the pending leads listed, never fall through to rejecting whichever
+ * offer is newest: a mistyped or stale name would mark the wrong lead
+ * passed or not spoken (Bugbot, PR #2599 round 3). Spoke checks ask in
+ * spoke wording, like the named "1" path.
+ */
+export function unmatchedPassText(
+  query: string,
+  labels: readonly string[],
+  kind: OfferReplyKind = "claim"
+): string {
+  const taken = `I could not find "${query}" in your waiting leads. `;
+  if (labels.length === 0) {
+    return `${taken}You have nothing else waiting right now.`;
+  }
+  if (labels.length === 1) {
+    const short = leadShortLabel(labels[0]);
+    if (kind === "spoke_check") {
+      return `${taken}You have ${labels[0]}. Reply "2, ${short}" for no.`;
+    }
+    if (kind === "mixed") {
+      return `${taken}You have ${labels[0]}. Reply "2, ${short}" to pass or say no.`;
+    }
+    return `${taken}You have ${labels[0]}. Reply "2, ${short}" to pass on that lead.`;
+  }
+  if (kind === "spoke_check") {
+    return (
+      `${taken}You have ${labels.length} leads waiting on a spoke check: ` +
+      `${joinLabels(labels)}. Reply "2, <name>" for no.`
+    );
+  }
+  if (kind === "mixed") {
+    return (
+      `${taken}You have ${labels.length} leads waiting: ${joinLabels(labels)}. ` +
+      `Reply "2, <name>" to pass or say no.`
+    );
+  }
+  return (
+    `${taken}You have ${labels.length} leads waiting: ${joinLabels(labels)}. ` +
+    `Reply "2, <name>" to pass on that lead.`
   );
 }

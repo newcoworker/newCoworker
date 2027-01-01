@@ -3,12 +3,20 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   ambiguousClaimText,
+  ambiguousPassText,
   bareDigitAmbiguityText,
   claimAckText,
+  isOfferAnswerText,
+  matchNamedOfferReply,
   matchOfferByLeadName,
   offerReplyKind,
-  unmatchedClaimText
+  unmatchedClaimText,
+  unmatchedPassText
 } from "../supabase/functions/_shared/ai_flows/offer_identity";
+import {
+  isPlausibleNamedOfferReply,
+  resolveNameFirstOfferReply
+} from "../supabase/functions/_shared/ai_flows/claim_timeframe";
 import { reminderText } from "../supabase/functions/_shared/ai_flows/offer_reminders";
 import { parseRouting } from "../supabase/functions/_shared/ai_flows/routing";
 import {
@@ -353,5 +361,169 @@ describe("worker and webhook wiring (structural)", () => {
 
   it("a bare '2' with several pending spoke checks asks which lead", () => {
     expect(inbound).toContain("barePassAmbiguity");
+  });
+});
+
+describe("round 3 Bugbot: answer words, unmatched pass, pass wording", () => {
+  const pending = [
+    { runId: "run-noah", leadLabel: "Noah Example" },
+    { runId: "run-yessica", leadLabel: "Yessica Example" },
+    { runId: "run-passion", leadLabel: "Passion Example" },
+    { runId: "run-spokane", leadLabel: "Jane Spokane" }
+  ];
+
+  it("answer words never partial-match a lead name", () => {
+    // "2, no" must not reject Noah, "1, yes" must not pick Yessica,
+    // "2, pass" must not pick Passion, "1, spoke" must not pick Spokane.
+    for (const word of ["no", "yes", "pass", "spoke", "not yet", "nope", "yep", "nah"]) {
+      expect(isOfferAnswerText(word), word).toBe(true);
+      expect(matchOfferByLeadName(pending, word).kind, word).toBe("none");
+      expect(matchNamedOfferReply(pending, word, "1").kind, word).toBe("none");
+      expect(matchNamedOfferReply(pending, word, "2").kind, word).toBe("none");
+    }
+    expect(isOfferAnswerText("Jane")).toBe(false);
+    expect(isOfferAnswerText("Yes Smith")).toBe(false);
+    // A full name starting with an answer word still matches as a name.
+    expect(
+      matchNamedOfferReply([{ runId: "r", leadLabel: "Yes Smith" }], "Yes Smith", "2")
+    ).toMatchObject({ kind: "one", runId: "r" });
+  });
+
+  it("pass and spoke answers require a full first-name or full-name match", () => {
+    const daniel = { runId: "run-daniel", leadLabel: "Daniel Villanueva" };
+    const janeSpoke = { runId: "run-jane", leadLabel: "Jane Smith", spokeCheck: true };
+    // Prefix fragment and surname alone never resolve a pass.
+    expect(matchNamedOfferReply([daniel], "Dan", "2").kind).toBe("none");
+    expect(matchNamedOfferReply([daniel], "Villanueva", "2").kind).toBe("none");
+    expect(matchNamedOfferReply([daniel], "Daniel", "2")).toMatchObject({
+      kind: "one",
+      runId: "run-daniel"
+    });
+    expect(matchNamedOfferReply([daniel], "Daniel Villanueva", "2")).toMatchObject({
+      kind: "one",
+      runId: "run-daniel"
+    });
+    // Same strictness for a spoke yes; an ordinary claim keeps partials.
+    expect(matchNamedOfferReply([janeSpoke], "Jan", "1").kind).toBe("none");
+    expect(matchNamedOfferReply([janeSpoke], "Smith", "1").kind).toBe("none");
+    expect(matchNamedOfferReply([janeSpoke], "Jane", "1")).toMatchObject({
+      kind: "one",
+      runId: "run-jane"
+    });
+    expect(matchNamedOfferReply([daniel], "Dan", "1")).toMatchObject({
+      kind: "one",
+      runId: "run-daniel"
+    });
+    expect(matchNamedOfferReply([daniel], "Villanueva", "1")).toMatchObject({
+      kind: "one",
+      runId: "run-daniel"
+    });
+    // Empty and unnamed candidates match nothing.
+    expect(matchNamedOfferReply([], "Jane", "2").kind).toBe("none");
+    expect(matchNamedOfferReply([{ runId: "x", leadLabel: "" }], "Jane", "2").kind).toBe(
+      "none"
+    );
+    expect(matchNamedOfferReply([daniel], "", "2").kind).toBe("none");
+    expect(matchNamedOfferReply([daniel], "Zebra", "1").kind).toBe("none");
+  });
+
+  it("mixed sets apply strictness per candidate and exact full names win", () => {
+    const spokeJane = { runId: "spoke", leadLabel: "Jane Smith", spokeCheck: true };
+    const claimJane = { runId: "claim", leadLabel: "Jane Doe" };
+    const ambiguous = matchNamedOfferReply([spokeJane, claimJane], "Jane", "1");
+    expect(ambiguous.kind).toBe("ambiguous");
+    if (ambiguous.kind === "ambiguous") {
+      expect(ambiguous.labels).toEqual(["Jane Smith", "Jane Doe"]);
+    }
+    expect(matchNamedOfferReply([spokeJane, claimJane], "Jane Smith", "1")).toMatchObject({
+      kind: "one",
+      runId: "spoke"
+    });
+    const twins = [
+      { runId: "a", leadLabel: "Chris Bell", leadPhone: "+14805551234" },
+      { runId: "b", leadLabel: "Chris Bell", leadPhone: "+14805559876" }
+    ];
+    const twinMatch = matchNamedOfferReply(twins, "Chris", "2");
+    expect(twinMatch.kind).toBe("ambiguous");
+    if (twinMatch.kind === "ambiguous") {
+      expect(twinMatch.labels).toEqual(["Chris Bell (...1234)", "Chris Bell (...9876)"]);
+    }
+    const exactTwins = matchNamedOfferReply(twins, "Chris Bell", "2");
+    expect(exactTwins.kind).toBe("ambiguous");
+  });
+
+  it("a plausible name is told apart from a reason, answer, and timeframe", () => {
+    expect(isPlausibleNamedOfferReply("Jane")).toBe(true);
+    expect(isPlausibleNamedOfferReply("Jane Smith")).toBe(true);
+    expect(isPlausibleNamedOfferReply("Mary Jane Watson")).toBe(true);
+    expect(isPlausibleNamedOfferReply("Zebra")).toBe(true);
+    expect(isPlausibleNamedOfferReply("out of town")).toBe(false);
+    expect(isPlausibleNamedOfferReply("busy")).toBe(false);
+    expect(isPlausibleNamedOfferReply("no")).toBe(false);
+    expect(isPlausibleNamedOfferReply("not yet")).toBe(false);
+    expect(isPlausibleNamedOfferReply("20 min")).toBe(false);
+    expect(isPlausibleNamedOfferReply("tonight")).toBe(false);
+    expect(isPlausibleNamedOfferReply("")).toBe(false);
+    expect(isPlausibleNamedOfferReply("one two three four")).toBe(false);
+    expect(isPlausibleNamedOfferReply("J Smith")).toBe(false);
+  });
+
+  it("reversed pass and spoke replies also require the full first name", () => {
+    const jamie = { runId: "run-jamie", leadLabel: "Jamie Lee" };
+    expect(resolveNameFirstOfferReply({ digit: "2", name: "Lee" }, [jamie])).toBeNull();
+    expect(resolveNameFirstOfferReply({ digit: "2", name: "Jamie" }, [jamie])).toMatchObject({
+      digit: "2",
+      matchedRunIds: ["run-jamie"]
+    });
+    expect(resolveNameFirstOfferReply({ digit: "1", name: "Lee" }, [jamie])).toMatchObject({
+      digit: "1"
+    });
+    const spokeJamie = { ...jamie, spokeCheck: true };
+    expect(
+      resolveNameFirstOfferReply({ digit: "1", name: "Lee" }, [spokeJamie])
+    ).toBeNull();
+    expect(resolveNameFirstOfferReply({ digit: "2", name: "No" }, pending)).toBeNull();
+    expect(resolveNameFirstOfferReply({ digit: "1", name: "Yes" }, pending)).toBeNull();
+  });
+
+  it("ambiguous and unmatched pass texts list leads and ask for 2, name", () => {
+    for (const kind of ["claim", "spoke_check", "mixed"] as const) {
+      const ambiguous = ambiguousPassText(["Jane Smith", "Jane Doe"], kind);
+      expect(ambiguous, kind).toContain("Jane Smith or Jane Doe");
+      expect(ambiguous, kind).toContain('"2, <name>"');
+      expect(ambiguous, kind).not.toContain('"1, <name>"');
+      expect(ambiguous, kind).not.toContain("yours");
+      const unmatched = unmatchedPassText("Zebra", ["Jane Example", "Bob Example"], kind);
+      expect(unmatched, kind).toContain("Jane Example or Bob Example");
+      expect(unmatched, kind).toContain('"2, <name>"');
+      expect(unmatched, kind).not.toContain('"1, <name>"');
+      expect(unmatched, kind).not.toContain("yours");
+      const one = unmatchedPassText("Zebra", ["Jane Example"], kind);
+      expect(one, kind).toContain('"2, Jane"');
+      expect(one, kind).not.toContain('"1,');
+    }
+    expect(ambiguousPassText(["Jane Smith", "Jane Doe"])).toContain("to pass");
+    expect(ambiguousPassText(["Jane Smith", "Jane Doe"], "spoke_check")).toContain("for no");
+    expect(unmatchedPassText("Zebra", [])).toContain("nothing else waiting");
+    expect(unmatchedPassText("Zebra", ["Jane Example"], "spoke_check")).toContain("for no");
+  });
+
+  it("the webhook asks again on an unmatched named pass and words it as a pass", () => {
+    const inbound = readFileSync(
+      join(__dirname, "..", "supabase/functions/telnyx-sms-inbound/index.ts"),
+      "utf8"
+    );
+    const digit2 = inbound.slice(
+      inbound.indexOf('if (claimTf.digit === "2") {'),
+      inbound.indexOf("const liveHandled")
+    );
+    expect(digit2).toContain("ambiguousPassText");
+    expect(digit2).not.toContain("ambiguousClaimText");
+    expect(digit2).toContain("isPlausibleNamedOfferReply");
+    expect(digit2).toContain("namedPassNoMatch = true");
+    expect(inbound).toContain("unmatchedPassText");
+    expect(inbound).toContain("matchNamedOfferReply");
+    // The pass fallback (newest offer) is skipped on an unmatched name.
+    expect(inbound).toContain("const passHandled = namedPassNoMatch");
   });
 });

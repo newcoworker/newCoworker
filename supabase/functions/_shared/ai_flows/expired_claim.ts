@@ -15,6 +15,7 @@ import {
   askBackLabels,
   leadLabelFromVars,
   leadPhoneFromVars,
+  isOfferAnswerText,
   matchOfferByLeadName,
   normalizeLeadName,
   type OfferCandidate
@@ -275,7 +276,9 @@ export function matchExpiredClaimReply(args: {
 }): ExpiredClaimResolution {
   if (args.digit !== "1") return { outcome: "none" };
   const typed = args.timeframe.trim();
-  if (!typed || looksLikeTimeframe(typed)) return { outcome: "none" };
+  if (!typed || looksLikeTimeframe(typed) || isOfferAnswerText(typed)) {
+    return { outcome: "none" };
+  }
   const matchedIds = args.matchedRunIds;
   const runs = matchedIds ? args.runs.filter((row) => matchedIds.includes(row.id)) : args.runs;
   const hits: ExpiredClaimHit[] = [];

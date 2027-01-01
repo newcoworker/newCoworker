@@ -25,6 +25,7 @@ import {
   askBackLabels,
   leadLabelFromVars,
   leadPhoneFromVars,
+  isOfferAnswerText,
   matchOfferByLeadName,
   normalizeLeadName,
   type OfferCandidate
@@ -569,7 +570,7 @@ export function matchLateClaimReply(args: {
     // cannot offer them, which must NOT. Reading the second as an ETA is how
     // "1,Sandy" claimed an unrelated lead and told the owner the teammate had
     // spoken to someone they had never heard of (Amy Laidlaw, Aug 2026).
-    if (!looksLikeTimeframe(typed)) {
+    if (!looksLikeTimeframe(typed) && !isOfferAnswerText(typed)) {
       // A lead the sender already holds is not on offer, so it never joins
       // the "here is what you can take" list.
       const claimable = eligible.filter((m) => m.kind !== "mine" && m.kind !== "owner_ack");

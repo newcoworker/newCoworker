@@ -11,6 +11,7 @@ import { bareApprovalDigit } from "./owner_approval_reply.ts";
 import {
   askBackLabels,
   collapseOfferCandidates,
+  isOfferAnswerText,
   normalizeLeadName,
   type OfferCandidate,
   type OfferNameMatch
@@ -170,13 +171,22 @@ export function resolveNameFirstOfferReply(
   parsed: { digit: string; name: string },
   candidates: readonly OfferCandidate[]
 ): { digit: string; timeframe: string; matchedRunIds: string[] } | null {
+  // An answer word ("No, 2", "Yes, 1") names nobody, however the pending
+  // leads are called.
+  if (isOfferAnswerText(parsed.name)) return null;
   const query = wholeNameWords(parsed.name);
   if (query.length === 0) return null;
   if (query.length === 1 && query[0].length === 1) return null;
   const hits = collapseOfferCandidates(candidates).filter((c) => {
     const label = wholeNameWords(c.leadLabel);
     if (label.length === 0) return false;
-    if (query.length === 1) return label.includes(query[0]);
+    if (query.length === 1) {
+      // A pass, and a spoke answer, resolve only on the full first name:
+      // a surname alone ("Lee, 2") must never reject a lead. An ordinary
+      // claim keeps whole-word matching on any name part.
+      const strict = parsed.digit === "2" || c.spokeCheck === true;
+      return strict ? label[0] === query[0] : label.includes(query[0]);
+    }
     return label.length === query.length && label.every((word, i) => word === query[i]);
   });
   if (hits.length === 0) return null;
@@ -328,4 +338,124 @@ export function looksLikeTimeframe(text: string): boolean {
   if (/\d/.test(t)) return true;
   const padded = ` ${t} `;
   return TIMEFRAME_WORDS.some((w) => padded.includes(` ${w} `));
+}
+
+/**
+ * Words that make comma'd text read as a pass REASON, not a lead's name.
+ * "2, out of town" and "2, busy" are reasons stamped on the newest
+ * offer; "2, Jane" is a name. The distinction decides whether an
+ * unmatched "2, <text>" asks again (a name nobody pending answers to)
+ * or passes with a reason, so it errs toward reason: a false reason
+ * only restores the older pass behavior for that one reply.
+ */
+const PASS_REASON_WORDS = new Set([
+  "out",
+  "town",
+  "busy",
+  "sick",
+  "driving",
+  "unavailable",
+  "vacation",
+  "holiday",
+  "sorry",
+  "cant",
+  "cannot",
+  "wont",
+  "family",
+  "emergency",
+  "working",
+  "meeting",
+  "appointment",
+  "traveling",
+  "travelling",
+  "away",
+  "overloaded",
+  "booked",
+  "conflict",
+  "schedule",
+  "far",
+  "distance",
+  "already",
+  "another",
+  "someone",
+  "else",
+  "please",
+  "thanks",
+  "thank",
+  "you",
+  "im",
+  "my",
+  "the",
+  "of",
+  "on",
+  "in",
+  "at",
+  "to",
+  "for",
+  "with",
+  "this",
+  "that",
+  "it",
+  "is",
+  "have",
+  "has",
+  "had",
+  "did",
+  "get",
+  "got",
+  "call",
+  "called",
+  "calling",
+  "answer",
+  "answered",
+  "respond",
+  "responded",
+  "reach",
+  "reached",
+  "contact",
+  "contacted",
+  "try",
+  "tried",
+  "trying",
+  "again",
+  "back",
+  "later",
+  "now",
+  "today",
+  "tomorrow",
+  "tonight",
+  "morning",
+  "afternoon",
+  "evening",
+  "week",
+  "weekend",
+  "day",
+  "days",
+  "hour",
+  "hours",
+  "minute",
+  "minutes",
+  "min",
+  "mins",
+  "soon",
+  "asap",
+  "time",
+  "wrong",
+  "number"
+]);
+
+/**
+ * Does the comma'd text read as a lead's NAME (one to three name-like
+ * words), as opposed to an answer word, a timeframe, or a pass reason?
+ * Only a plausible name may resolve against pending leads, and only a
+ * plausible name that matches nothing earns the ask-again text instead
+ * of falling through to the newest offer.
+ */
+export function isPlausibleNamedOfferReply(text: string): boolean {
+  if (isOfferAnswerText(text) || looksLikeTimeframe(text)) return false;
+  const tokens = normalizeLeadName(text).split(" ").filter(Boolean);
+  if (tokens.length === 0 || tokens.length > 3) return false;
+  return tokens.every(
+    (token) => token.length >= 2 && /^[a-z]+$/.test(token) && !PASS_REASON_WORDS.has(token)
+  );
 }

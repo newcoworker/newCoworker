@@ -88,6 +88,7 @@ import {
 import { buildCorrelationMessages } from "../_shared/ai_flows/correlation_window.ts";
 import { resolveFromMatchesRefValues } from "../_shared/ai_flows/contact_ref.ts";
 import {
+  isPlausibleNamedOfferReply,
   looksLikeTimeframe,
   normalizeOfferReply,
   parseClaimWithTimeframe,
@@ -97,15 +98,18 @@ import {
 } from "../_shared/ai_flows/claim_timeframe.ts";
 import {
   ambiguousClaimText,
+  ambiguousPassText,
   askBackLabels,
   bareDigitAmbiguityText,
   claimAckText,
   collapseOfferCandidates,
+  isOfferAnswerText,
   leadLabelFromVars,
   leadPhoneFromVars,
-  matchOfferByLeadName,
+  matchNamedOfferReply,
   offerReplyKind,
   unmatchedClaimText,
+  unmatchedPassText,
   type OfferCandidate,
   type OfferReplyKind
 } from "../_shared/ai_flows/offer_identity.ts";
@@ -5024,7 +5028,11 @@ serve(async (req: Request) => {
         let resolvedOffer: { run: LiveOfferRun; broadcast: boolean } | undefined;
         let ackLeadLabel: string | undefined;
         let ackKind: OfferReplyKind | undefined;
-        let effectiveTimeframe = claimTf.timeframe;
+        // An answer word ("1, yes") is not an ETA and names nobody: the
+        // digit answers the newest offer, exactly like a bare "1".
+        let effectiveTimeframe = isOfferAnswerText(claimTf.timeframe)
+          ? ""
+          : claimTf.timeframe;
         // A named pass ("2, Jane") resolves to exactly that lead, the same
         // lead picker as a named claim: on a spoke check it is a no for
         // Jane only, never a pass on whichever run was touched most
@@ -5037,6 +5045,9 @@ serve(async (req: Request) => {
         let namedNoMatch = false;
         let namedNoMatchLabels: string[] = [];
         let namedNoMatchKind: OfferReplyKind = "claim";
+        // True when the unmatched name arrived on a "2": the ask-again
+        // text is pass or spoke wording, never the claim text.
+        let namedPassNoMatch = false;
         if (claimTf.digit === "1") {
           const liveOffers = await findLiveOfferRunsFor(supabase, businessId, from);
           // Alerts join the name match too. The ask-back that produced this
@@ -5080,7 +5091,7 @@ serve(async (req: Request) => {
             // different lead ("Mary-Jane, 1" rematching onto "Mary Jane").
             const match = nameFirstMatchedRunIds
               ? resolvedNameFirstMatch(combined, nameFirstMatchedRunIds)
-              : matchOfferByLeadName(combined, claimTf.timeframe);
+              : matchNamedOfferReply(combined, claimTf.timeframe, "1");
             if (match.kind === "ambiguous") {
               return await consumeAmbiguousOfferReply({
                 supabase,
@@ -5141,9 +5152,13 @@ serve(async (req: Request) => {
             // A reversed reply whose matched candidate vanished between the
             // two fetches is a named no-match too, even when the name reads
             // as a timeframe word: never fall back to the newest offer.
+            // An answer word ("1, yes") names nobody, so it is never an
+            // unmatched name either.
             if (
               match.kind === "none" &&
-              (nameFirstMatchedRunIds !== null || !looksLikeTimeframe(claimTf.timeframe))
+              (nameFirstMatchedRunIds !== null ||
+                (!looksLikeTimeframe(claimTf.timeframe) &&
+                  !isOfferAnswerText(claimTf.timeframe)))
             ) {
               namedNoMatch = true;
               namedNoMatchLabels = askBackLabels(combined);
@@ -5175,14 +5190,19 @@ serve(async (req: Request) => {
         if (claimTf.digit === "2") {
           // Does the comma'd text name one of this teammate's live offers?
           // "2, Jane" is a no (spoke check) or a pass (claim offer) for
-          // Jane only. No match leaves everything exactly as it was: the
-          // text is a pass reason ("2, out of town") on the newest offer.
+          // Jane only, resolved on a full first-name or full-name match.
+          // A pass reason ("2, out of town") or an answer word ("2, no")
+          // names nobody and keeps the older behavior: pass the newest
+          // offer with the text as the reason. But a plausible name that
+          // matches no live offer asks again below, exactly like the
+          // named "1" path: falling through would reject the newest
+          // offer for a mistyped or stale name.
           // Alerts and bookings have nothing to pass, so only offers join.
           const liveOffers = await findLiveOfferRunsFor(supabase, businessId, from);
           const candidates = collapseOfferCandidates(liveOffers.map((o) => o.candidate));
           const match = nameFirstMatchedRunIds
             ? resolvedNameFirstMatch(candidates, nameFirstMatchedRunIds)
-            : matchOfferByLeadName(candidates, claimTf.timeframe);
+            : matchNamedOfferReply(candidates, claimTf.timeframe, "2");
           if (match.kind === "ambiguous") {
             return await consumeAmbiguousOfferReply({
               supabase,
@@ -5194,7 +5214,7 @@ serve(async (req: Request) => {
               telnyxApiKey,
               messagingProfileId,
               smsFromE164,
-              text: ambiguousClaimText(match.labels, offerReplyKind(candidates))
+              text: ambiguousPassText(match.labels, offerReplyKind(candidates))
             });
           }
           if (match.kind === "one") {
@@ -5204,6 +5224,16 @@ serve(async (req: Request) => {
               // The text was a name, not a reason.
               effectivePassReason = "";
             }
+          }
+          if (
+            match.kind === "none" &&
+            (nameFirstMatchedRunIds !== null ||
+              (candidates.length > 0 && isPlausibleNamedOfferReply(claimTf.timeframe)))
+          ) {
+            namedNoMatch = true;
+            namedPassNoMatch = true;
+            namedNoMatchLabels = askBackLabels(candidates);
+            namedNoMatchKind = offerReplyKind(candidates);
           }
         }
         // Skipped entirely on an unmatched name: tryAgentClaimWithTimeframe
@@ -5229,22 +5259,26 @@ serve(async (req: Request) => {
             });
         if (liveHandled) return liveHandled;
 
-        const passHandled = await tryAgentPassWithReason({
-          supabase,
-          businessId,
-          from,
-          ackTo: to,
-          eventId,
-          envelope,
-          telnyxApiKey,
-          messagingProfileId,
-          smsFromE164,
-          digit: claimTf.digit,
-          timeframe: claimTf.timeframe,
-          passReason: effectivePassReason,
-          ...(resolvedPassOffer ? { resolvedOffer: resolvedPassOffer } : {}),
-          matchedRunIds: nameFirstMatchedRunIds
-        });
+        // Skipped on an unmatched named pass for the same reason: the
+        // pass fallback is the newest offer, which the named form ruled out.
+        const passHandled = namedPassNoMatch
+          ? null
+          : await tryAgentPassWithReason({
+              supabase,
+              businessId,
+              from,
+              ackTo: to,
+              eventId,
+              envelope,
+              telnyxApiKey,
+              messagingProfileId,
+              smsFromE164,
+              digit: claimTf.digit,
+              timeframe: claimTf.timeframe,
+              passReason: effectivePassReason,
+              ...(resolvedPassOffer ? { resolvedOffer: resolvedPassOffer } : {}),
+              matchedRunIds: nameFirstMatchedRunIds
+            });
         if (passHandled) return passHandled;
 
         const lateHandled = await tryLateClaim({
@@ -5297,7 +5331,14 @@ serve(async (req: Request) => {
             telnyxApiKey,
             messagingProfileId,
             smsFromE164,
-            text: unmatchedClaimText(claimTf.timeframe, namedNoMatchLabels, undefined, namedNoMatchKind),
+            text: namedPassNoMatch
+              ? unmatchedPassText(claimTf.timeframe, namedNoMatchLabels, namedNoMatchKind)
+              : unmatchedClaimText(
+                  claimTf.timeframe,
+                  namedNoMatchLabels,
+                  undefined,
+                  namedNoMatchKind
+                ),
             decision: OFFER_REPLY_DECISION.claim_name_unmatched,
             keySuffix: "offer-reply-unmatched"
           });
