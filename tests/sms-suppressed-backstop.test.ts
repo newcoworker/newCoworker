@@ -155,6 +155,58 @@ describe("decideSuppressedSmsBackstop", () => {
     ).toEqual({ action: "handled", reason: "run_completed" });
   });
 
+  it("waits when a completed owner has a still-active sibling owner", () => {
+    // A done sibling must not claim the marker while another owning run
+    // may still reply, route, or fail: the active sibling keeps the
+    // usual run_active wait, and its timeout still alerts.
+    const donePlusActive = evidence({
+      runs: [
+        { status: "done", earliestClaimAt: null },
+        { status: "running", earliestClaimAt: null }
+      ]
+    });
+    expect(decideSuppressedSmsBackstop(candidate(), donePlusActive, NOW)).toEqual({
+      action: "wait",
+      reason: "run_active"
+    });
+    const old = candidate({
+      replyDecisionFinalAt: new Date(NOW - SMS_SUPPRESSED_BACKSTOP_MAX_WAIT_MS).toISOString()
+    });
+    expect(decideSuppressedSmsBackstop(old, donePlusActive, NOW)).toEqual({
+      action: "alert",
+      reason: "run_active_timeout"
+    });
+    // Inside grace the pair waits out grace like any active owner.
+    const fresh = candidate({
+      replyDecisionFinalAt: new Date(NOW - 60_000).toISOString()
+    });
+    expect(decideSuppressedSmsBackstop(fresh, donePlusActive, NOW)).toEqual({
+      action: "wait",
+      reason: "grace"
+    });
+  });
+
+  it("waits when a completed owner has a parked sibling owner", () => {
+    // Parked for a future resume past the max wait: the done sibling
+    // does not end the wait early.
+    const old = candidate({
+      replyDecisionFinalAt: new Date(NOW - SMS_SUPPRESSED_BACKSTOP_MAX_WAIT_MS).toISOString()
+    });
+    const donePlusParked = evidence({
+      runs: [
+        { status: "done", earliestClaimAt: null },
+        {
+          status: "queued",
+          earliestClaimAt: new Date(NOW + 2 * 60 * 60_000).toISOString()
+        }
+      ]
+    });
+    expect(decideSuppressedSmsBackstop(old, donePlusParked, NOW)).toEqual({
+      action: "wait",
+      reason: "run_active"
+    });
+  });
+
   it("waits out the grace window after the decision", () => {
     const fresh = candidate({
       replyDecisionFinalAt: new Date(NOW - SMS_SUPPRESSED_BACKSTOP_GRACE_MS + 1).toISOString()
