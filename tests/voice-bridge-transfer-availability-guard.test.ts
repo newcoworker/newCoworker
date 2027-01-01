@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 import {
   createTransferAvailabilityGuard,
   detectFalseOutBeforeTransfer,
+  falseOutSuppressedCue,
   FALSE_OUT_SUPPRESSED_CUE
 } from "../vps/voice-bridge/src/transfer-availability-guard";
 import { TRANSFER_AVAILABILITY_LINE } from "../vps/voice-bridge/src/call-integrity-lines";
@@ -102,6 +103,70 @@ describe("detectFalseOutBeforeTransfer", () => {
       detectFalseOutBeforeTransfer("If Amy is out, I'm connecting you with Amy.")
     ).toBeNull();
     expect(detectFalseOutBeforeTransfer("")).toBeNull();
+    for (const text of [
+      "Amy is in, connecting you with Amy.",
+      "Amy is here, connecting you with Amy.",
+      "Amy is available, connecting you with Amy.",
+      "Today is unavailable, connecting you with Amy.",
+      "Whether Amy is out, connecting you with Amy.",
+      "if Amy is out, connecting you now.",
+      "If Amy is out, connecting you now."
+    ]) {
+      expect(detectFalseOutBeforeTransfer(text), text).toBeNull();
+    }
+  });
+
+  it("round 2: pronoun and owner targets are not swallowed as names", () => {
+    for (const text of [
+      "Amy is out, connecting you with her.",
+      "Amy is out, connecting you with him.",
+      "Amy is out, connecting you with them.",
+      "Amy is out, connecting you with the owner.",
+      "Amy is out, connecting you to Her.",
+      "Amy is out, connecting you to The owner."
+    ]) {
+      expect(detectFalseOutBeforeTransfer(text), text).not.toBeNull();
+    }
+  });
+
+  it("round 2: pronoun target after another person or team is a reroute", () => {
+    for (const text of [
+      "Amy is out today, Gabby can help, connecting you with her.",
+      "Amy is out today, someone from the team can help, connecting you with her.",
+      "Amy is out today, connecting you with the team, then with her.",
+      "She is out today, Gabby can help, connecting you with her."
+    ]) {
+      expect(detectFalseOutBeforeTransfer(text), text).toBeNull();
+    }
+  });
+
+  it("round 2: connecting you now with a named person parses that target", () => {
+    expect(
+      detectFalseOutBeforeTransfer("Amy is out today, connecting you now with Gabby.")
+    ).toBeNull();
+    expect(
+      detectFalseOutBeforeTransfer("Amy is out today, connecting you now to Gabby.")
+    ).toBeNull();
+    expect(
+      detectFalseOutBeforeTransfer("Amy is out today, connecting you now with Amy.")
+    ).not.toBeNull();
+    expect(
+      detectFalseOutBeforeTransfer("Amy is out today, connecting you now with her.")
+    ).not.toBeNull();
+  });
+
+  it("round 2: plural they claims match", () => {
+    for (const text of [
+      "They are out right now, connecting you with them.",
+      "They aren't available, connecting you with them.",
+      "They are not available, connecting you with them.",
+      "They are not in, connecting you with them."
+    ]) {
+      expect(detectFalseOutBeforeTransfer(text), text).not.toBeNull();
+    }
+    expect(
+      detectFalseOutBeforeTransfer("They are not out, connecting you with them.")
+    ).toBeNull();
   });
 });
 
@@ -116,6 +181,19 @@ describe("createTransferAvailabilityGuard", () => {
     // Next turn: a repeat must report again so that turn is suppressed too.
     guard.endAssistantTurn();
     expect(guard.noteAssistantText("Amy is out, connecting you with Amy.")?.subject).toBe("Amy");
+  });
+
+  it("round 2: skips entirely while translator mode is active", () => {
+    const guard = createTransferAvailabilityGuard();
+    expect(
+      guard.noteAssistantText("Amy is out, connecting you with Amy.", {
+        translatorActive: true
+      })
+    ).toBeNull();
+    // Relayed text must not seed a later same-turn contradiction either.
+    expect(guard.noteAssistantText("Connecting you with Amy.")).toBeNull();
+    guard.endAssistantTurn();
+    expect(guard.noteAssistantText("Amy is out, connecting you with Amy.")).not.toBeNull();
   });
 
   it("does not carry a claim across turns into a later connecting line", () => {
@@ -147,6 +225,29 @@ describe("transfer availability prompt line", () => {
     expect(detectFalseOutBeforeTransfer(FALSE_OUT_SUPPRESSED_CUE)).toBeNull();
     expect(FALSE_OUT_SUPPRESSED_CUE.startsWith("[Coordinator")).toBe(true);
   });
+
+  it("round 2: cue orders transfer only when enabled and not already done", () => {
+    const enabled = falseOutSuppressedCue({
+      transferEnabled: true,
+      transferAlreadyDone: false
+    });
+    expect(enabled).toContain("call transfer_to_owner");
+    const alreadyDone = falseOutSuppressedCue({
+      transferEnabled: true,
+      transferAlreadyDone: true
+    });
+    expect(alreadyDone).not.toContain("call transfer_to_owner");
+    expect(alreadyDone).toContain("connecting the caller with them now");
+    const disabled = falseOutSuppressedCue({
+      transferEnabled: false,
+      transferAlreadyDone: false
+    });
+    expect(disabled).not.toContain("transfer_to_owner");
+    expect(disabled).not.toContain("connecting the caller");
+    for (const cue of [enabled, alreadyDone, disabled]) {
+      expect(detectFalseOutBeforeTransfer(cue)).toBeNull();
+    }
+  });
 });
 
 describe("bridge wiring", () => {
@@ -164,5 +265,8 @@ describe("bridge wiring", () => {
     expect(audioAt).toBeGreaterThan(-1);
     expect(checkAt).toBeLessThan(audioAt);
     expect(bridge).toContain("voice_bridge_false_out_suppressed");
+    expect(bridge).toContain("translatorActive");
+    expect(bridge).toContain("falseOutSuppressedCue({");
+    expect(bridge).toContain("transferAlreadyDone: transferAttemptCount > 0");
   });
 });

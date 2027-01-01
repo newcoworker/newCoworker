@@ -57,7 +57,7 @@ import {
 } from "./protocol-leak-firewall.js";
 import {
   createTransferAvailabilityGuard,
-  FALSE_OUT_SUPPRESSED_CUE,
+  falseOutSuppressedCue,
   type FalseOutViolation,
   type TransferAvailabilityGuard
 } from "./transfer-availability-guard.js";
@@ -1599,7 +1599,12 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
     if (!modelAudioMuted && falseOutCuesSent < GUARD_MAX_CUES) {
       falseOutCuesSent++;
       try {
-        session.sendRealtimeInput({ text: FALSE_OUT_SUPPRESSED_CUE });
+        session.sendRealtimeInput({
+          text: falseOutSuppressedCue({
+            transferEnabled: Boolean(opts.transfer && (!opts.intake || opts.intake.allowTransfer)),
+            transferAlreadyDone: transferAttemptCount > 0
+          })
+        });
       } catch (err) {
         console.error("gemini-bridge: false-out cue failed", err);
       }
@@ -2874,7 +2879,8 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
         // unplayed queue and suppresses the rest of the turn.
         if (transcriptFrame.assistantText) {
           const falseOut = transferAvailabilityGuard.noteAssistantText(
-            transcriptFrame.assistantText
+            transcriptFrame.assistantText,
+            { translatorActive }
           );
           if (falseOut) handleFalseOut(falseOut);
         }

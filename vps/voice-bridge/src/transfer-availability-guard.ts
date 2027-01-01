@@ -62,6 +62,34 @@ export const FALSE_OUT_SUPPRESSED_CUE =
   "Say only that you are connecting the caller with them now, then call transfer_to_owner " +
   "if you have not already.";
 
+/**
+ * Correction cue for the session state. Ordering transfer_to_owner is only
+ * valid when this session actually has that tool and no transfer has been
+ * attempted yet. If one is already under way, keep the connecting line and
+ * do not order a duplicate. If transfer is not enabled, use a neutral help
+ * line that claims neither availability nor a transfer.
+ */
+export function falseOutSuppressedCue(opts: {
+  transferEnabled: boolean;
+  transferAlreadyDone: boolean;
+}): string {
+  if (!opts.transferEnabled) {
+    return (
+      "[Coordinator, speak aloud] Do not say that person is out or unavailable: you have no " +
+      "availability or time-off record saying so. Say only that you can help the caller here, " +
+      "then continue helping them."
+    );
+  }
+  if (opts.transferAlreadyDone) {
+    return (
+      "[Coordinator, speak aloud] Do not say that person is out or unavailable: you have no " +
+      "availability or time-off record saying so. Say only that you are connecting the caller " +
+      "with them now."
+    );
+  }
+  return FALSE_OUT_SUPPRESSED_CUE;
+}
+
 // A claim subject: a capitalized name (one or two words), a pronoun, or
 // the owner. Sentence-initial words like "That" are capitalized too, so a
 // small stoplist below rejects the non-person subjects that can precede
@@ -69,10 +97,12 @@ export const FALSE_OUT_SUPPRESSED_CUE =
 // it were capitalized, which it is not; "It is unavailable" is excluded
 // because "it" is not a subject here).
 const NAME = "[A-Z][a-z]+(?:\\s+[A-Z][a-z]+)?";
+const CLAIM_PREDICATE =
+  `(out\\b(?!\\s+(?:there|front|back|side)\\b)|unavailable\\b|not available\\b|away\\b|` +
+  `not in\\b|in\\b|here\\b|not here\\b|available\\b|off today\\b|on vacation\\b|on leave\\b)`;
 const CLAIM_RE = new RegExp(
-  `\\b(${NAME}|[Ss]he|[Hh]e|[Tt]hey|[Tt]he owner)(?:'s|\\s+is|\\s+isn't|\\s+is not)\\s+` +
-    `(out\\b(?!\\s+(?:there|front|back|side)\\b)|unavailable\\b|not available\\b|away\\b|` +
-    `not in\\b|in\\b|here\\b|not here\\b|available\\b|off today\\b|on vacation\\b|on leave\\b)`,
+  `\\b(?:([Ss]he|[Hh]e|[Tt]he owner|${NAME})(?:'s|\\s+is|\\s+isn't|\\s+is not)|` +
+    `([Tt]hey)(?:\\s+are|\\s+aren't|\\s+are not))\\s+${CLAIM_PREDICATE}`,
   "g"
 );
 
@@ -92,7 +122,11 @@ const NON_PERSON_SUBJECTS = new Set([
   "anyone",
   "nobody",
   "today",
-  "tomorrow"
+  "tomorrow",
+  // Capitalized conditionals are captured as two-word names ("If Amy"),
+  // so the conditional check below never sees them; reject here instead.
+  "if",
+  "whether"
 ]);
 
 type Claim = { subject: string; named: boolean };
@@ -100,8 +134,8 @@ type Claim = { subject: string; named: boolean };
 function claimsIn(text: string): Claim[] {
   const claims: Claim[] = [];
   for (const match of text.matchAll(CLAIM_RE)) {
-    const subject = match[1]!;
-    const predicate = match[2]!;
+    const subject = (match[1] ?? match[2])!;
+    const predicate = match[3]!;
     const whole = match[0];
     // Negation flips both ways. "is in" / "is here" / "is available" is
     // presence, a claim only negated ("isn't in", "is not available",
@@ -109,7 +143,7 @@ function claimsIn(text: string): Claim[] {
     // "available" depending on which copula branch matched). The absence
     // predicates are claims only unnegated: "Amy is not out" and "she
     // isn't away" say the person is here.
-    const negated = /isn't|is not/.test(whole);
+    const negated = /isn't|is not|aren't|are not/.test(whole);
     if (predicate === "in" || predicate === "here" || predicate === "available") {
       if (!negated) continue;
     } else if (!predicate.startsWith("not ") && negated) {
@@ -128,13 +162,23 @@ function claimsIn(text: string): Claim[] {
 
 type Connect = { kind: "named" | "pronoun" | "generic" | "reroute"; target: string };
 
-const TARGET = `(${NAME}|the owner|her|him|them|someone(?:\\s+else)?|somebody|the team|another\\s+\\w+|the right person)`;
+// Target alternatives are ordered pronoun/reroute first, then the
+// case-sensitive NAME. The connect patterns deliberately do NOT use the i
+// flag: under i, NAME matched any one or two words, so "her" and "the
+// owner" were captured as named targets and the contradiction was missed.
+// Keywords carry explicit case variants instead, keeping names capitalized.
+const TARGET =
+  `([Tt]he owner|[Hh]er|[Hh]im|[Tt]hem|[Ss]omeone(?:\\s+else)?|[Ss]omebody|` +
+  `[Tt]he team|[Aa]nother\\s+\\w+|[Tt]he right person|${NAME})`;
 const CONNECT_RES: RegExp[] = [
-  new RegExp(`\\bconnect(?:ing)? you (?:with|to) ${TARGET}`, "gi"),
-  new RegExp(`\\bget ${TARGET} on the line`, "gi"),
-  new RegExp(`\\btransfer(?:ring)? you to ${TARGET}`, "gi"),
-  new RegExp(`\\bput(?:ting)? you through to ${TARGET}`, "gi"),
-  /\bconnect(?:ing)? you now\b/gi
+  new RegExp(`\\b[Cc]onnect(?:ing)? you now (?:with|to) ${TARGET}`, "g"),
+  new RegExp(`\\b[Cc]onnect(?:ing)? you (?:with|to) ${TARGET}`, "g"),
+  new RegExp(`\\b[Gg]et ${TARGET} on the line`, "g"),
+  new RegExp(`\\b[Tt]ransfer(?:ring)? you to ${TARGET}`, "g"),
+  new RegExp(`\\b[Pp]ut(?:ting)? you through to ${TARGET}`, "g"),
+  // Generic only when no target follows: "connecting you now with Gabby"
+  // is a named reroute handled above, never a generic same-person line.
+  /\b[Cc]onnect(?:ing)? you now\b(?!\s+(?:with|to)\b)/g
 ];
 
 function connectsIn(text: string): Connect[] {
@@ -169,6 +213,52 @@ function connectsIn(text: string): Connect[] {
   return connects;
 }
 
+const NAME_RE = new RegExp(`\\b${NAME}\\b`, "g");
+const NON_NAME_WORDS = new Set([
+  ...NON_PERSON_SUBJECTS,
+  "connecting",
+  "connect",
+  "transferring",
+  "transfer",
+  "putting",
+  "get",
+  "let",
+  "one",
+  "moment",
+  "thanks",
+  "thank",
+  "sure",
+  "absolutely",
+  "happy",
+  "right",
+  "she",
+  "he",
+  "they",
+  "her",
+  "him",
+  "them",
+  "the"
+]);
+
+/**
+ * Another person or the team was named in this turn, so a pronoun target
+ * can be a real reroute to them ("Amy is out, Gabby can help, connecting
+ * you with her"). Capitalized name-shaped words other than the claim
+ * subject count, as do explicit team words. When in doubt this returns
+ * true and the guard stays silent: a miss beats clearing live audio.
+ */
+function otherPersonOrTeamNamed(text: string, claimFirst: string): boolean {
+  if (/\b(?:team|teammate|someone else|somebody else|another\s+(?:agent|person|teammate|member))\b/i.test(text)) {
+    return true;
+  }
+  for (const match of text.matchAll(NAME_RE)) {
+    const first = match[0].split(/\s+/)[0]!.toLowerCase();
+    if (first === claimFirst || NON_NAME_WORDS.has(first)) continue;
+    return true;
+  }
+  return false;
+}
+
 /**
  * The invented-out contradiction in one assistant turn, or null. See the
  * module header for what is preserved and why.
@@ -185,9 +275,10 @@ export function detectFalseOutBeforeTransfer(
       if (connect.kind === "reroute") continue;
       if (connect.kind === "generic") return { subject: claim.subject };
       if (connect.kind === "pronoun") {
-        // "Amy is out, connecting you with her" contradicts itself. A
-        // pronoun claim with a pronoun target does too ("she is out,
-        // connecting you with her").
+        // "Amy is out, connecting you with her" contradicts itself, but
+        // only when nobody else was named: with another person or the
+        // team in the turn, "her" can be a real reroute, so stay silent.
+        if (otherPersonOrTeamNamed(text, claimFirst)) continue;
         return { subject: claim.subject };
       }
       // Named target: only the same person contradicts. A pronoun or
@@ -202,8 +293,16 @@ export function detectFalseOutBeforeTransfer(
 }
 
 export type TransferAvailabilityGuard = {
-  /** Feed one assistant transcription fragment. Violation once per turn. */
-  noteAssistantText: (chunk: string) => FalseOutViolation | null;
+  /**
+   * Feed one assistant transcription fragment. Violation once per turn.
+   * While translator mode is active the guard is skipped entirely: the
+   * model is relaying other people's words, and relayed text must not
+   * seed a later contradiction in the same turn either.
+   */
+  noteAssistantText: (
+    chunk: string,
+    opts?: { translatorActive?: boolean }
+  ) => FalseOutViolation | null;
   /** Reset the turn buffer and the once-per-turn latch. */
   endAssistantTurn: () => void;
 };
@@ -212,7 +311,11 @@ export function createTransferAvailabilityGuard(): TransferAvailabilityGuard {
   let turnText = "";
   let firedThisTurn = false;
   return {
-    noteAssistantText(chunk: string): FalseOutViolation | null {
+    noteAssistantText(chunk: string, opts?: { translatorActive?: boolean }): FalseOutViolation | null {
+      if (opts?.translatorActive) {
+        turnText = "";
+        return null;
+      }
       turnText = (turnText + chunk).slice(-TRANSFER_AVAILABILITY_TURN_TAIL_CHARS);
       if (firedThisTurn) return null;
       const hit = detectFalseOutBeforeTransfer(turnText);
