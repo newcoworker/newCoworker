@@ -53,6 +53,14 @@ export type CustomerReplyAlertInput = {
   /** Service-role key or NOTIFICATIONS_WEBHOOK_TOKEN. */
   bearer: string;
   fetchFn?: typeof fetch;
+  /**
+   * Business-wide notify-only SMS mode: the owner page is the whole
+   * point of the mode, so it does not depend on the opt-in toggle, and
+   * a forward_owner contact still pages because notify-only creates no
+   * relay prompt. Per-job dedupe and per-contact coalescing still
+   * apply, so the owner is paged once.
+   */
+  forceNotifyOnly?: boolean;
 };
 
 export type CustomerReplyAlertResult =
@@ -74,17 +82,21 @@ export async function sendCustomerReplyAlert(
   try {
     // Opt-in gate, FAILS CLOSED. Default-false column; a read error or a
     // business that never opened the notifications page means no alert.
-    const { data: prefs, error: prefsErr } = await supabase
-      .from("notification_preferences")
-      .select("customer_reply_alerts")
-      .eq("business_id", input.businessId)
-      .maybeSingle();
-    if (prefsErr) {
-      console.error("customer_reply_alert: prefs read", prefsErr);
-      return "opted_out";
-    }
-    if ((prefs as { customer_reply_alerts?: boolean } | null)?.customer_reply_alerts !== true) {
-      return "opted_out";
+    // Notify-only businesses skip this gate entirely: paging the owner
+    // is the mode, not a second opt-in.
+    if (!input.forceNotifyOnly) {
+      const { data: prefs, error: prefsErr } = await supabase
+        .from("notification_preferences")
+        .select("customer_reply_alerts")
+        .eq("business_id", input.businessId)
+        .maybeSingle();
+      if (prefsErr) {
+        console.error("customer_reply_alert: prefs read", prefsErr);
+        return "opted_out";
+      }
+      if ((prefs as { customer_reply_alerts?: boolean } | null)?.customer_reply_alerts !== true) {
+        return "opted_out";
+      }
     }
 
     // Contact label + forward_owner gate, alias-aware (a merged number
@@ -103,7 +115,9 @@ export async function sendCustomerReplyAlert(
       display_name?: string | null;
       sms_reply_mode?: string | null;
     } | null;
-    if (contact?.sms_reply_mode === "forward_owner") return "forward_owner";
+    if (contact?.sms_reply_mode === "forward_owner" && !input.forceNotifyOnly) {
+      return "forward_owner";
+    }
     const label = contact?.display_name?.trim() || input.contactE164;
 
     // Per-JOB dedupe: a DELIVERED page for this exact inbound means a retry
