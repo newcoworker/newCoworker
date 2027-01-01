@@ -649,3 +649,32 @@ describe("matchExpiredClaimReply, reversed matchedRunIds constraint", () => {
     expect(r.outcome).toBe("closed");
   });
 });
+
+describe("round 4 Bugbot: expired matcher keeps strict spoke matching", () => {
+  function spokeRun() {
+    return run({
+      id: "run-jane-spoke",
+      routing: warm({ spoke_check: true }),
+      vars: { lead_name: "Jane Smith", lead_phone: "+15551230001" }
+    });
+  }
+
+  it("a prefix or surname does not resolve an expired spoke check", () => {
+    expect(match([spokeRun()], "Jan").outcome).toBe("none");
+    expect(match([spokeRun()], "Smith").outcome).toBe("none");
+  });
+
+  it("the full first name still resolves an expired spoke check", () => {
+    expect(match([spokeRun()], "Jane").outcome).toBe("warm");
+    expect(match([spokeRun()], "Jane Smith").outcome).toBe("warm");
+  });
+
+  it("an ordinary expired claim keeps partial name matching", () => {
+    const daniel = run({
+      id: "run-daniel",
+      routing: warm(),
+      vars: { lead_name: "Daniel Villanueva", lead_phone: "+15551230002" }
+    });
+    expect(match([daniel], "Dan").outcome).toBe("warm");
+  });
+});

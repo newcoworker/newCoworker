@@ -12,6 +12,7 @@ import {
   askBackLabels,
   collapseOfferCandidates,
   isOfferAnswerText,
+  matchNamedOfferReply,
   normalizeLeadName,
   type OfferCandidate,
   type OfferNameMatch
@@ -349,6 +350,12 @@ export function looksLikeTimeframe(text: string): boolean {
  * only restores the older pass behavior for that one reply.
  */
 const PASS_REASON_WORDS = new Set([
+  "not",
+  "interested",
+  "available",
+  "tied",
+  "up",
+  "swamped",
   "out",
   "town",
   "busy",
@@ -445,17 +452,31 @@ const PASS_REASON_WORDS = new Set([
 ]);
 
 /**
- * Does the comma'd text read as a lead's NAME (one to three name-like
- * words), as opposed to an answer word, a timeframe, or a pass reason?
- * Only a plausible name may resolve against pending leads, and only a
- * plausible name that matches nothing earns the ask-again text instead
- * of falling through to the newest offer.
+ * Does the comma'd text on a "2" read as a lead's NAME, as opposed to an
+ * answer word, a timeframe, or a pass reason? Only a name that matches
+ * nothing earns the ask-again text instead of passing the newest offer
+ * with the text as the reason.
+ *
+ * The test is inverted from the first version (Bugbot, PR #2599 round
+ * 4): a blacklist of reason words treated every other short phrase as
+ * a name, so "2, not interested", "2, not available", "2, tied up" and
+ * "2, swamped" were swallowed as unmatched names and the pass was never
+ * recorded. Now the text is a name only when it matches a pending lead
+ * by full first name or full name (the strict pass rule), or when it is
+ * a single capitalized word in the original text that is not a known
+ * reason ("2, Zebra" asks again, "2, zebra" and "2, not interested"
+ * pass the newest offer with that reason).
  */
-export function isPlausibleNamedOfferReply(text: string): boolean {
+export function isPlausibleNamedOfferReply(
+  text: string,
+  candidates: readonly OfferCandidate[] = []
+): boolean {
   if (isOfferAnswerText(text) || looksLikeTimeframe(text)) return false;
-  const tokens = normalizeLeadName(text).split(" ").filter(Boolean);
-  if (tokens.length === 0 || tokens.length > 3) return false;
-  return tokens.every(
-    (token) => token.length >= 2 && /^[a-z]+$/.test(token) && !PASS_REASON_WORDS.has(token)
+  if (matchNamedOfferReply(candidates, text, "2").kind !== "none") return true;
+  const word = text.trim();
+  if (!/^\p{Lu}[\p{L}\p{M}'\u2019.-]*$/u.test(word)) return false;
+  const tokens = normalizeLeadName(word).split(" ").filter(Boolean);
+  return (
+    tokens.join("").length >= 2 && tokens.every((token) => !PASS_REASON_WORDS.has(token))
   );
 }

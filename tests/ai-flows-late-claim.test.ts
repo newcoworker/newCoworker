@@ -1919,3 +1919,71 @@ describe("matchLateClaimReply, reversed matchedRunIds constraint", () => {
     expect(r.outcome).not.toBe("match");
   });
 });
+
+describe("round 4 Bugbot: late matcher keeps strict spoke matching", () => {
+  function liveSpoke() {
+    return row({
+      id: "run-jane-spoke",
+      routing: { offered: JASON, step_index: 5, spoke_check: true },
+      vars: { lead_name: "Jane Smith", lead_phone: "+15551230001" }
+    });
+  }
+  function lapsedSpoke() {
+    return row({
+      id: "run-jane-lapsed-spoke",
+      status: "done",
+      routing: {
+        tried: [JASON],
+        offered_log: [JASON],
+        step_index: 5,
+        spoke_check: true
+      },
+      vars: { lead_name: "Jane Smith", lead_phone: "+15551230001" }
+    });
+  }
+
+  it("a prefix or surname rejected live does not claim via the late path", () => {
+    for (const typed of ["Jan", "Smith"]) {
+      const live = resolve([liveSpoke()], { timeframe: typed });
+      expect(live.outcome, typed).not.toBe("match");
+      const lapsed = resolve([lapsedSpoke()], { timeframe: typed });
+      expect(lapsed.outcome, typed).not.toBe("match");
+    }
+  });
+
+  it("the full first name still resolves a spoke check late", () => {
+    const r = resolve([lapsedSpoke()], { timeframe: "Jane" });
+    expect(r.outcome).toBe("match");
+    if (r.outcome !== "match") return;
+    expect(r.match.row.id).toBe("run-jane-lapsed-spoke");
+  });
+
+  it("an ordinary lapsed claim keeps partial name matching", () => {
+    const daniel = lapsed({ name: "Daniel Villanueva", phone: "+15551230002" });
+    const r = resolve([daniel], { timeframe: "Dan" });
+    expect(r.outcome).toBe("match");
+  });
+
+  it("liveNamedNoMatch declines instead of consuming or ranking", () => {
+    const r = matchLateClaimReply({
+      candidates: [liveSpoke()],
+      from: JASON,
+      digit: "1",
+      timeframe: "Jan",
+      nowMs: NOW,
+      windowMs: DAY_MS,
+      liveNamedNoMatch: true
+    });
+    expect(r.outcome).toBe("none");
+    const pass = matchLateClaimReply({
+      candidates: [liveSpoke()],
+      from: JASON,
+      digit: "2",
+      timeframe: "Zebra",
+      nowMs: NOW,
+      windowMs: DAY_MS,
+      liveNamedNoMatch: true
+    });
+    expect(pass.outcome).toBe("none");
+  });
+});

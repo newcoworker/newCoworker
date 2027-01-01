@@ -16,7 +16,7 @@ import {
   leadLabelFromVars,
   leadPhoneFromVars,
   isOfferAnswerText,
-  matchOfferByLeadName,
+  matchNamedOfferReply,
   normalizeLeadName,
   type OfferCandidate
 } from "./offer_identity.ts";
@@ -51,6 +51,13 @@ export type ExpiredClaimHit = {
   /** True when CALL can rewind this run onto the warm-call step. */
   warmRestart: boolean;
   stepIndex: number;
+  /**
+   * The parked step asked "did you speak". Name matching for it keeps
+   * the strict full first-name or full-name rule, so a prefix or
+   * surname the live strict matcher rejected cannot resolve the same
+   * lead here (Bugbot, PR #2599 round 4).
+   */
+  spokeCheck: boolean;
 };
 
 export type ExpiredClaimResolution =
@@ -181,7 +188,8 @@ function candidateOf(
     phone: leadPhoneFromVars(varsOf(context)).replace(/\D/g, ""),
     expiredAtMs,
     warmRestart: routing.warm_call === true && stepIndex >= 0,
-    stepIndex
+    stepIndex,
+    spokeCheck: routing.spoke_check === true
   };
 }
 
@@ -228,7 +236,12 @@ function storedNameIsPrefix(label: string, query: string): boolean {
 }
 
 function toOffer(hit: ExpiredClaimHit): OfferCandidate {
-  return { runId: hit.run.id, leadLabel: hit.label, leadPhone: hit.phone };
+  return {
+    runId: hit.run.id,
+    leadLabel: hit.label,
+    leadPhone: hit.phone,
+    spokeCheck: hit.spokeCheck
+  };
 }
 
 function pickNamed(
@@ -238,9 +251,10 @@ function pickNamed(
   | { kind: "one"; hit: ExpiredClaimHit }
   | { kind: "ambiguous"; labels: string[] }
   | { kind: "none" } {
-  const named = matchOfferByLeadName(
+  const named = matchNamedOfferReply(
     list.map((hit, index) => ({ ...toOffer(hit), runId: String(index) })),
-    typed
+    typed,
+    "1"
   );
   if (named.kind === "ambiguous") return { kind: "ambiguous", labels: named.labels };
   if (named.kind === "one") {

@@ -1835,6 +1835,14 @@ type LateClaimArgs = {
    * claim a different lead if the matched run vanished between reads).
    */
   matchedRunIds?: string[] | null;
+  /**
+   * The live strict matcher already judged this named reply against the
+   * sender's live offers and it matched none. The late matcher may
+   * still resolve a different lapsed lead by name (strictly, for spoke
+   * checks), but must decline otherwise so the comma branch's
+   * ask-again text, in pass or spoke wording, owns the reply.
+   */
+  liveNamedNoMatch?: boolean;
 };
 
 /**
@@ -1968,7 +1976,8 @@ async function tryLateClaim(args: LateClaimArgs): Promise<Response | null> {
     timeframe: claimTimeframe,
     nowMs: Date.now(),
     windowMs: LATE_CLAIM_WINDOW_MS,
-    matchedRunIds: args.matchedRunIds
+    matchedRunIds: args.matchedRunIds,
+    liveNamedNoMatch: args.liveNamedNoMatch
   });
   // The typed name fits two of the sender's lapsed leads. Ask rather than
   // guess, exactly as the live path does: handing the wrong lead to the wrong
@@ -5228,7 +5237,8 @@ serve(async (req: Request) => {
           if (
             match.kind === "none" &&
             (nameFirstMatchedRunIds !== null ||
-              (candidates.length > 0 && isPlausibleNamedOfferReply(claimTf.timeframe)))
+              (candidates.length > 0 &&
+                isPlausibleNamedOfferReply(claimTf.timeframe, candidates)))
           ) {
             namedNoMatch = true;
             namedPassNoMatch = true;
@@ -5293,7 +5303,8 @@ serve(async (req: Request) => {
           smsFromE164,
           digit: claimTf.digit,
           timeframe: claimTf.timeframe,
-          matchedRunIds: nameFirstMatchedRunIds
+          matchedRunIds: nameFirstMatchedRunIds,
+          liveNamedNoMatch: namedNoMatch
         });
         if (lateHandled) return lateHandled;
 

@@ -288,6 +288,40 @@ export function matchOfferByLeadName(
  * every looser hit, exactly as in matchOfferByLeadName. Answer words
  * never match at all (see isOfferAnswerText).
  */
+/**
+ * Name words with internal punctuation kept as part of the word, folded
+ * for case and accents: "Mary-Jane Smith" is ["mary-jane", "smith"] and
+ * "O'Brien Smith" is ["o'brien", "smith"]. Flattening punctuation to
+ * spaces first (normalizeLeadName) split those first names in two, so
+ * the strict first-name comparison could never equal what the teammate
+ * typed, including the short name the ask-back told them to reply with
+ * (Bugbot, PR #2599 round 4). Edge punctuation is trimmed ("Smith,").
+ */
+function punctuatedNameWords(value: string): string[] {
+  return value
+    .trim()
+    .split(/\s+/)
+    .map((piece) =>
+      piece
+        .replace(/^[^\p{L}\p{M}\p{N}]+|[^\p{L}\p{M}\p{N}]+$/gu, "")
+        .normalize("NFD")
+        .replace(/[\u0300-\u036f]/g, "")
+        .toLowerCase()
+        .replace(/\u2019/g, "'")
+    )
+    .filter((word) => word.length > 0);
+}
+
+/**
+ * One strict name word against another. Equal as typed, or equal with
+ * the internal punctuation dropped, so "Maryjane" and "OBrien" typed on
+ * a phone keyboard still count as the full first name. A prefix
+ * fragment ("Mary", "Brien") equals neither form.
+ */
+function strictNameWordEqual(a: string, b: string): boolean {
+  return a === b || a.replace(/['-]/g, "") === b.replace(/['-]/g, "");
+}
+
 export function matchNamedOfferReply(
   candidates: readonly OfferCandidate[],
   query: string,
@@ -295,11 +329,20 @@ export function matchNamedOfferReply(
 ): OfferNameMatch {
   const q = normalizeLeadName(query);
   if (!q || isOfferAnswerText(query)) return { kind: "none" };
+  const queryWords = punctuatedNameWords(query);
   const scored = candidates
-    .map((c) => ({ c, n: normalizeLeadName(c.leadLabel) }))
+    .map((c) => ({
+      c,
+      n: normalizeLeadName(c.leadLabel),
+      words: punctuatedNameWords(c.leadLabel)
+    }))
     .filter((x) => x.n.length > 0);
   if (scored.length === 0) return { kind: "none" };
-  const exact = scored.filter((x) => x.n === q);
+  const exact = scored.filter(
+    (x) =>
+      x.words.length === queryWords.length &&
+      x.words.every((word, i) => strictNameWordEqual(word, queryWords[i]))
+  );
   if (exact.length === 1) {
     return { kind: "one", runId: exact[0].c.runId, label: exact[0].c.leadLabel };
   }
@@ -308,7 +351,9 @@ export function matchNamedOfferReply(
   }
   const hits = scored.filter((x) => {
     const strict = digit === "2" || x.c.spokeCheck === true;
-    if (strict) return x.n.split(" ")[0] === q;
+    if (strict) {
+      return queryWords.length === 1 && strictNameWordEqual(x.words[0], queryWords[0]);
+    }
     return x.n.includes(q) || x.n.split(" ").some((token) => token.startsWith(q));
   });
   if (hits.length === 1) {
