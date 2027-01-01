@@ -268,19 +268,21 @@ function isLiveClaimOffer(run: AssignmentRun): boolean {
  * conversation, or unrouted run for the same phone must not replace
  * the parked lead run's template, vars, or screenshots. With no routed
  * run, a run parked before route_to_team (it carries the flow's route
- * step) wins over the plain newest run.
+ * step) wins over the plain newest run. Cadence runs are excluded from
+ * every tier, so a cadence run never supplies the details.
  */
 export function selectAssignmentDetailsRun(
   runs: AssignmentRun[]
 ): AssignmentRun | null {
-  const routed = runs.filter(
-    (run) => routingOfContext(run.context) !== null && !isCadenceRun(run)
+  const eligible = runs.filter((run) => !isCadenceRun(run));
+  const routed = eligible.filter(
+    (run) => routingOfContext(run.context) !== null
   );
   return (
     routed.find((run) => isLiveClaimOffer(run)) ??
     routed[0] ??
-    runs.find((run) => run.routeStep !== null) ??
-    runs[0] ??
+    eligible.find((run) => run.routeStep !== null) ??
+    eligible[0] ??
     null
   );
 }
@@ -335,8 +337,11 @@ function claimRouting(
  * matched no row re-reads the run once. A fresh row that already
  * settled for the assignee (or lost its offer) counts as stamped; a
  * fresh foreign claim stops older stamps; a fresh row still needing
- * the write gets exactly one retry under its new revision. A cancel
- * that still has not landed reports the offer as still live.
+ * the write gets exactly one retry under its new revision. A stamp
+ * retry whose fresh row is now a live offer upgrades to a cancel, so
+ * the retry never stamps claimed_by onto a live offer and leaves it
+ * running. A cancel that still has not landed reports the offer as
+ * still live.
  */
 async function writeRunWithReread(args: {
   run: AssignmentRun;
@@ -347,13 +352,13 @@ async function writeRunWithReread(args: {
   io: AssignmentBookkeepingIo;
 }): Promise<RunWriteOutcome> {
   const { member, nowMs, io, cancelOffer } = args;
-  const write = (run: AssignmentRun, routing: OfferRouting) =>
+  const write = (run: AssignmentRun, routing: OfferRouting, cancel: boolean) =>
     io.writeRun({
       run,
-      routing: claimRouting(routing, member, nowMs, cancelOffer),
-      cancelOffer
+      routing: claimRouting(routing, member, nowMs, cancel),
+      cancelOffer: cancel
     });
-  if (await write(args.run, args.routing)) {
+  if (await write(args.run, args.routing, cancelOffer)) {
     return { stamped: true, foreignClaim: false, stillLive: false };
   }
   const fresh = await io.rereadRun(args.run.id);
@@ -364,16 +369,20 @@ async function writeRunWithReread(args: {
   const foreignClaim = Boolean(
     freshRouting?.claimed_by && freshRouting.claimed_by !== member.phone_e164
   );
-  if (cancelOffer && !isLiveClaimOffer(fresh)) {
+  const freshLive = isLiveClaimOffer(fresh);
+  // A stamp that lost its race to a row that is now a live offer must
+  // cancel that offer on the retry, never stamp it and leave it live.
+  const retryCancel = cancelOffer || freshLive;
+  if (cancelOffer && !freshLive) {
     // The offer is gone. Settled for the assignee counts as stamped; a
     // foreign settlement does not, and blocks older stamps.
     return { stamped: !foreignClaim, foreignClaim, stillLive: false };
   }
-  if (!cancelOffer && foreignClaim) {
+  if (!retryCancel && foreignClaim) {
     return { stamped: false, foreignClaim: true, stillLive: false };
   }
   if (
-    !cancelOffer &&
+    !retryCancel &&
     freshRouting?.claimed_by === member.phone_e164 &&
     typeof freshRouting.claimed_at_ms === "number"
   ) {
@@ -382,11 +391,11 @@ async function writeRunWithReread(args: {
   if (!freshRouting) {
     return { stamped: false, foreignClaim: false, stillLive: false };
   }
-  const retried = await write(fresh, freshRouting);
+  const retried = await write(fresh, freshRouting, retryCancel);
   return {
     stamped: retried,
     foreignClaim,
-    stillLive: cancelOffer && !retried
+    stillLive: retryCancel && !retried
   };
 }
 
@@ -452,6 +461,9 @@ export async function applyAssignmentRunBookkeeping(args: {
     });
     if (outcome.stamped) stampedRoutedRun = true;
     if (outcome.foreignClaim) foreignClaimStop = true;
+    // A stamp retry that found a live offer and could not cancel it
+    // reports the offer as still live, same as a failed cancel.
+    if (outcome.stillLive) liveOfferStillLive = true;
   }
   return { liveOfferStillLive, stampedRoutedRun };
 }
@@ -663,9 +675,14 @@ export async function handleOwnerAssignment(
   // still gets its live offer cancelled, its stamp finished, and its
   // unowned alerts retired; only the duplicate details text is skipped.
   let runs: AssignmentRun[] = [];
+  let runsLookupFailed = false;
   try {
     runs = await deps.leadRuns(contact);
   } catch (err) {
+    // The assignment landed, but without the run list a live claim
+    // offer may be hiding unchecked. The sender note below says so
+    // instead of giving a clean confirmation.
+    runsLookupFailed = true;
     console.error("owner assignment runs", err);
   }
   let bookkeeping: AssignmentBookkeepingResult | null = null;
@@ -681,7 +698,9 @@ export async function handleOwnerAssignment(
   }
   const liveOfferNote = bookkeeping?.liveOfferStillLive
     ? " The earlier claim offer for this lead is still live and could not be cancelled just now, so another teammate may still claim it. Text the assignment again in a moment to retry."
-    : "";
+    : runsLookupFailed
+      ? " The earlier claim offer for this lead could not be checked just now, so another teammate may still claim it. Text the assignment again in a moment to retry."
+      : "";
 
   if (alreadyAssigned) {
     return {

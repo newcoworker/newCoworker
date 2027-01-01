@@ -940,6 +940,29 @@ describe("selectAssignmentDetailsRun", () => {
     );
   });
 
+  it("never supplies details from a cadence run in any fallback", () => {
+    const cadenceContext = {
+      vars: { lead_name: "Cadence Lead", lead_phone: FRED_PHONE },
+      trigger: { channel: "tag_changed", tag: "Needs Follow Up" }
+    };
+    const cadenceParked = routedRun("run-cadence-parked", "queued", null, {
+      context: cadenceContext,
+      routeStep: { offerTemplate: "cadence template" }
+    });
+    const cadencePlain = routedRun("run-cadence-plain", "done", null, {
+      context: cadenceContext
+    });
+    const plain = routedRun("run-plain", "done", null);
+    expect(selectAssignmentDetailsRun([cadenceParked, plain])?.id).toBe(
+      "run-plain"
+    );
+    expect(selectAssignmentDetailsRun([cadencePlain, plain])?.id).toBe(
+      "run-plain"
+    );
+    expect(selectAssignmentDetailsRun([cadenceParked])).toBeNull();
+    expect(selectAssignmentDetailsRun([cadencePlain])).toBeNull();
+  });
+
   it("texts the assignee the routed run details and screenshots", async () => {
     const newer = routedRun("run-newer", "queued", null, {
       context: {
@@ -1204,6 +1227,47 @@ describe("applyAssignmentRunBookkeeping", () => {
     expect(routingGone.writes).toHaveLength(1);
   });
 
+  it("cancels a live offer that appears on the stamp retry fresh row", async () => {
+    const run = routedRun("run-1", "done", {});
+    const freshLive = routedRun(
+      "run-1",
+      "awaiting_agent",
+      { offered: GABBY_PHONE, offer_deadline_ms: NOW + 1000 },
+      { revision: 2 }
+    );
+    const landed = makeIo([false, true], freshLive);
+    await expect(runBookkeeping([run], landed.io)).resolves.toEqual({
+      liveOfferStillLive: false,
+      stampedRoutedRun: true
+    });
+    expect(landed.writes.map((w) => w.cancelOffer)).toEqual([false, true]);
+    expect(landed.writes[1].routing.offered).toBeUndefined();
+    expect(landed.writes[1].routing.offer_deadline_ms).toBeUndefined();
+
+    const older = routedRun("run-older", "done", {});
+    const failed = makeIo([false, false, true], freshLive);
+    await expect(runBookkeeping([run, older], failed.io)).resolves.toEqual({
+      liveOfferStillLive: true,
+      stampedRoutedRun: true
+    });
+    expect(failed.writes.map((w) => [w.run.id, w.cancelOffer])).toEqual([
+      ["run-1", false],
+      ["run-1", true],
+      ["run-older", false]
+    ]);
+
+    const foreignLive = routedRun("run-1", "awaiting_agent", {
+      offered: GABBY_PHONE,
+      claimed_by: GABBY_PHONE
+    });
+    const foreign = makeIo([false, true], foreignLive);
+    await expect(runBookkeeping([run], foreign.io)).resolves.toEqual({
+      liveOfferStillLive: false,
+      stampedRoutedRun: true
+    });
+    expect(foreign.writes.map((w) => w.cancelOffer)).toEqual([false, true]);
+  });
+
   it("is idempotent for an assignee claim and skips unrouted and cadence offers", async () => {
     const claimed = routedRun("run-claimed", "done", {
       claimed_by: DAVE_PHONE,
@@ -1316,6 +1380,44 @@ describe("handleOwnerAssignment round 3 outcomes", () => {
     if (outcome.handled) expect(outcome.replyText).toContain("still live");
     expect(deps.applyBookkeeping).toHaveBeenCalled();
     expect(deps.sendDetails).not.toHaveBeenCalled();
+  });
+
+  it("warns instead of a clean confirmation when leadRuns throws", async () => {
+    const { deps } = makeDeps({
+      leadRuns: vi.fn(async () => {
+        throw new Error("lead runs read: db down");
+      })
+    });
+    const outcome = await handleOwnerAssignment(ownerArgs, deps);
+    expect(outcome).toMatchObject({ handled: true, kind: "assigned" });
+    if (outcome.handled) {
+      expect(outcome.replyText).toContain("assigned to Dave Lane");
+      expect(outcome.replyText).toContain("could not be checked");
+      expect(outcome.replyText).toContain("Text the assignment again");
+    }
+    expect(deps.setContactOwner).toHaveBeenCalled();
+    expect(deps.sendDetails).toHaveBeenCalled();
+
+    const retry = makeDeps({
+      findContactByPhone: vi.fn(async () => ({
+        ...FRED,
+        owner_employee_id: DAVE.id
+      })),
+      leadRuns: vi.fn(async () => {
+        throw new Error("lead runs read: db down");
+      })
+    });
+    const retryOutcome = await handleOwnerAssignment(
+      { text: MULTILINE_TEXT, senderName: "Amy Laidlaw", senderPhone: AMY_PHONE },
+      retry.deps
+    );
+    expect(retryOutcome).toMatchObject({
+      handled: true,
+      kind: "already_assigned"
+    });
+    if (retryOutcome.handled) {
+      expect(retryOutcome.replyText).toContain("could not be checked");
+    }
   });
 
   it("asks the sender to try again when the role or context read fails", async () => {
