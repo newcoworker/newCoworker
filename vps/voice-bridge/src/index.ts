@@ -370,6 +370,33 @@ async function resolveCallerIdentity(
   return { kind: "customer" };
 }
 
+/**
+ * Active roster names for the invented-out guard: a teammate presented
+ * as helping is a real reroute, so the guard needs the names the bridge
+ * actually knows instead of guessing from capitalized words. Best-effort
+ * like the caller-identity lookup: a DB hiccup degrades to no roster
+ * names and never blocks a live call.
+ */
+async function loadRosterNames(
+  supabase: SupabaseClient,
+  businessId: string
+): Promise<string[]> {
+  try {
+    const { data } = await supabase
+      .from("ai_flow_team_members")
+      .select("name")
+      .eq("business_id", businessId)
+      .eq("active", true)
+      .limit(100);
+    return ((data ?? []) as Array<{ name?: string | null }>)
+      .map((member) => member.name?.trim() ?? "")
+      .filter((name) => name.length > 0);
+  } catch (err) {
+    console.warn("voice-bridge: roster name lookup failed (non-fatal)", err);
+    return [];
+  }
+}
+
 function rawDataToUtf8(data: RawData): string {
   if (typeof data === "string") return data;
   if (Buffer.isBuffer(data)) return data.toString("utf8");
@@ -1636,6 +1663,7 @@ async function bootGeminiCall(args: {
     ],
     (biz as { owner_name?: string | null } | null)?.owner_name
   );
+  const rosterNames = await loadRosterNames(supabase, businessId);
   const callerIsStaff = callerIdentity.kind !== "customer";
   if (callerIsStaff) {
     console.log("voice-bridge: caller recognized as staff", {
@@ -3071,6 +3099,16 @@ async function bootGeminiCall(args: {
         tenantVoiceName: tenantSettings.voiceName,
         translatorOnRequestEnabled,
         callerIdentity,
+        knownPersonNames: [
+          (biz as { owner_name?: string | null } | null)?.owner_name,
+          callerIdentity.name,
+          intake?.transferAgentName,
+          intakeTransferConfig?.agentName,
+          ...(intakeReachConfig?.targets.map((target) => target.name) ?? []),
+          ...rosterNames
+        ].filter(
+          (name): name is string => typeof name === "string" && name.trim().length > 0
+        ),
         intake,
         recordDiag,
         numberGuard: numberGuardOpts,

@@ -19,7 +19,8 @@ import {
   NO_INVENTED_FIGURE_LINE,
   ONE_VOICE_LINE,
   PLAIN_ACTION_LINE,
-  RECORDED_SYSTEM_LINE
+  RECORDED_SYSTEM_LINE,
+  TRANSFER_AVAILABILITY_LINE
 } from "./call-integrity-lines.js";
 import {
   customerLanguageLine,
@@ -203,6 +204,7 @@ export function systemInstructionForBusiness(
       RECORDED_SYSTEM_LINE,
   NO_INVENTED_CONTACT_LINE,
   NO_INVENTED_FIGURE_LINE,
+  TRANSFER_AVAILABILITY_LINE,
   noEmDashLine,
   usSpellingLine,
   currentDateTimeLine(new Date(), callTimezone)
@@ -242,6 +244,7 @@ export function systemInstructionForBusiness(
       RECORDED_SYSTEM_LINE,
       NO_INVENTED_CONTACT_LINE,
       NO_INVENTED_FIGURE_LINE,
+      TRANSFER_AVAILABILITY_LINE,
       noEmDashLine,
       usSpellingLine,
       currentDateTimeLine(new Date(), callTimezone)

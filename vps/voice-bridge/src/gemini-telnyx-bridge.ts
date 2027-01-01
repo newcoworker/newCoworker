@@ -56,6 +56,12 @@ import {
   type ProtocolLeakViolation
 } from "./protocol-leak-firewall.js";
 import {
+  createTransferAvailabilityGuard,
+  falseOutSuppressedCue,
+  type FalseOutViolation,
+  type TransferAvailabilityGuard
+} from "./transfer-availability-guard.js";
+import {
   AVAILABILITY_SUPPRESSED_CUE,
   confirmationViolates,
   recordVerifiedSlots
@@ -749,6 +755,15 @@ export type GeminiBridgeOptions = {
    */
   callerIdentity?: CallerIdentity;
   /**
+   * Person names this session actually knows (owner, active roster,
+   * transfer targets, caller), for the invented-out guard: only a known
+   * person presented as helping, or an explicit connect to someone
+   * else, counts as a reroute that silences a pronoun or generic
+   * connect. Capitalized words alone (weekdays, the business name) do
+   * not. See transfer-availability-guard.ts.
+   */
+  knownPersonNames?: string[];
+  /**
    * Optional diagnostics sink. When set, the bridge emits a structured
    * timeline of Gemini Live lifecycle events (session start, setup complete,
    * greeting sent, error, close, teardown) including the close code/reason and
@@ -1135,6 +1150,13 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
   // transfer_to_owner calls in one Live batch cannot both start. See
   // transfer-gate.ts (Amy Laidlaw, 2026-09-06).
   let transferInFlight = false;
+  // Set when a transfer result is ok. Success clears transferInFlight
+  // when Telnyx accepts the command and starts no cooldown, so without
+  // this flag a late transcript during the handoff could cue another
+  // transfer_to_owner and the gate would allow a second attempt. A
+  // failed attempt never sets it, so a permitted retry can still be
+  // ordered and the gate decides.
+  let transferSucceeded = false;
   let transferAttemptCount = 0;
   let transferLastExhaustedAtMs: number | null = null;
   // Inbound warm forward (see GeminiBridgeOptions.intake.inboundForward).
@@ -1421,6 +1443,24 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
    */
   const protocolFirewall: ProtocolLeakFirewall = createProtocolLeakFirewall();
   let protocolCuesSent = 0;
+  /**
+   * INVENTED-OUT TRANSFER GUARD. Always on, like the protocol firewall:
+   * "Amy is out right now ... I'm connecting you with Amy" (Dec 21 2026,
+   * no time-off record, transfer then succeeded) is never legitimate
+   * speech. The detector fires only on that contradiction in one turn, so
+   * a real availability statement and a reroute to a teammate pass
+   * through. See transfer-availability-guard.ts.
+   */
+  const transferAvailabilityGuard: TransferAvailabilityGuard =
+    createTransferAvailabilityGuard({
+      knownNames: [
+        ...(opts.knownPersonNames ?? []),
+        opts.transfer?.humanName,
+        opts.intake?.transferAgentName,
+        opts.callerIdentity?.name
+      ].filter((name): name is string => Boolean(name?.trim()))
+    });
+  let falseOutCuesSent = 0;
   /** Starts calendar_find_slots or a successful book actually returned. */
   const verifiedAvailability: string[] = [];
   let availabilityCuesSent = 0;
@@ -1549,6 +1589,47 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
         session.sendRealtimeInput({ text: PROTOCOL_LEAK_SUPPRESSED_CUE });
       } catch (err) {
         console.error("gemini-bridge: protocol-leak cue failed", err);
+      }
+    }
+  };
+
+  /**
+   * The model called the transfer target out/unavailable in the same turn
+   * it connected the caller to them. Same order as the other firewalls:
+   * clear queued audio first, suppress the rest of the turn, then cue the
+   * connecting line the caller should have heard. The transfer itself is
+   * untouched: the tool call may already be ringing or may already have
+   * succeeded, and in either state the cue orders no duplicate.
+   */
+  const handleFalseOut = (violation: FalseOutViolation): void => {
+    suppressTurnAudio = true;
+    try {
+      const clearSock = openMediaSocket();
+      if (clearSock) clearSock.send(telnyxClearMessage());
+    } catch (err) {
+      console.error("gemini-bridge: telnyx clear failed", err);
+    }
+    console.error("gemini-bridge: suppressed invented out before transfer", {
+      callControlId: opts.callControlId,
+      subject: violation.subject,
+      muted: modelAudioMuted
+    });
+    emitDiag("voice_bridge_false_out_suppressed", {
+      subject: violation.subject,
+      turn_chars: violation.turnText.length,
+      muted: modelAudioMuted
+    });
+    if (!modelAudioMuted && falseOutCuesSent < GUARD_MAX_CUES) {
+      falseOutCuesSent++;
+      try {
+        session.sendRealtimeInput({
+          text: falseOutSuppressedCue({
+            transferEnabled: Boolean(opts.transfer && (!opts.intake || opts.intake.allowTransfer)),
+            transferInProgress: transferInFlight || transferSucceeded
+          })
+        });
+      } catch (err) {
+        console.error("gemini-bridge: false-out cue failed", err);
       }
     }
   };
@@ -2815,6 +2896,18 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
           if (leaks.length > 0) handleProtocolLeak(leaks);
         }
         if (transcriptFrame.turnComplete) protocolFirewall.endAssistantTurn();
+        // INVENTED-OUT TRANSFER GUARD, before the audio loop for the same
+        // reason as the firewalls above: a same-message contradiction
+        // never reaches the wire, and late transcription still clears the
+        // unplayed queue and suppresses the rest of the turn.
+        if (transcriptFrame.assistantText) {
+          const falseOut = transferAvailabilityGuard.noteAssistantText(
+            transcriptFrame.assistantText,
+            { translatorActive }
+          );
+          if (falseOut) handleFalseOut(falseOut);
+        }
+        if (transcriptFrame.turnComplete) transferAvailabilityGuard.endAssistantTurn();
         // SELLER-PITCH GUARD, before the audio loop like the firewalls
         // above: a buyer (or unknown-type) lead never hears a valuation
         // pitch on an outbound call. Same clear-and-suppress ordering.
@@ -3463,6 +3556,7 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
               detail: err instanceof Error ? `transfer error: ${err.message}` : "transfer error"
             };
           }
+          if (result.ok) transferSucceeded = true;
           transferInFlight = false;
           if (!result.ok) transferLastExhaustedAtMs = Date.now();
           const ringCompletion = engageDuringRing
