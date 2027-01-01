@@ -3,10 +3,16 @@ import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { parseOwnerAssignmentCommand } from "../supabase/functions/_shared/owner_claim_command";
 import {
+  applyAssignmentRunBookkeeping,
+  assignmentLeadPhones,
+  assignmentRunLeadPhone,
   handleOwnerAssignment,
+  mergeAssignmentRunRows,
+  selectAssignmentDetailsRun,
   type AssignmentContact,
   type AssignmentMember,
   type AssignmentRun,
+  type AssignmentRunWrite,
   type OwnerAssignmentDeps
 } from "../supabase/functions/_shared/owner_assignment";
 
@@ -93,6 +99,7 @@ function makeDeps(overrides: Partial<OwnerAssignmentDeps> = {}) {
     leadRuns: vi.fn(async () => [PARKED_RUN]),
     applyBookkeeping: vi.fn(async () => {
       calls.push("bookkeeping");
+      return { liveOfferStillLive: false, stampedRoutedRun: true };
     }),
     screenshotUrls: vi.fn(async () => ["https://example.com/shot.jpg"]),
     sendDetails: vi.fn(async () => {
@@ -167,7 +174,7 @@ describe("handleOwnerAssignment", () => {
     // offer cancel) so it cannot round-robin later.
     expect(deps.findContactByPhone).toHaveBeenCalledWith(FRED_PHONE);
     expect(deps.setContactOwner).toHaveBeenCalledWith(FRED, DAVE);
-    expect(deps.applyBookkeeping).toHaveBeenCalledWith(FRED, DAVE, [PARKED_RUN]);
+    expect(deps.applyBookkeeping).toHaveBeenCalledWith(FRED, DAVE, [PARKED_RUN], false);
     expect(deps.sendDetails).toHaveBeenCalledWith(
       DAVE,
       expect.stringContaining("Frederick Coleman"),
@@ -478,6 +485,17 @@ describe("handleOwnerAssignment branches", () => {
       replyText: "Frederick Coleman is already assigned to Dave Lane."
     });
     expect(already.deps.setContactOwner).not.toHaveBeenCalled();
+    // A retry after a partial success still finishes the idempotent
+    // bookkeeping (offer cancel, stamp, alert retire inside
+    // applyBookkeeping); only the duplicate details text is skipped.
+    expect(already.deps.leadRuns).toHaveBeenCalled();
+    expect(already.deps.applyBookkeeping).toHaveBeenCalledWith(
+      { ...FRED, owner_employee_id: DAVE.id },
+      DAVE,
+      [PARKED_RUN],
+      true
+    );
+    expect(already.deps.sendDetails).not.toHaveBeenCalled();
 
     const reassign = makeDeps({
       findContactByPhone: vi.fn(async () => ({
@@ -734,5 +752,600 @@ describe("telnyx-sms-inbound assignment intercept wiring", () => {
     // tenant box for a vps tenant; central is the supabase-mode copy.
     expect(src).toContain("edgeIsVpsReadMode(supabase, businessId)");
     expect(src).toContain('table: "sms_outbound_log"');
+  });
+
+  it("wires the round 3 read-error, live-offer scan, and CAS checks", () => {
+    const src = readFileSync(
+      join(__dirname, "../supabase/functions/telnyx-sms-inbound/index.ts"),
+      "utf8"
+    );
+    // Role lookup read errors throw into the clarify path, never staff.
+    expect(src).toContain("sender role business read:");
+    expect(src).toContain("sender role membership read:");
+    // Inbound context read errors throw like the outbound log read.
+    expect(src).toContain("recent inbound texts:");
+    // Live offers are queried directly by status and phone, in addition
+    // to the recent window, and merged with normalized phone matching.
+    expect(src).toContain('.in("status", ["awaiting_agent", "queued"])');
+    expect(src).toContain("mergeAssignmentRunRows(");
+    expect(src).toContain("assignmentLeadPhones(contact)");
+    expect(src).toContain("lead_phone.ilike.");
+    // The route step is attached per run, not only to the newest run.
+    expect(src).toContain("routeStep: routeSteps.get(");
+    // A bookkeeping write counts only when the CAS matched a row, and a
+    // lost race re-reads the run once before reporting.
+    expect(src).toContain("applyAssignmentRunBookkeeping(");
+    expect(src).toContain("rereadRun:");
+    // An already-assigned retry does not fire owner_assigned again.
+    expect(src).toContain("if (!alreadyAssigned)");
+  });
+});
+
+describe("assignment run phone matching", () => {
+  it("normalizes contact phones and aliases to deduped E.164", () => {
+    expect(
+      assignmentLeadPhones({
+        ...FRED,
+        customer_e164: "(870) 555-0107",
+        alias_e164s: ["8705550107", "+44 20 7946 0958", "not a phone", ""]
+      })
+    ).toEqual([FRED_PHONE, "+442079460958"]);
+    expect(assignmentLeadPhones({ ...FRED, alias_e164s: null })).toEqual([
+      FRED_PHONE
+    ]);
+    expect(
+      assignmentLeadPhones({ ...FRED, customer_e164: "junk", alias_e164s: [] })
+    ).toEqual([]);
+  });
+
+  it("normalizes vars.lead_phone and trigger.from before matching", () => {
+    expect(
+      assignmentRunLeadPhone({ vars: { lead_phone: "(870) 555-0107" } })
+    ).toBe(FRED_PHONE);
+    expect(
+      assignmentRunLeadPhone({ vars: { lead_phone: "1-870-555-0107" } })
+    ).toBe(FRED_PHONE);
+    // A parseable lead_phone naming someone else wins over trigger.from:
+    // ownership never binds to the sender of a text about another lead.
+    expect(
+      assignmentRunLeadPhone({
+        vars: { lead_phone: "(870) 555-0199" },
+        trigger: { from: FRED_PHONE }
+      })
+    ).toBe("+18705550199");
+    // An unusable lead_phone falls back to a formatted trigger.from.
+    expect(
+      assignmentRunLeadPhone({
+        vars: { lead_phone: "unknown" },
+        trigger: { from: "870.555.0107" }
+      })
+    ).toBe(FRED_PHONE);
+    expect(assignmentRunLeadPhone({ trigger: { from: FRED_PHONE } })).toBe(
+      FRED_PHONE
+    );
+    expect(assignmentRunLeadPhone(null)).toBeNull();
+    expect(
+      assignmentRunLeadPhone({ vars: "nope", trigger: { from: 42 } })
+    ).toBeNull();
+    expect(assignmentRunLeadPhone({ vars: { lead_phone: 42 } })).toBeNull();
+    expect(assignmentRunLeadPhone({ vars: {}, trigger: "nope" })).toBeNull();
+  });
+
+  it("merges the recent window with the live-offer scan, deduped and sorted", () => {
+    const row = (
+      id: string,
+      updatedAt: string | null,
+      context: Record<string, unknown>
+    ) => ({ id, status: "queued", context, revision: 1, flow_id: "f", updated_at: updatedAt });
+    const recent = [
+      row("run-new", "2027-01-01T03:00:00Z", { vars: { lead_phone: FRED_PHONE } }),
+      row("run-mid", "2027-01-01T02:00:00Z", {
+        vars: { lead_phone: "(870) 555-0107" }
+      }),
+      row("run-other", "2027-01-01T02:30:00Z", {
+        vars: { lead_phone: "+18705550199" },
+        trigger: { from: FRED_PHONE }
+      })
+    ];
+    const live = [
+      row("run-new", "2027-01-01T03:00:00Z", { vars: { lead_phone: FRED_PHONE } }),
+      row("run-live-old", "2026-12-31T00:00:00Z", {
+        trigger: { from: "870 555 0107" }
+      }),
+      row("run-no-date", null, { vars: { lead_phone: FRED_PHONE } })
+    ];
+    expect(
+      mergeAssignmentRunRows(recent, live, [FRED_PHONE]).map((r) => r.id)
+    ).toEqual(["run-new", "run-mid", "run-live-old", "run-no-date"]);
+  });
+});
+
+function routedRun(
+  id: string,
+  status: string,
+  routing: Record<string, unknown> | null,
+  extra: Partial<AssignmentRun> = {}
+): AssignmentRun {
+  return {
+    id,
+    status,
+    context: {
+      vars: { lead_name: "Frederick Coleman", lead_phone: FRED_PHONE },
+      ...(routing ? { routing } : {})
+    },
+    routeStep: null,
+    revision: 1,
+    ...extra
+  };
+}
+
+describe("selectAssignmentDetailsRun", () => {
+  it("prefers the live routed run over a newer unrouted or cadence run", () => {
+    const cadence = routedRun(
+      "run-cadence",
+      "awaiting_agent",
+      { offered: GABBY_PHONE },
+      {
+        context: {
+          vars: { lead_phone: FRED_PHONE },
+          trigger: { channel: "tag_changed", tag: "Needs Follow Up" },
+          routing: { offered: GABBY_PHONE }
+        }
+      }
+    );
+    const unrouted = routedRun("run-unrouted", "queued", null, {
+      routeStep: { offerTemplate: "wrong template" }
+    });
+    const live = routedRun("run-live", "awaiting_agent", {
+      offered: GABBY_PHONE
+    });
+    expect(selectAssignmentDetailsRun([cadence, unrouted, live])?.id).toBe(
+      "run-live"
+    );
+    const broadcast = routedRun("run-broadcast", "queued", {
+      offered_all: [GABBY_PHONE]
+    });
+    expect(selectAssignmentDetailsRun([unrouted, broadcast])?.id).toBe(
+      "run-broadcast"
+    );
+    const deadline = routedRun("run-deadline", "queued", {
+      offer_deadline_ms: 123
+    });
+    expect(selectAssignmentDetailsRun([unrouted, deadline])?.id).toBe(
+      "run-deadline"
+    );
+  });
+
+  it("falls back to the newest routed, then route-step, then newest run", () => {
+    const routed = routedRun("run-routed", "done", {
+      claimed_by: GABBY_PHONE
+    });
+    const parked = routedRun("run-parked", "queued", null, {
+      routeStep: { offerTemplate: "parked template" }
+    });
+    const plain = routedRun("run-plain", "done", null);
+    expect(selectAssignmentDetailsRun([parked, routed])?.id).toBe("run-routed");
+    expect(selectAssignmentDetailsRun([plain, parked])?.id).toBe("run-parked");
+    expect(selectAssignmentDetailsRun([plain])?.id).toBe("run-plain");
+    expect(selectAssignmentDetailsRun([])).toBeNull();
+    // Offer fields on a terminal run are not a live offer.
+    const terminalOffer = routedRun("run-terminal", "done", {
+      offered: GABBY_PHONE
+    });
+    const live = routedRun("run-live", "awaiting_agent", {
+      offered: GABBY_PHONE
+    });
+    expect(selectAssignmentDetailsRun([terminalOffer, live])?.id).toBe(
+      "run-live"
+    );
+  });
+
+  it("texts the assignee the routed run details and screenshots", async () => {
+    const newer = routedRun("run-newer", "queued", null, {
+      context: {
+        vars: { lead_name: "Someone Else", lead_phone: FRED_PHONE }
+      },
+      routeStep: { offerTemplate: "WRONG {{vars.lead_name}}" }
+    });
+    const routed = routedRun(
+      "run-routed",
+      "awaiting_agent",
+      { offered: GABBY_PHONE },
+      { routeStep: { offerTemplate: "RIGHT {{vars.lead_name}}" } }
+    );
+    const { deps } = makeDeps({
+      leadRuns: vi.fn(async () => [newer, routed])
+    });
+    await handleOwnerAssignment(
+      {
+        text: "Assign Frederick Coleman to Dave",
+        senderName: "Amy Laidlaw",
+        senderPhone: AMY_PHONE
+      },
+      deps
+    );
+    expect(deps.screenshotUrls).toHaveBeenCalledWith(routed);
+    const text = vi.mocked(deps.sendDetails).mock.calls[0][1];
+    expect(text).toContain("RIGHT Frederick Coleman");
+    expect(text).not.toContain("WRONG");
+  });
+});
+
+describe("applyAssignmentRunBookkeeping", () => {
+  const NOW = 1_800_000_000_000;
+  function makeIo(
+    writeResults: boolean[],
+    reread: AssignmentRun | null = null
+  ) {
+    const writes: AssignmentRunWrite[] = [];
+    let writeIndex = 0;
+    const io = {
+      writeRun: vi.fn(async (write: AssignmentRunWrite) => {
+        writes.push(write);
+        return writeResults[writeIndex++] ?? false;
+      }),
+      rereadRun: vi.fn(async () => reread)
+    };
+    return { io, writes };
+  }
+  const runBookkeeping = (
+    runs: AssignmentRun[],
+    io: ReturnType<typeof makeIo>["io"]
+  ) =>
+    applyAssignmentRunBookkeeping({ runs, member: DAVE, nowMs: NOW, io });
+
+  it("cancels every live offer and stamps the assignee claim", async () => {
+    const live = routedRun("run-live", "awaiting_agent", {
+      offered: GABBY_PHONE,
+      offered_name: "Gabrielle Mota",
+      offer_deadline_ms: NOW + 1000,
+      tried: [GABBY_PHONE]
+    });
+    const olderLive = routedRun("run-older-live", "queued", {
+      offered_all: [GABBY_PHONE],
+      offered_names: { [GABBY_PHONE]: "Gabrielle Mota" }
+    });
+    const { io, writes } = makeIo([true, true]);
+    await expect(runBookkeeping([live, olderLive], io)).resolves.toEqual({
+      liveOfferStillLive: false,
+      stampedRoutedRun: true
+    });
+    expect(writes.map((w) => [w.run.id, w.cancelOffer])).toEqual([
+      ["run-live", true],
+      ["run-older-live", true]
+    ]);
+    expect(writes[0].routing).toMatchObject({
+      claimed_by: DAVE_PHONE,
+      claimed_name: "Dave Lane",
+      claimed_at_ms: NOW,
+      tried: [GABBY_PHONE]
+    });
+    expect(writes[0].routing.offered).toBeUndefined();
+    expect(writes[0].routing.offer_deadline_ms).toBeUndefined();
+    expect(writes[1].routing.offered_all).toBeUndefined();
+    expect(writes[1].routing.offered_names).toBeUndefined();
+  });
+
+  it("re-reads once and retries a lost cancel race with the fresh row", async () => {
+    const live = routedRun("run-live", "awaiting_agent", {
+      offered: GABBY_PHONE
+    });
+    const fresh = routedRun(
+      "run-live",
+      "awaiting_agent",
+      { offered: AMY_PHONE },
+      { revision: 2 }
+    );
+    const { io, writes } = makeIo([false, true], fresh);
+    await expect(runBookkeeping([live], io)).resolves.toEqual({
+      liveOfferStillLive: false,
+      stampedRoutedRun: true
+    });
+    expect(io.rereadRun).toHaveBeenCalledTimes(1);
+    expect(io.rereadRun).toHaveBeenCalledWith("run-live");
+    expect(writes[1].run.revision).toBe(2);
+  });
+
+  it("reports a still-live offer when the cancel never lands", async () => {
+    const live = routedRun("run-live", "awaiting_agent", {
+      offered: GABBY_PHONE
+    });
+    const fresh = routedRun("run-live", "awaiting_agent", {
+      offered: GABBY_PHONE
+    });
+    const older = routedRun("run-older", "done", {});
+    const { io, writes } = makeIo([false, false, true], fresh);
+    await expect(runBookkeeping([live, older], io)).resolves.toEqual({
+      liveOfferStillLive: true,
+      stampedRoutedRun: true
+    });
+    // The failed cancel does not count as stamped, so the older routed
+    // run still gets the claim stamp.
+    expect(writes.map((w) => [w.run.id, w.cancelOffer])).toEqual([
+      ["run-live", true],
+      ["run-live", true],
+      ["run-older", false]
+    ]);
+
+    const alone = makeIo([false], null);
+    await expect(runBookkeeping([live], alone.io)).resolves.toEqual({
+      liveOfferStillLive: true,
+      stampedRoutedRun: false
+    });
+    expect(alone.io.rereadRun).toHaveBeenCalledTimes(1);
+  });
+
+  it("treats a re-read settled offer as done and a foreign claim as a stop", async () => {
+    const live = routedRun("run-live", "awaiting_agent", {
+      offered: GABBY_PHONE
+    });
+    const older = routedRun("run-older", "done", {});
+    const settled = routedRun("run-live", "canceled", {
+      claimed_by: DAVE_PHONE,
+      claimed_at_ms: NOW
+    });
+    const settledIo = makeIo([false], settled);
+    await expect(
+      runBookkeeping([live, older], settledIo.io)
+    ).resolves.toEqual({ liveOfferStillLive: false, stampedRoutedRun: true });
+    expect(settledIo.writes).toHaveLength(1);
+
+    const foreign = routedRun("run-live", "done", {
+      claimed_by: GABBY_PHONE,
+      claimed_at_ms: NOW
+    });
+    const foreignIo = makeIo([false], foreign);
+    await expect(
+      runBookkeeping([live, older], foreignIo.io)
+    ).resolves.toEqual({ liveOfferStillLive: false, stampedRoutedRun: false });
+    expect(foreignIo.writes).toHaveLength(1);
+
+    const foreignLive = routedRun("run-live", "awaiting_agent", {
+      offered: GABBY_PHONE,
+      claimed_by: GABBY_PHONE
+    });
+    const foreignLiveIo = makeIo([false, false], foreignLive);
+    await expect(
+      runBookkeeping([live, older], foreignLiveIo.io)
+    ).resolves.toEqual({ liveOfferStillLive: true, stampedRoutedRun: false });
+    expect(foreignLiveIo.writes).toHaveLength(2);
+  });
+
+  it("never stamps an older run after a foreign claim on the newest routed run", async () => {
+    const newest = routedRun("run-newest", "done", {
+      claimed_by: GABBY_PHONE,
+      claimed_at_ms: NOW
+    });
+    const older = routedRun("run-older", "done", {});
+    const { io, writes } = makeIo([]);
+    await expect(runBookkeeping([newest, older], io)).resolves.toEqual({
+      liveOfferStillLive: false,
+      stampedRoutedRun: false
+    });
+    expect(writes).toHaveLength(0);
+  });
+
+  it("stamps the newest unclaimed routed run once", async () => {
+    const newest = routedRun("run-newest", "done", { tried: [GABBY_PHONE] });
+    const older = routedRun("run-older", "done", {});
+    const { io, writes } = makeIo([true]);
+    await expect(runBookkeeping([newest, older], io)).resolves.toEqual({
+      liveOfferStillLive: false,
+      stampedRoutedRun: true
+    });
+    expect(writes).toHaveLength(1);
+    expect(writes[0]).toMatchObject({ cancelOffer: false });
+    expect(writes[0].routing).toMatchObject({
+      claimed_by: DAVE_PHONE,
+      tried: [GABBY_PHONE]
+    });
+  });
+
+  it("re-reads once on a lost stamp race and honors the fresh state", async () => {
+    const run = routedRun("run-1", "done", {});
+    const older = routedRun("run-older", "done", {});
+
+    const retry = makeIo(
+      [false, true],
+      routedRun("run-1", "done", {}, { revision: 3 })
+    );
+    await expect(runBookkeeping([run, older], retry.io)).resolves.toEqual({
+      liveOfferStillLive: false,
+      stampedRoutedRun: true
+    });
+    expect(retry.writes[1].run.revision).toBe(3);
+
+    const foreign = makeIo(
+      [false],
+      routedRun("run-1", "done", { claimed_by: GABBY_PHONE })
+    );
+    await expect(runBookkeeping([run, older], foreign.io)).resolves.toEqual({
+      liveOfferStillLive: false,
+      stampedRoutedRun: false
+    });
+    expect(foreign.writes).toHaveLength(1);
+
+    const selfStamped = makeIo(
+      [false],
+      routedRun("run-1", "done", {
+        claimed_by: DAVE_PHONE,
+        claimed_at_ms: NOW
+      })
+    );
+    await expect(
+      runBookkeeping([run, older], selfStamped.io)
+    ).resolves.toEqual({ liveOfferStillLive: false, stampedRoutedRun: true });
+    expect(selfStamped.writes).toHaveLength(1);
+
+    const selfUnstamped = makeIo(
+      [false, false, true],
+      routedRun("run-1", "done", { claimed_by: DAVE_PHONE })
+    );
+    await expect(
+      runBookkeeping([run, older], selfUnstamped.io)
+    ).resolves.toEqual({ liveOfferStillLive: false, stampedRoutedRun: true });
+    expect(selfUnstamped.writes.map((w) => w.run.id)).toEqual([
+      "run-1",
+      "run-1",
+      "run-older"
+    ]);
+
+    const gone = makeIo([false], null);
+    await expect(runBookkeeping([run], gone.io)).resolves.toEqual({
+      liveOfferStillLive: false,
+      stampedRoutedRun: false
+    });
+
+    const routingGone = makeIo([false], routedRun("run-1", "done", null));
+    await expect(runBookkeeping([run], routingGone.io)).resolves.toEqual({
+      liveOfferStillLive: false,
+      stampedRoutedRun: false
+    });
+    expect(routingGone.writes).toHaveLength(1);
+  });
+
+  it("is idempotent for an assignee claim and skips unrouted and cadence offers", async () => {
+    const claimed = routedRun("run-claimed", "done", {
+      claimed_by: DAVE_PHONE,
+      claimed_at_ms: NOW - 1000
+    });
+    const claimedIo = makeIo([]);
+    await expect(runBookkeeping([claimed], claimedIo.io)).resolves.toEqual({
+      liveOfferStillLive: false,
+      stampedRoutedRun: true
+    });
+    expect(claimedIo.writes).toHaveLength(0);
+
+    const legacy = routedRun("run-legacy", "done", {
+      claimed_by: DAVE_PHONE
+    });
+    const legacyIo = makeIo([true]);
+    await expect(runBookkeeping([legacy], legacyIo.io)).resolves.toEqual({
+      liveOfferStillLive: false,
+      stampedRoutedRun: true
+    });
+    expect(legacyIo.writes[0].routing.claimed_at_ms).toBe(NOW);
+
+    const unrouted = routedRun("run-unrouted", "queued", null);
+    const noContext: AssignmentRun = {
+      id: "run-no-context",
+      status: "queued",
+      context: null,
+      routeStep: null
+    };
+    const routingArray = routedRun("run-array", "queued", null, {
+      context: { routing: ["nope"] }
+    });
+    const cadenceForeign = routedRun("run-cadence", "awaiting_agent", null, {
+      context: {
+        trigger: { channel: "tag_changed", tag: "needs follow up" },
+        routing: { offered: GABBY_PHONE, claimed_by: AMY_PHONE }
+      }
+    });
+    const lead = routedRun("run-lead", "done", {});
+    const mixed = makeIo([true]);
+    await expect(
+      runBookkeeping(
+        [unrouted, noContext, routingArray, cadenceForeign, lead],
+        mixed.io
+      )
+    ).resolves.toEqual({ liveOfferStillLive: false, stampedRoutedRun: true });
+    // The cadence offer is not cancelled and its foreign claim does not
+    // block stamping the routed lead run.
+    expect(mixed.writes.map((w) => w.run.id)).toEqual(["run-lead"]);
+
+    const cadence = routedRun("run-cadence-2", "awaiting_agent", null, {
+      context: {
+        trigger: { channel: "tag_changed", tag: "needs follow up" },
+        routing: { offered: GABBY_PHONE }
+      }
+    });
+    const cadenceIo = makeIo([true]);
+    await runBookkeeping([cadence], cadenceIo.io);
+    expect(cadenceIo.writes[0].cancelOffer).toBe(false);
+
+    const emptyOffer = routedRun("run-empty-offer", "awaiting_agent", {
+      offered: "",
+      offered_all: []
+    });
+    const emptyIo = makeIo([true]);
+    await runBookkeeping([emptyOffer], emptyIo.io);
+    expect(emptyIo.writes[0].cancelOffer).toBe(false);
+  });
+});
+
+describe("handleOwnerAssignment round 3 outcomes", () => {
+  const ownerArgs = {
+    text: "Assign Frederick Coleman to Dave",
+    senderName: "Amy Laidlaw",
+    senderPhone: AMY_PHONE
+  };
+
+  it("warns the sender when a claim offer is still live after assigning", async () => {
+    const { deps } = makeDeps({
+      applyBookkeeping: vi.fn(async () => ({
+        liveOfferStillLive: true,
+        stampedRoutedRun: false
+      }))
+    });
+    const outcome = await handleOwnerAssignment(ownerArgs, deps);
+    expect(outcome).toMatchObject({ handled: true, kind: "assigned" });
+    if (outcome.handled) {
+      expect(outcome.replyText).toContain("assigned to Dave Lane");
+      expect(outcome.replyText).toContain("still live");
+    }
+    expect(deps.sendDetails).toHaveBeenCalled();
+  });
+
+  it("warns on an already-assigned retry whose offer is still live", async () => {
+    const { deps } = makeDeps({
+      findContactByPhone: vi.fn(async () => ({
+        ...FRED,
+        owner_employee_id: DAVE.id
+      })),
+      applyBookkeeping: vi.fn(async () => ({
+        liveOfferStillLive: true,
+        stampedRoutedRun: false
+      }))
+    });
+    const outcome = await handleOwnerAssignment(
+      { text: MULTILINE_TEXT, senderName: "Amy Laidlaw", senderPhone: AMY_PHONE },
+      deps
+    );
+    expect(outcome).toMatchObject({ handled: true, kind: "already_assigned" });
+    if (outcome.handled) expect(outcome.replyText).toContain("still live");
+    expect(deps.applyBookkeeping).toHaveBeenCalled();
+    expect(deps.sendDetails).not.toHaveBeenCalled();
+  });
+
+  it("asks the sender to try again when the role or context read fails", async () => {
+    const roleFail = makeDeps({
+      senderRole: vi.fn(async () => {
+        throw new Error("sender role business read: db down");
+      })
+    });
+    await expect(
+      handleOwnerAssignment(ownerArgs, roleFail.deps)
+    ).resolves.toMatchObject({
+      kind: "clarify",
+      replyText: expect.stringContaining("Try again")
+    });
+    expect(roleFail.deps.setContactOwner).not.toHaveBeenCalled();
+
+    const contextFail = makeDeps({
+      recentTexts: vi.fn(async () => {
+        throw new Error("recent inbound texts: db down");
+      })
+    });
+    await expect(
+      handleOwnerAssignment(
+        { text: "Assign this lead to Dave", senderName: "Amy Laidlaw", senderPhone: AMY_PHONE },
+        contextFail.deps
+      )
+    ).resolves.toMatchObject({
+      kind: "clarify",
+      replyText: expect.stringContaining("Try again")
+    });
+    expect(contextFail.deps.setContactOwner).not.toHaveBeenCalled();
   });
 });

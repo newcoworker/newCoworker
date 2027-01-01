@@ -29,7 +29,14 @@
  *    with the screenshots the claim path attaches, and the sender gets
  *    a confirmation. A run parked before route_to_team is left alone by
  *    bookkeeping: when routing later reaches it, the owned-contact
- *    check sends it to the assignee instead of the rotation.
+ *    check sends it to the assignee instead of the rotation. Details
+ *    come from the routed run (a live offer first), never from a newer
+ *    unrouted run for the same phone. A repeat assignment to the
+ *    current owner still runs the idempotent bookkeeping, so a retry
+ *    after a partial success finishes the offer cancel and stamp; only
+ *    the duplicate details text is skipped. When a live offer could
+ *    not be cancelled, the confirmation says the offer is still live
+ *    instead of claiming a clean success.
  *
  * IO is injected so the decision logic is unit tested without a
  * database; telnyx-sms-inbound wires the real queries and sends.
@@ -42,6 +49,11 @@ import {
 } from "./owner_claim_command.ts";
 import { matchByFoldedName } from "./lead_name_match.ts";
 import { renderTemplate } from "./ai_flows/engine.ts";
+import { normalizeE164 } from "./normalize_e164.ts";
+import {
+  routingOfContext,
+  type OfferRouting
+} from "./ai_flows/routing.ts";
 
 export type AssignmentMember = {
   id: string;
@@ -70,6 +82,22 @@ export type AssignmentRun = {
   status: string;
   context: Record<string, unknown> | null;
   routeStep: AssignmentRouteStep | null;
+  /** Run revision captured at read time, for the bookkeeping CAS writes. */
+  revision?: number;
+  updatedAt?: string | null;
+  flowId?: string | null;
+};
+
+/** Outcome of the claim bookkeeping that follows an assignment. */
+export type AssignmentBookkeepingResult = {
+  /**
+   * A claim offer for this lead is still live because its cancel write
+   * never landed. The confirmation must say so: another teammate may
+   * still claim the lead off that offer.
+   */
+  liveOfferStillLive: boolean;
+  /** The routed run now carries the assignee claim stamp. */
+  stampedRoutedRun: boolean;
 };
 
 export type OwnerAssignmentDeps = {
@@ -97,13 +125,16 @@ export type OwnerAssignmentDeps = {
   /**
    * Claim bookkeeping after ownership lands: stamp the routed run like a
    * claim, cancel any pending round-robin offer for the lead, retire
-   * unowned-lead alerts, fire owner_assigned. Best-effort in the caller.
+   * unowned-lead alerts, fire owner_assigned. On an already-assigned
+   * retry the idempotent parts still run but owner_assigned does not
+   * fire again. Best-effort in the caller.
    */
   applyBookkeeping: (
     contact: AssignmentContact,
     member: AssignmentMember,
-    runs: AssignmentRun[]
-  ) => Promise<void>;
+    runs: AssignmentRun[],
+    alreadyAssigned: boolean
+  ) => Promise<AssignmentBookkeepingResult>;
   /** Signed screenshot URLs the claim path would attach for this run. */
   screenshotUrls: (run: AssignmentRun) => Promise<string[]>;
   /** Text the assignee the lead details. True when the send landed. */
@@ -135,6 +166,294 @@ function whichList(label: string, names: string[]): string {
 
 function contactLabel(contact: AssignmentContact, fallback: string): string {
   return contact.display_name?.trim() || fallback;
+}
+
+/** The contact's phones (primary plus aliases) as deduped E.164. */
+export function assignmentLeadPhones(contact: AssignmentContact): string[] {
+  const phones = new Set<string>();
+  for (const raw of [contact.customer_e164, ...(contact.alias_e164s ?? [])]) {
+    const phone = normalizeE164(raw);
+    if (phone) phones.add(phone);
+  }
+  return [...phones];
+}
+
+function contextRecord(
+  context: Record<string, unknown> | null,
+  key: string
+): Record<string, unknown> {
+  const value = context?.[key];
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
+/**
+ * The lead phone a run belongs to, normalized to E.164. A parseable
+ * vars.lead_phone is the identity, even when it names someone else:
+ * ownership never binds to trigger.from, the sender of a text about
+ * another lead. Only an absent or unusable lead_phone falls back to
+ * trigger.from. Both sides normalize, so a formatted stored phone
+ * ("(870) 555-0107") still matches the contact's E.164.
+ */
+export function assignmentRunLeadPhone(
+  context: Record<string, unknown> | null
+): string | null {
+  const leadRaw = contextRecord(context, "vars").lead_phone;
+  const lead = normalizeE164(typeof leadRaw === "string" ? leadRaw : undefined);
+  if (lead) return lead;
+  const fromRaw = contextRecord(context, "trigger").from;
+  return normalizeE164(typeof fromRaw === "string" ? fromRaw : undefined);
+}
+
+export type AssignmentRunRow = {
+  id: string;
+  context: Record<string, unknown> | null;
+  updated_at?: string | null;
+};
+
+/**
+ * Merge the recent-run window with the direct live-offer scan: dedupe
+ * by run id, keep only runs whose normalized lead phone is one of the
+ * contact's phones, newest first. The live scan exists because a live
+ * offer can fall outside the recent window; the merge is what lets
+ * bookkeeping cancel it anyway.
+ */
+export function mergeAssignmentRunRows<T extends AssignmentRunRow>(
+  recent: T[],
+  live: T[],
+  phones: string[]
+): T[] {
+  const seen = new Set<string>();
+  const rows: T[] = [];
+  for (const row of [...recent, ...live]) {
+    if (seen.has(row.id)) continue;
+    seen.add(row.id);
+    const leadPhone = assignmentRunLeadPhone(row.context);
+    if (leadPhone && phones.includes(leadPhone)) rows.push(row);
+  }
+  const updatedAt = (row: T): string =>
+    typeof row.updated_at === "string" ? row.updated_at : "";
+  rows.sort((a, b) => updatedAt(b).localeCompare(updatedAt(a)));
+  return rows;
+}
+
+function isCadenceRun(run: AssignmentRun): boolean {
+  const trigger = contextRecord(run.context, "trigger");
+  return (
+    trigger.channel === "tag_changed" &&
+    typeof trigger.tag === "string" &&
+    trigger.tag.trim().toLowerCase() === "needs follow up"
+  );
+}
+
+/**
+ * A run with a claim offer still live with the team. Cadence follow-up
+ * runs are not lead offers: their offer is never cancelled here.
+ */
+function isLiveClaimOffer(run: AssignmentRun): boolean {
+  if (run.status !== "awaiting_agent" && run.status !== "queued") return false;
+  const routing = routingOfContext(run.context);
+  if (!routing || isCadenceRun(run)) return false;
+  return (
+    typeof routing.offer_deadline_ms === "number" ||
+    (typeof routing.offered === "string" && routing.offered.length > 0) ||
+    (Array.isArray(routing.offered_all) && routing.offered_all.length > 0)
+  );
+}
+
+/**
+ * The run the assignee details come from: the routed lead run, a live
+ * offer first, then the newest routed run. A newer cadence,
+ * conversation, or unrouted run for the same phone must not replace
+ * the parked lead run's template, vars, or screenshots. With no routed
+ * run, a run parked before route_to_team (it carries the flow's route
+ * step) wins over the plain newest run.
+ */
+export function selectAssignmentDetailsRun(
+  runs: AssignmentRun[]
+): AssignmentRun | null {
+  const routed = runs.filter(
+    (run) => routingOfContext(run.context) !== null && !isCadenceRun(run)
+  );
+  return (
+    routed.find((run) => isLiveClaimOffer(run)) ??
+    routed[0] ??
+    runs.find((run) => run.routeStep !== null) ??
+    runs[0] ??
+    null
+  );
+}
+
+/** One revision-CAS write against a run row. */
+export type AssignmentRunWrite = {
+  run: AssignmentRun;
+  routing: OfferRouting;
+  /** True cancels the live offer (status canceled); false only stamps. */
+  cancelOffer: boolean;
+};
+
+export type AssignmentBookkeepingIo = {
+  /**
+   * Write the routing stamp (and cancel the offer when asked) under a
+   * revision CAS. True only when the update actually matched a row;
+   * an error or a lost race is false, never a silent success.
+   */
+  writeRun: (write: AssignmentRunWrite) => Promise<boolean>;
+  /** Re-read one run after a lost CAS race; null when unreadable. */
+  rereadRun: (runId: string) => Promise<AssignmentRun | null>;
+};
+
+type RunWriteOutcome = {
+  stamped: boolean;
+  foreignClaim: boolean;
+  stillLive: boolean;
+};
+
+function claimRouting(
+  routing: OfferRouting,
+  member: AssignmentMember,
+  nowMs: number,
+  cancelOffer: boolean
+): OfferRouting {
+  const next: OfferRouting = { ...routing };
+  next.claimed_by = member.phone_e164;
+  next.claimed_name = member.name;
+  next.claimed_at_ms = nowMs;
+  if (cancelOffer) {
+    delete next.offer_deadline_ms;
+    delete next.offered;
+    delete next.offered_name;
+    delete next.offered_all;
+    delete next.offered_names;
+  }
+  return next;
+}
+
+/**
+ * One cancel or stamp write with its lost-race recovery: a write that
+ * matched no row re-reads the run once. A fresh row that already
+ * settled for the assignee (or lost its offer) counts as stamped; a
+ * fresh foreign claim stops older stamps; a fresh row still needing
+ * the write gets exactly one retry under its new revision. A cancel
+ * that still has not landed reports the offer as still live.
+ */
+async function writeRunWithReread(args: {
+  run: AssignmentRun;
+  routing: OfferRouting;
+  cancelOffer: boolean;
+  member: AssignmentMember;
+  nowMs: number;
+  io: AssignmentBookkeepingIo;
+}): Promise<RunWriteOutcome> {
+  const { member, nowMs, io, cancelOffer } = args;
+  const write = (run: AssignmentRun, routing: OfferRouting) =>
+    io.writeRun({
+      run,
+      routing: claimRouting(routing, member, nowMs, cancelOffer),
+      cancelOffer
+    });
+  if (await write(args.run, args.routing)) {
+    return { stamped: true, foreignClaim: false, stillLive: false };
+  }
+  const fresh = await io.rereadRun(args.run.id);
+  if (!fresh) {
+    return { stamped: false, foreignClaim: false, stillLive: cancelOffer };
+  }
+  const freshRouting = routingOfContext(fresh.context);
+  const foreignClaim = Boolean(
+    freshRouting?.claimed_by && freshRouting.claimed_by !== member.phone_e164
+  );
+  if (cancelOffer && !isLiveClaimOffer(fresh)) {
+    // The offer is gone. Settled for the assignee counts as stamped; a
+    // foreign settlement does not, and blocks older stamps.
+    return { stamped: !foreignClaim, foreignClaim, stillLive: false };
+  }
+  if (!cancelOffer && foreignClaim) {
+    return { stamped: false, foreignClaim: true, stillLive: false };
+  }
+  if (
+    !cancelOffer &&
+    freshRouting?.claimed_by === member.phone_e164 &&
+    typeof freshRouting.claimed_at_ms === "number"
+  ) {
+    return { stamped: true, foreignClaim: false, stillLive: false };
+  }
+  if (!freshRouting) {
+    return { stamped: false, foreignClaim: false, stillLive: false };
+  }
+  const retried = await write(fresh, freshRouting);
+  return {
+    stamped: retried,
+    foreignClaim,
+    stillLive: cancelOffer && !retried
+  };
+}
+
+/**
+ * Claim bookkeeping over the lead's runs, newest first: cancel every
+ * live claim offer (stamped like a claim by the assignee; an owner
+ * directive overrides a claim still pending finalization), and stamp
+ * the newest routed run like a claim. A run parked before route_to_team
+ * has no routing yet and is left alone: routing later sees the contact
+ * owner and sends the lead to the assignee instead of the rotation.
+ * Once a routed run is claimed by someone else, no older lead cycle is
+ * stamped over it; the contact owner is the reassignment record. An
+ * assignee claim that already carries its timestamp is left untouched,
+ * so a retry is idempotent. Cadence follow-up offers are not cancelled
+ * and a cadence claim never blocks the lead stamp.
+ */
+export async function applyAssignmentRunBookkeeping(args: {
+  runs: AssignmentRun[];
+  member: AssignmentMember;
+  nowMs: number;
+  io: AssignmentBookkeepingIo;
+}): Promise<AssignmentBookkeepingResult> {
+  const { runs, member, nowMs, io } = args;
+  let stampedRoutedRun = false;
+  let liveOfferStillLive = false;
+  let foreignClaimStop = false;
+  for (const run of runs) {
+    const routing = routingOfContext(run.context);
+    if (!routing) continue;
+    if (isLiveClaimOffer(run)) {
+      const outcome = await writeRunWithReread({
+        run,
+        routing,
+        cancelOffer: true,
+        member,
+        nowMs,
+        io
+      });
+      if (outcome.stamped) stampedRoutedRun = true;
+      if (outcome.foreignClaim) foreignClaimStop = true;
+      if (outcome.stillLive) liveOfferStillLive = true;
+      continue;
+    }
+    if (stampedRoutedRun || foreignClaimStop) continue;
+    if (routing.claimed_by && routing.claimed_by !== member.phone_e164) {
+      if (!isCadenceRun(run)) foreignClaimStop = true;
+      continue;
+    }
+    if (
+      routing.claimed_by === member.phone_e164 &&
+      typeof routing.claimed_at_ms === "number"
+    ) {
+      stampedRoutedRun = true;
+      continue;
+    }
+    const outcome = await writeRunWithReread({
+      run,
+      routing,
+      cancelOffer: false,
+      member,
+      nowMs,
+      io
+    });
+    if (outcome.stamped) stampedRoutedRun = true;
+    if (outcome.foreignClaim) foreignClaimStop = true;
+  }
+  return { liveOfferStillLive, stampedRoutedRun };
 }
 
 type LeadResolution =
@@ -319,46 +638,66 @@ export async function handleOwnerAssignment(
     return clarify("I couldn't assign that lead just now. Try again in a moment.");
   }
 
-  if (contact.owner_employee_id === assignee.id) {
-    return {
-      handled: true,
-      kind: "already_assigned",
-      replyText: `${label} is already assigned to ${assignee.name}.`,
-      leadName: label,
-      assigneeName: assignee.name
-    };
-  }
-  const previousOwner = contact.owner_employee_id
-    ? members.find((member) => member.id === contact.owner_employee_id) ?? null
-    : null;
+  const alreadyAssigned = contact.owner_employee_id === assignee.id;
+  const previousOwner =
+    !alreadyAssigned && contact.owner_employee_id
+      ? members.find((member) => member.id === contact.owner_employee_id) ??
+        null
+      : null;
 
-  try {
-    await deps.setContactOwner(contact, assignee);
-  } catch (err) {
-    console.error("owner assignment write", err);
-    return clarify("I couldn't assign that lead just now. Try again in a moment.");
+  if (!alreadyAssigned) {
+    try {
+      await deps.setContactOwner(contact, assignee);
+    } catch (err) {
+      console.error("owner assignment write", err);
+      return clarify(
+        "I couldn't assign that lead just now. Try again in a moment."
+      );
+    }
   }
 
-  // Ownership has landed. Everything below is best-effort: a failed
-  // stamp, details text, or screenshot sign must not un-assign the lead
-  // or tell the sender it failed.
+  // Ownership has landed (or already had). Everything below is
+  // best-effort: a failed stamp, details text, or screenshot sign must
+  // not un-assign the lead or tell the sender it failed. Bookkeeping
+  // runs on an already-assigned retry too, so a partial first success
+  // still gets its live offer cancelled, its stamp finished, and its
+  // unowned alerts retired; only the duplicate details text is skipped.
   let runs: AssignmentRun[] = [];
   try {
     runs = await deps.leadRuns(contact);
   } catch (err) {
     console.error("owner assignment runs", err);
   }
+  let bookkeeping: AssignmentBookkeepingResult | null = null;
   try {
-    await deps.applyBookkeeping(contact, assignee, runs);
+    bookkeeping = await deps.applyBookkeeping(
+      contact,
+      assignee,
+      runs,
+      alreadyAssigned
+    );
   } catch (err) {
     console.error("owner assignment bookkeeping", err);
+  }
+  const liveOfferNote = bookkeeping?.liveOfferStillLive
+    ? " The earlier claim offer for this lead is still live and could not be cancelled just now, so another teammate may still claim it. Text the assignment again in a moment to retry."
+    : "";
+
+  if (alreadyAssigned) {
+    return {
+      handled: true,
+      kind: "already_assigned",
+      replyText: `${label} is already assigned to ${assignee.name}.${liveOfferNote}`,
+      leadName: label,
+      assigneeName: assignee.name
+    };
   }
 
   let detailsNote = "";
   if (!assignee.phone_e164.trim()) {
     detailsNote = ` I couldn't text ${assignee.name} the details (no phone on file).`;
   } else {
-    const run = runs[0] ?? null;
+    const run = selectAssignmentDetailsRun(runs);
     let mediaUrls: string[] = [];
     if (run) {
       try {
@@ -390,7 +729,7 @@ export async function handleOwnerAssignment(
   return {
     handled: true,
     kind: "assigned",
-    replyText: `${label} is assigned to ${assignee.name}${wasNote}.${detailsNote}`,
+    replyText: `${label} is assigned to ${assignee.name}${wasNote}.${liveOfferNote}${detailsNote}`,
     leadName: label,
     assigneeName: assignee.name
   };

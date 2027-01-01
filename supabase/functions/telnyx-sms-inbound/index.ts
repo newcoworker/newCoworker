@@ -10,7 +10,10 @@ import {
   telnyxMessagingParticipants,
   telnyxMessagingPhoneString
 } from "../_shared/telnyx_messaging_payload.ts";
-import { normalizeE164 } from "../_shared/normalize_e164.ts";
+import {
+  e164LookupValues,
+  normalizeE164
+} from "../_shared/normalize_e164.ts";
 import {
   claimBlockedByOwner,
   claimGateSkipsRun,
@@ -28,7 +31,10 @@ import {
 } from "../_shared/do_not_contact.ts";
 import { postOwnerManualCorrection } from "../_shared/owner_manual_context.ts";
 import {
+  applyAssignmentRunBookkeeping,
+  assignmentLeadPhones,
   handleOwnerAssignment,
+  mergeAssignmentRunRows,
   type AssignmentMember,
   type AssignmentRun
 } from "../_shared/owner_assignment.ts";
@@ -6230,23 +6236,34 @@ serve(async (req: Request) => {
             if (mine.length !== 1) return "staff";
             const email = mine[0].email?.trim().toLowerCase();
             if (!email) return "staff";
-            const { data: bizRow2 } = await supabase
+            // A read error must not read as "not the owner": it throws
+            // into the clarify path so the sender is asked to try again
+            // instead of being refused as staff.
+            const { data: bizRow2, error: bizError } = await supabase
               .from("businesses")
               .select("owner_email")
               .eq("id", businessId)
               .maybeSingle();
+            if (bizError) {
+              throw new Error(`sender role business read: ${bizError.message}`);
+            }
             const ownerEmail = (
               bizRow2 as { owner_email?: string | null } | null
             )?.owner_email
               ?.trim()
               .toLowerCase();
             if (ownerEmail && ownerEmail === email) return "owner";
-            const { data: memberRow } = await supabase
+            const { data: memberRow, error: memberError } = await supabase
               .from("business_members")
               .select("role, status")
               .eq("business_id", businessId)
               .eq("email", email)
               .maybeSingle();
+            if (memberError) {
+              throw new Error(
+                `sender role membership read: ${memberError.message}`
+              );
+            }
             const membership = memberRow as {
               role?: string | null;
               status?: string | null;
@@ -6321,6 +6338,15 @@ serve(async (req: Request) => {
               .neq("telnyx_event_id", eventId)
               .order("created_at", { ascending: false })
               .limit(12);
+            // Same posture as the outbound leg: a failed inbound read
+            // treated as empty could resolve "this lead" from an older
+            // outbound name and assign the wrong contact, so it throws
+            // into the clarify path and assigns nothing.
+            if (inRes.error) {
+              throw new Error(
+                `recent inbound texts: ${inRes.error.message}`
+              );
+            }
             const stamped: Array<{ at: string; text: string }> = [];
             for (const row of outboundRows) {
               if (row.body?.trim()) {
@@ -6355,58 +6381,91 @@ serve(async (req: Request) => {
             }
           },
           leadRuns: async (contact): Promise<AssignmentRun[]> => {
-            const phones = [
-              contact.customer_e164,
-              ...((contact.alias_e164s ?? []) as string[])
-            ].filter((phone) => /^\+[0-9]{7,15}$/.test(phone));
+            const phones = assignmentLeadPhones(contact);
             if (phones.length === 0) return [];
-            const orFilter = [...new Set(phones)]
-              .flatMap((phone) => [
-                `context->vars->>lead_phone.eq.${phone}`,
-                `context->trigger->>from.eq.${phone}`
-              ])
+            // Stored lead phones are not always E.164: an extraction can
+            // keep "(870) 555-0107". The eq arms cover the canonical
+            // stored forms; the ilike arm matches the digit groups in
+            // order inside any formatting, and the merge below re-checks
+            // every row by normalized phone, so a loose server match
+            // never binds a run to the wrong lead. Phone values here
+            // are validated E.164 or digit groups, safe in an or().
+            const orFilter = phones
+              .flatMap((phone) => {
+                const digits = phone.slice(1);
+                const pattern =
+                  digits.length === 11 && digits.startsWith("1")
+                    ? `*${digits.slice(1, 4)}*${digits.slice(4, 7)}*${digits.slice(7)}*`
+                    : `*${digits}*`;
+                return [
+                  ...e164LookupValues(phone).flatMap((form) => [
+                    `context->vars->>lead_phone.eq.${form}`,
+                    `context->trigger->>from.eq.${form}`
+                  ]),
+                  `context->vars->>lead_phone.ilike.${pattern}`,
+                  `context->trigger->>from.ilike.${pattern}`
+                ];
+              })
               .join(",");
-            const { data, error } = await supabase
-              .from("ai_flow_runs")
-              .select("id, status, context, revision, flow_id")
-              .eq("business_id", businessId)
-              .or(orFilter)
-              .order("updated_at", { ascending: false })
-              .limit(20);
-            if (error) throw new Error(`lead runs: ${error.message}`);
             type RunRow = {
               id: string;
               status: string;
               context: Record<string, unknown> | null;
               revision: number;
               flow_id: string | null;
+              updated_at: string | null;
             };
-            const rows = ((data ?? []) as RunRow[]).filter((row) => {
-              const vars = (row.context?.vars ?? {}) as Record<string, unknown>;
-              const trigger = (row.context?.trigger ?? {}) as Record<
-                string,
-                unknown
-              >;
-              const leadPhone =
-                typeof vars.lead_phone === "string" && vars.lead_phone.trim()
-                  ? vars.lead_phone.trim()
-                  : typeof trigger.from === "string"
-                    ? trigger.from.trim()
-                    : "";
-              return phones.includes(leadPhone);
-            });
+            const runColumns =
+              "id, status, context, revision, flow_id, updated_at";
+            const recentRes = await supabase
+              .from("ai_flow_runs")
+              .select(runColumns)
+              .eq("business_id", businessId)
+              .or(orFilter)
+              .order("updated_at", { ascending: false })
+              .limit(20);
+            if (recentRes.error) {
+              throw new Error(`lead runs: ${recentRes.error.message}`);
+            }
+            // A live claim offer can fall outside the recent window
+            // (older than 20 phone matches, or pushed out by trigger
+            // matches for another lead), so live offers for this lead
+            // are queried directly by status and phone as well.
+            const liveRes = await supabase
+              .from("ai_flow_runs")
+              .select(runColumns)
+              .eq("business_id", businessId)
+              .in("status", ["awaiting_agent", "queued"])
+              .not("context->routing", "is", null)
+              .or(orFilter)
+              .order("updated_at", { ascending: false })
+              .limit(50);
+            if (liveRes.error) {
+              throw new Error(`lead live runs: ${liveRes.error.message}`);
+            }
+            const rows = mergeAssignmentRunRows(
+              (recentRes.data ?? []) as RunRow[],
+              (liveRes.data ?? []) as RunRow[],
+              phones
+            );
             for (const row of rows) runRevisions.set(row.id, row.revision);
-            // The newest run's flow route step carries the offer template
-            // and screenshot attach config the claim path would use.
-            let routeStep: AssignmentRun["routeStep"] = null;
-            const flowId = rows[0]?.flow_id;
-            if (flowId) {
-              const { data: flowRow } = await supabase
+            // Each run's flow route step carries the offer template and
+            // screenshot attach config the claim path would use; the
+            // details run is picked later, so every run needs its own.
+            const routeSteps = new Map<string, AssignmentRun["routeStep"]>();
+            const flowIds = [
+              ...new Set(
+                rows
+                  .map((row) => row.flow_id)
+                  .filter((flowId): flowId is string => Boolean(flowId))
+              )
+            ];
+            if (flowIds.length > 0) {
+              const { data: flowRows } = await supabase
                 .from("ai_flows")
-                .select("definition")
+                .select("id, definition")
                 .eq("business_id", businessId)
-                .eq("id", flowId)
-                .maybeSingle();
+                .in("id", flowIds);
               const findRouteStep = (node: unknown): AssignmentRun["routeStep"] => {
                 if (!node || typeof node !== "object") return null;
                 if (Array.isArray(node)) {
@@ -6437,129 +6496,140 @@ serve(async (req: Request) => {
                 }
                 return null;
               };
-              routeStep = findRouteStep(
-                (flowRow as { definition?: unknown } | null)?.definition
-              );
+              for (const flowRow of (flowRows ?? []) as Array<{
+                id: string;
+                definition?: unknown;
+              }>) {
+                routeSteps.set(flowRow.id, findRouteStep(flowRow.definition));
+              }
             }
-            return rows.map((row, index) => ({
+            return rows.map((row) => ({
               id: row.id,
               status: row.status,
               context: row.context,
-              routeStep: index === 0 ? routeStep : null
+              routeStep: routeSteps.get(row.flow_id ?? "") ?? null,
+              revision: row.revision,
+              updatedAt: row.updated_at,
+              flowId: row.flow_id
             }));
           },
-          applyBookkeeping: async (contact, member, runs) => {
+          applyBookkeeping: async (contact, member, runs, alreadyAssigned) => {
             const nowMs = Date.now();
             const nowIso = new Date(nowMs).toISOString();
-            let stampedRoutedRun = false;
-            for (const run of runs) {
-              if (!run.context) continue;
-              const routingRaw = run.context.routing;
-              const hasRouting =
-                routingRaw !== null &&
-                typeof routingRaw === "object" &&
-                !Array.isArray(routingRaw);
-              if (!hasRouting) continue;
-              const routing = parseRouting(routingRaw);
-              const trigger = (run.context.trigger ?? {}) as Record<
-                string,
-                unknown
-              >;
-              const isCadence =
-                trigger.channel === "tag_changed" &&
-                typeof trigger.tag === "string" &&
-                trigger.tag.trim().toLowerCase() === "needs follow up";
-              const liveOffer =
-                (run.status === "awaiting_agent" || run.status === "queued") &&
-                (typeof routing.offer_deadline_ms === "number" ||
-                  (typeof routing.offered === "string" &&
-                    routing.offered.length > 0) ||
-                  (Array.isArray(routing.offered_all) &&
-                    routing.offered_all.length > 0));
-              const revision = runRevisions.get(run.id);
-              if (revision === undefined) continue;
-              if (liveOffer && !isCadence) {
-                // Cancel the pending round-robin offer, stamped like a
-                // claim by the assignee. An owner directive overrides a
-                // claim still pending finalization, so unlike the
-                // dashboard claim bookkeeping this does not skip a run
-                // another teammate had started claiming.
-                const nextRouting = { ...routing };
-                nextRouting.claimed_by = member.phone_e164;
-                nextRouting.claimed_name = member.name;
-                nextRouting.claimed_at_ms = nowMs;
-                delete nextRouting.offer_deadline_ms;
-                delete nextRouting.offered;
-                delete nextRouting.offered_name;
-                delete nextRouting.offered_all;
-                delete nextRouting.offered_names;
-                const { error } = await supabase
-                  .from("ai_flow_runs")
-                  .update({
-                    status: "canceled",
-                    context: {
-                      ...run.context,
-                      routing: nextRouting,
-                      canceled: {
-                        by: "owner_assignment",
-                        at: nowIso,
-                        from_status: run.status
-                      }
-                    },
-                    claimed_at: null,
-                    respond_by_at: null,
-                    awaiting_agent_e164: null,
-                    updated_at: nowIso
-                  })
-                  .eq("id", run.id)
-                  .eq("business_id", businessId)
-                  .eq("revision", revision)
-                  .in("status", ["awaiting_agent", "queued"])
-                  .select("id");
-                if (error) console.error("owner assignment offer cancel", error);
-                stampedRoutedRun = true;
-              } else if (
-                !stampedRoutedRun &&
-                (!routing.claimed_by || routing.claimed_by === member.phone_e164)
-              ) {
-                // Stamp the newest routed run like a claim. A run parked
-                // before route_to_team has no routing yet and is left
-                // alone: routing later sees the contact owner and sends
-                // the lead to the assignee instead of the rotation. A
-                // terminal run another teammate already claimed keeps
-                // its claim stamp; the contact owner above is the
-                // reassignment record.
-                const nextRouting = { ...routing };
-                nextRouting.claimed_by = member.phone_e164;
-                nextRouting.claimed_name = member.name;
-                nextRouting.claimed_at_ms = nowMs;
-                const { error } = await supabase
-                  .from("ai_flow_runs")
-                  .update({
-                    context: { ...run.context, routing: nextRouting },
-                    updated_at: nowIso
-                  })
-                  .eq("id", run.id)
-                  .eq("business_id", businessId)
-                  .eq("revision", revision)
-                  .select("id");
-                if (error) console.error("owner assignment run stamp", error);
-                stampedRoutedRun = true;
+            // The decision logic (which runs cancel, stamp, or stop)
+            // lives in applyAssignmentRunBookkeeping; this closure only
+            // wires its revision-CAS writes and the one re-read a lost
+            // race gets. A write counts only when it matched a row.
+            const result = await applyAssignmentRunBookkeeping({
+              runs,
+              member,
+              nowMs,
+              io: {
+                writeRun: async ({ run, routing, cancelOffer }) => {
+                  const revision = runRevisions.get(run.id) ?? run.revision;
+                  if (revision === undefined) return false;
+                  const context = {
+                    ...(run.context ?? {}),
+                    routing,
+                    ...(cancelOffer
+                      ? {
+                          canceled: {
+                            by: "owner_assignment",
+                            at: nowIso,
+                            from_status: run.status
+                          }
+                        }
+                      : {})
+                  };
+                  let query = supabase
+                    .from("ai_flow_runs")
+                    .update(
+                      cancelOffer
+                        ? {
+                            status: "canceled",
+                            context,
+                            claimed_at: null,
+                            respond_by_at: null,
+                            awaiting_agent_e164: null,
+                            updated_at: nowIso
+                          }
+                        : { context, updated_at: nowIso }
+                    )
+                    .eq("id", run.id)
+                    .eq("business_id", businessId)
+                    .eq("revision", revision);
+                  if (cancelOffer) {
+                    query = query.in("status", ["awaiting_agent", "queued"]);
+                  }
+                  const { data, error } = await query.select("id");
+                  if (error) {
+                    console.error("owner assignment run write", error);
+                    return false;
+                  }
+                  return (data ?? []).length > 0;
+                },
+                rereadRun: async (runId) => {
+                  const { data, error } = await supabase
+                    .from("ai_flow_runs")
+                    .select(
+                      "id, status, context, revision, flow_id, updated_at"
+                    )
+                    .eq("id", runId)
+                    .eq("business_id", businessId)
+                    .maybeSingle();
+                  if (error || !data) {
+                    if (error) {
+                      console.error("owner assignment run reread", error);
+                    }
+                    return null;
+                  }
+                  const row = data as {
+                    id: string;
+                    status: string;
+                    context: Record<string, unknown> | null;
+                    revision: number;
+                    flow_id: string | null;
+                    updated_at: string | null;
+                  };
+                  runRevisions.set(row.id, row.revision);
+                  return {
+                    id: row.id,
+                    status: row.status,
+                    context: row.context,
+                    routeStep: null,
+                    revision: row.revision,
+                    updatedAt: row.updated_at,
+                    flowId: row.flow_id
+                  };
+                }
+              }
+            });
+            try {
+              await retireLiveUnownedAlertsForLead(supabase, {
+                businessId,
+                leadE164: contact.customer_e164,
+                claimedByE164: member.phone_e164,
+                memberId: member.id,
+                nowIso
+              });
+            } catch (err) {
+              console.error("owner assignment alert retire", err);
+            }
+            // An already-assigned retry finishes the idempotent
+            // bookkeeping above but must not fire owner_assigned again.
+            if (!alreadyAssigned) {
+              try {
+                await enqueueContactEventRuns(supabase, businessId, {
+                  kind: "owner_assigned",
+                  contact: { e164: contact.customer_e164 },
+                  ownerName: member.name,
+                  dedupeKey: `ce:owner:${contact.customer_e164}:${member.id}:${eventId}`
+                });
+              } catch (err) {
+                console.error("owner assignment event enqueue", err);
               }
             }
-            await retireLiveUnownedAlertsForLead(supabase, {
-              businessId,
-              leadE164: contact.customer_e164,
-              claimedByE164: member.phone_e164,
-              memberId: member.id,
-              nowIso
-            });
-            await enqueueContactEventRuns(supabase, businessId, {
-              kind: "owner_assigned",
-              contact: { e164: contact.customer_e164 },
-              ownerName: member.name,
-              dedupeKey: `ce:owner:${contact.customer_e164}:${member.id}:${eventId}`
-            });
+            return result;
           },
           screenshotUrls: async (run) => {
             const vars = (run.context?.vars ?? {}) as Record<string, unknown>;
