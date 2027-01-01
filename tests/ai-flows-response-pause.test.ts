@@ -1050,6 +1050,52 @@ describe("wait-for-reply sequence pause (Item E)", () => {
       await pauseRunsOnEmailResponse(quiet.db, BIZ, "sam@example.com", NOW, "log-2", "1")
     ).toEqual({ pausedRuns: 0 });
   });
+
+  it("quoted email history does not make a digit answer substantive", async () => {
+    const emailRun = () =>
+      runRow({
+        context: { vars: { lead_email: "sam@example.com" }, trigger: { from: "clinic-sheet" } }
+      });
+    const quotes = [
+      "On Mon, Dec 29, 2026, Sam wrote:\nThanks for reaching out",
+      "> Thanks for reaching out",
+      "-----Original Message-----\nThanks for reaching out",
+      "From: Sam <sam@example.com>\nThanks for reaching out"
+    ];
+    for (const quote of quotes) {
+      const { db, calls } = makeDb([
+        { data: [emailRun()], error: null },
+        { data: [waitFlowRow("f1")], error: null }
+      ]);
+      expect(
+        await pauseRunsOnEmailResponse(
+          db,
+          BIZ,
+          "sam@example.com",
+          NOW,
+          "log-digit",
+          `1\n\n${quote}`
+        )
+      ).toEqual({ pausedRuns: 0 });
+      expect(calls.some((c) => c.name === "update")).toBe(false);
+    }
+
+    const { db } = makeDb([
+      { data: [emailRun()], error: null },
+      { data: [waitFlowRow("f1")], error: null },
+      { data: [{ id: "r1" }], error: null }
+    ]);
+    expect(
+      await pauseRunsOnEmailResponse(
+        db,
+        BIZ,
+        "sam@example.com",
+        NOW,
+        "log-thanks",
+        "Thanks, sounds good\n\nOn Mon, Dec 29, 2026, Sam wrote:\nEarlier text"
+      )
+    ).toEqual({ pausedRuns: 1 });
+  });
 });
 
 describe("isSubstantiveReplyText and odd definition shapes", () => {

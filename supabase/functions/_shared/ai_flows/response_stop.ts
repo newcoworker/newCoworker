@@ -97,6 +97,7 @@ import {
   readResponsePauseMs,
   readWaitSequencePauseMs,
   responsePauseUntilMs,
+  topReplyText,
   writeResponsePauseTrigger
 } from "../follow_up_cadence.ts";
 import { isTestModeTrigger } from "./test_mode.ts";
@@ -333,6 +334,8 @@ export async function pauseRunsOnResponse(
  * Same email match as the stop path (filter, never spliced into an or()
  * string). `triggerEmailId` is the email_log row that carried this reply,
  * recorded on the run for the same backstop exclusion as the SMS path.
+ * Only the sender-typed top of the email is judged substantive, never
+ * the quoted history below it, matching the worker backstop.
  * Never throws.
  */
 export async function pauseRunsOnEmailResponse(
@@ -366,7 +369,7 @@ export async function pauseRunsOnEmailResponse(
     const plans = await loadFlowPausePlans(
       supabase,
       [...new Set(runs.map((r) => r.flow_id))],
-      isSubstantiveReplyText(bodyText)
+      isSubstantiveReplyText(bodyText === undefined ? undefined : topReplyText(bodyText))
     );
     if (plans.size === 0) return PAUSE_NOOP;
     let paused = 0;
