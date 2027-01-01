@@ -18,8 +18,11 @@
  *
  * Digit claims ("1", "1, Name") stay on the offer parser. This module is
  * only the prose forms. A second line means the text is not a pure claim
- * command: the model sees the whole message. A text claim still does not
- * stop a Needs Follow Up cadence. That decision stays in claimLeadForCaller.
+ * command: the model sees the whole message. The one exception is an
+ * assign command with a forwarded lead under it, parsed by
+ * parseOwnerAssignmentCommand below for the deterministic SMS intercept.
+ * A text claim still does not stop a Needs Follow Up cadence. That
+ * decision stays in claimLeadForCaller.
  */
 
 export type OwnerClaimCommand = {
@@ -301,6 +304,94 @@ export function parseOwnerClaimCommand(text: string): OwnerClaimCommand | null {
   if (assign) return finish(assign[2] as string, assign[1] as string, true);
 
   return null;
+}
+
+export type OwnerAssignmentCommand = {
+  /** The lead as typed. Empty when `recentLead` is set. */
+  lead: string;
+  /** Null when the speaker assigns to themselves ("assign X to me"). */
+  teammate: string | null;
+  /** "this lead" / "this one": fill from the forwarded text or context. */
+  recentLead?: boolean;
+  /** "Name: ..." from the lines after the command, when present. */
+  forwardedName: string | null;
+  /** "Phone: ..." from the lines after the command, normalized to E.164. */
+  forwardedPhone: string | null;
+  /** Everything after the command line, trimmed ("" when single-line). */
+  forwardedText: string;
+};
+
+/** NANP normalization for a forwarded "Phone:" value; null when unusable. */
+function forwardedPhoneE164(raw: string): string | null {
+  const trimmed = raw.trim();
+  const digits = trimmed.replace(/\D/g, "");
+  if (trimmed.startsWith("+")) {
+    return digits.length >= 11 && digits.length <= 15 ? `+${digits}` : null;
+  }
+  if (digits.length === 10) return `+1${digits}`;
+  if (digits.length === 11 && digits.startsWith("1")) return `+${digits}`;
+  return null;
+}
+
+/**
+ * The assignment instruction an owner or manager texts, parsed from the
+ * FIRST line only so a forwarded lead may follow it:
+ *
+ *   Assign this lead to David:
+ *
+ *   New ShowcaseMLS Lead!
+ *   Name: Frederick Coleman
+ *   Phone: (870) 555-0107
+ *
+ * (Amy Laidlaw, 2026-12-31: the multiline text hit the staff reply gate
+ * with assistant replies off, so nothing was assigned and the parked run
+ * round-robined the lead overnight.) Unlike a claim sentence, where a
+ * second line means the model should see the whole message, an assign
+ * command's later lines are the lead being forwarded, so they are parsed
+ * for Name:/Phone: instead of dropping the command. The question guard
+ * stays: only a "can/could you assign ...?" request form counts, a bare
+ * "Assign X to Dave?" is a question, not an instruction.
+ */
+export function parseOwnerAssignmentCommand(
+  text: string
+): OwnerAssignmentCommand | null {
+  const lines = text.split(/\r\n|\r|\n/);
+  const firstIndex = lines.findIndex((line) => line.trim().length > 0);
+  if (firstIndex < 0) return null;
+  const first = (lines[firstIndex] as string)
+    .trim()
+    .replace(/^\[[^\]]{1,80}\]\s*/, "")
+    .replace(/^["\u201c\u201d']+|["\u201c\u201d']+$/g, "")
+    .trim();
+  if (/\?\s*$/.test(first) && !/^(?:can|could) you\b/i.test(first)) return null;
+  const assign = first.match(ASSIGN_RE);
+  if (!assign) return null;
+  const parsed = finish(assign[2] as string, assign[1] as string, true);
+  if (!parsed) return null;
+
+  const forwardedText = lines
+    .slice(firstIndex + 1)
+    .join("\n")
+    .trim();
+  let forwardedName: string | null = null;
+  let forwardedPhone: string | null = null;
+  if (forwardedText) {
+    const nameMatch = forwardedText.match(/^(?:name|lead)\s*:\s*(.+)$/im);
+    if (nameMatch) {
+      const candidate = cleanClaimLead(nameMatch[1] as string);
+      if (looksLikePersonName(candidate)) forwardedName = candidate;
+    }
+    const phoneMatch = forwardedText.match(/^phone\s*:\s*([+()\-.\d ]+)$/im);
+    if (phoneMatch) forwardedPhone = forwardedPhoneE164(phoneMatch[1] as string);
+  }
+  return {
+    lead: parsed.lead,
+    teammate: parsed.teammate,
+    ...(parsed.recentLead ? { recentLead: true } : {}),
+    forwardedName,
+    forwardedPhone,
+    forwardedText
+  };
 }
 
 function tidyContextName(raw: string): string | null {
