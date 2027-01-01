@@ -4,11 +4,13 @@ import { describe, expect, it } from "vitest";
 import {
   ambiguousClaimText,
   ambiguousPassText,
+  answerWordAskBackText,
   bareDigitAmbiguityText,
   claimAckText,
   isCompoundNameMatch,
   isOfferAnswerText,
   isStrictNameMatch,
+  leadShortLabel,
   matchNamedOfferReply,
   matchOfferByLeadName,
   offerReplyKind,
@@ -824,5 +826,89 @@ describe("round 5 hardening: reversed mixed, answer phrases, reason phrases", ()
     }
     expect(isPlausibleNamedOfferReply("Jane Smyth!")).toBe(true);
     expect(isPlausibleNamedOfferReply("Jane Smyth?")).toBe(true);
+  });
+});
+
+describe("round 6 Bugbot: answer-word gate, short label, Will", () => {
+  const pending = [
+    { runId: "run-jane", leadLabel: "Jane Smith" },
+    { runId: "run-bob", leadLabel: "Bob Example" }
+  ];
+
+  it("1: the webhook gates answer words like a bare digit", () => {
+    const inbound = readFileSync(
+      join(__dirname, "..", "supabase/functions/telnyx-sms-inbound/index.ts"),
+      "utf8"
+    );
+    expect(inbound).toContain(
+      'answerWordAskBackText("1", claimTf.timeframe, combined)'
+    );
+    expect(inbound).toContain(
+      'answerWordAskBackText("2", claimTf.timeframe, candidates)'
+    );
+    // Several pending leads: "1, yes" asks like a bare "1", in the
+    // wording of what is pending, whatever the surfaces are.
+    const several = [
+      { runId: "offer-1", leadLabel: "Jane Smith" },
+      { runId: "alert-1", leadLabel: "Bob Example" },
+      { runId: "booking-1", leadLabel: "Cara Example" }
+    ];
+    expect(answerWordAskBackText("1", "yes", several)).toContain(
+      "You have 3 unclaimed leads"
+    );
+    const spokeSeveral = several.map((c) => ({ ...c, spokeCheck: true }));
+    expect(answerWordAskBackText("1", "yes", spokeSeveral)).toContain(
+      "waiting on a spoke check"
+    );
+    // One pending lead, or a reply that names or annotates, never asks.
+    expect(answerWordAskBackText("1", "yes", [several[0]])).toBeNull();
+    expect(answerWordAskBackText("1", "Jane", several)).toBeNull();
+    expect(answerWordAskBackText("1", "20 min", several)).toBeNull();
+    // "2, no" asks when any pending lead is a spoke check, and keeps
+    // the bare-pass exemption when every pending lead is a claim offer.
+    const mixed = [several[0], { ...several[1], spokeCheck: true }];
+    expect(answerWordAskBackText("2", "no", mixed)).toContain("You have 2 leads waiting");
+    expect(answerWordAskBackText("2", "no", spokeSeveral)).toContain(
+      "waiting on a spoke check"
+    );
+    expect(answerWordAskBackText("2", "no", several)).toBeNull();
+    expect(answerWordAskBackText("2", "no", [spokeSeveral[0]])).toBeNull();
+    expect(answerWordAskBackText("2", "out of town", mixed)).toBeNull();
+  });
+
+  it("2: the suggested short label round-trips through strict matching", () => {
+    for (const [label, short] of [
+      ["O Brien Smith", "O Brien Smith"],
+      ["O'Brien Smith", "O'Brien"],
+      ["J Smith", "J Smith"],
+      ["Yes Smith", "Yes Smith"],
+      ["Daniel Villanueva", "Daniel"]
+    ] as const) {
+      expect(leadShortLabel(label), label).toBe(short);
+      const spoke = [{ runId: "run-1", leadLabel: label, spokeCheck: true }];
+      expect(matchNamedOfferReply(spoke, short, "1"), label).toMatchObject({
+        kind: "one",
+        runId: "run-1"
+      });
+      expect(matchNamedOfferReply(spoke, short, "2"), label).toMatchObject({
+        kind: "one",
+        runId: "run-1"
+      });
+    }
+    const claimAsk = unmatchedClaimText("Zebra", ["O Brien Smith"], undefined, "spoke_check");
+    expect(claimAsk).toContain('Reply "1, O Brien Smith" for yes');
+    expect(claimAsk).toContain('"2, O Brien Smith" for no');
+    const passAsk = unmatchedPassText("Zebra", ["O Brien Smith"], "spoke_check");
+    expect(passAsk).toContain('Reply "2, O Brien Smith" for no');
+  });
+
+  it("3: capitalized Will is a name, lowercase will stays a reason", () => {
+    expect(isPlausibleNamedOfferReply("Will", pending)).toBe(true);
+    expect(isPlausibleNamedOfferReply("Will Smith", pending)).toBe(true);
+    expect(isPlausibleNamedOfferReply("will", pending)).toBe(false);
+    expect(isPlausibleNamedOfferReply("will smith", pending)).toBe(false);
+    expect(isPlausibleNamedOfferReply("Will Call Later", pending)).toBe(false);
+    expect(isPlausibleNamedOfferReply("Busy", pending)).toBe(false);
+    expect(isPlausibleNamedOfferReply("Not Interested", pending)).toBe(false);
   });
 });

@@ -539,7 +539,19 @@ const PASS_REASON_WORDS = new Set([
  * newest offer with the name stored as the reason. Lowercase text and
  * capitalized reasons ("2, Not Interested", "2, Out Of Town") still
  * pass the newest offer with that reason.
+ *
+ * One reason word is also an ordinary given name (Bugbot, PR #2599
+ * round 6): "will" sits in PASS_REASON_WORDS for reason fragments, but
+ * capitalized in the original reply it is the name Will, so "2, Will"
+ * and "2, Will Smith" matching no pending lead ask again instead of
+ * passing the newest with the name as the reason. Lowercase "will"
+ * stays a reason, and a capitalized reason phrase that merely contains
+ * it ("2, Will Call Later") still passes, because the other words are
+ * reason words that are not names.
  */
+/** Reason words that are also given names when capitalized (see above). */
+const NAME_CAPABLE_REASON_WORDS = new Set(["will"]);
+
 const PASS_REASON_PHRASES = new Set([
   "no way",
   "sounds good",
@@ -565,6 +577,9 @@ export function isPlausibleNamedOfferReply(
   }
   const tokens = normalizeLeadName(text).split(" ").filter(Boolean);
   return (
-    tokens.join("").length >= 2 && tokens.every((token) => !PASS_REASON_WORDS.has(token))
+    tokens.join("").length >= 2 &&
+    tokens.every(
+      (token) => !PASS_REASON_WORDS.has(token) || NAME_CAPABLE_REASON_WORDS.has(token)
+    )
   );
 }

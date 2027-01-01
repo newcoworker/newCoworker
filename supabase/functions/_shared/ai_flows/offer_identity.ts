@@ -82,11 +82,22 @@ export function leadPhoneFromVars(vars: Record<string, unknown> | undefined): st
  * The shortest thing a teammate would actually type: the lead's first name.
  * Used only to SUGGEST a reply ("Reply 1, Daniel"); matching accepts far more
  * than this, so a teammate who types the surname or the full name is fine.
+ *
+ * The suggestion must round-trip through the strict matcher, or following
+ * our own prompt can never resolve (Bugbot, PR #2599 round 6): the first
+ * whitespace token of "O Brien Smith" is "O", which strict matching rejects
+ * as a one-letter fragment, and "Yes" in "Yes Smith" is an answer word the
+ * matcher refuses to name-match at all. When the first token cannot stand
+ * alone that way, suggest the full name instead; "O'Brien Smith" keeps the
+ * punctuated first token, which strict-matches as typed.
  */
 export function leadShortLabel(label: string): string {
   const trimmed = label.trim();
   const space = trimmed.search(/\s/);
-  return space === -1 ? trimmed : trimmed.slice(0, space);
+  if (space === -1) return trimmed;
+  const short = trimmed.slice(0, space);
+  const squashed = short.replace(/[^\p{L}\p{N}]/gu, "");
+  return squashed.length < 2 || isOfferAnswerText(short) ? trimmed : short;
 }
 
 /**
@@ -537,6 +548,32 @@ export function bareDigitAmbiguityText(
     `You have ${labels.length} unclaimed leads: ${joinLabels(labels)}. ` +
     'Reply "1, <name>" to say which one you are taking.'
   );
+}
+
+/**
+ * Ask-back text when a comma'd ANSWER word ("1, yes" / "2, no") arrives
+ * while several leads are pending, or null when the digit may act.
+ *
+ * An answer word names nobody, so the reply carries exactly as much
+ * information as the bare digit and must pass the same ambiguity gate
+ * (Bugbot, PR #2599 round 6): a bare "1" asks which lead when several
+ * offers, alerts, or bookings are pending (the caller passes that combined
+ * set), and a bare "2" asks when any pending lead is a spoke check, since
+ * a spoke no is lead-specific. Passing on claim offers stays exempt, like
+ * the bare "2": it retires the sender rather than assigning anyone, so
+ * "2, no" with only claim offers pending still passes the newest. A named
+ * reply, an ETA, and a pass reason are not answer words and never ask
+ * here; they already say which lead or annotate the newest offer.
+ */
+export function answerWordAskBackText(
+  digit: "1" | "2",
+  text: string,
+  candidates: readonly OfferCandidate[]
+): string | null {
+  if (!isOfferAnswerText(text) || candidates.length <= 1) return null;
+  const kind = offerReplyKind(candidates);
+  if (digit === "2" && kind === "claim") return null;
+  return bareDigitAmbiguityText(askBackLabels(candidates), kind);
 }
 
 /**

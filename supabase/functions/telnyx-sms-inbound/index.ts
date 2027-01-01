@@ -99,6 +99,7 @@ import {
 import {
   ambiguousClaimText,
   ambiguousPassText,
+  answerWordAskBackText,
   askBackLabels,
   bareDigitAmbiguityText,
   claimAckText,
@@ -5059,8 +5060,9 @@ serve(async (req: Request) => {
         let resolvedOffer: { run: LiveOfferRun; broadcast: boolean } | undefined;
         let ackLeadLabel: string | undefined;
         let ackKind: OfferReplyKind | undefined;
-        // An answer word ("1, yes") is not an ETA and names nobody: the
-        // digit answers the newest offer, exactly like a bare "1".
+        // An answer word ("1, yes") is not an ETA and names nobody: it
+        // behaves exactly like a bare "1", ambiguity gate included (see
+        // answerWordAskBackText in the digit branches below).
         let effectiveTimeframe = isOfferAnswerText(claimTf.timeframe)
           ? ""
           : claimTf.timeframe;
@@ -5116,6 +5118,68 @@ serve(async (req: Request) => {
             }))
           ]);
           if (combined.length > 0) {
+            // An answer word ("1, yes") names nobody, so it goes through
+            // the bare-"1" ambiguity gate over offers, alerts, and
+            // bookings together: several pending asks which lead instead
+            // of silently claiming the newest (Bugbot, PR #2599 round 6).
+            const answerAsk = answerWordAskBackText("1", claimTf.timeframe, combined);
+            if (answerAsk) {
+              return await consumeAmbiguousOfferReply({
+                supabase,
+                businessId,
+                from,
+                ackTo: to,
+                eventId,
+                envelope,
+                telnyxApiKey,
+                messagingProfileId,
+                smsFromE164,
+                text: answerAsk
+              });
+            }
+            // Exactly one pending surface and it is an alert or a booking:
+            // a bare "1" claims it here, so "1, yes" does too, rather than
+            // falling through to the late-claim scan. A single offer falls
+            // through to tryAgentClaimWithTimeframe below, unnamed.
+            if (isOfferAnswerText(claimTf.timeframe) && combined.length === 1) {
+              const only = combined[0];
+              if (only.runId.startsWith(ALERT_CANDIDATE_PREFIX)) {
+                const alertId = only.runId.slice(ALERT_CANDIDATE_PREFIX.length);
+                const picked = alertCands.find((a) => a.alertId === alertId);
+                if (picked) {
+                  return await consumeAlertClaim({
+                    supabase,
+                    businessId,
+                    from,
+                    ackTo: to,
+                    eventId,
+                    envelope,
+                    telnyxApiKey,
+                    messagingProfileId,
+                    smsFromE164,
+                    candidate: picked
+                  });
+                }
+              }
+              if (only.runId.startsWith(BOOKING_CANDIDATE_PREFIX)) {
+                const offerId = only.runId.slice(BOOKING_CANDIDATE_PREFIX.length);
+                const picked = bookingCands.find((b) => b.offerId === offerId);
+                if (picked) {
+                  return await consumeBookingClaim({
+                    supabase,
+                    businessId,
+                    from,
+                    ackTo: to,
+                    eventId,
+                    envelope,
+                    telnyxApiKey,
+                    messagingProfileId,
+                    smsFromE164,
+                    candidate: picked
+                  });
+                }
+              }
+            }
             // A reversed reply already identified its candidate(s) by
             // whole-word match; act on those ids only. Rematching the typed
             // name here would flatten punctuation and could claim a
@@ -5222,15 +5286,35 @@ serve(async (req: Request) => {
           // Does the comma'd text name one of this teammate's live offers?
           // "2, Jane" is a no (spoke check) or a pass (claim offer) for
           // Jane only, resolved on a full first-name or full-name match.
-          // A pass reason ("2, out of town") or an answer word ("2, no")
-          // names nobody and keeps the older behavior: pass the newest
-          // offer with the text as the reason. But a plausible name that
+          // A pass reason ("2, out of town") names nobody and keeps the
+          // older behavior: pass the newest offer with the text as the
+          // reason. An answer word ("2, no") names nobody either, but it
+          // behaves exactly like a bare "2", so with several pending
+          // leads where any is a spoke check it asks which lead the no
+          // is for instead of passing the newest (Bugbot, PR #2599
+          // round 6); all-claim pending keeps the bare pass exemption.
+          // But a plausible name that
           // matches no live offer asks again below, exactly like the
           // named "1" path: falling through would reject the newest
           // offer for a mistyped or stale name.
           // Alerts and bookings have nothing to pass, so only offers join.
           const liveOffers = await findLiveOfferRunsFor(supabase, businessId, from);
           const candidates = collapseOfferCandidates(liveOffers.map((o) => o.candidate));
+          const answerAsk = answerWordAskBackText("2", claimTf.timeframe, candidates);
+          if (answerAsk) {
+            return await consumeAmbiguousOfferReply({
+              supabase,
+              businessId,
+              from,
+              ackTo: to,
+              eventId,
+              envelope,
+              telnyxApiKey,
+              messagingProfileId,
+              smsFromE164,
+              text: answerAsk
+            });
+          }
           const match = nameFirstMatchedRunIds
             ? resolvedNameFirstMatch(candidates, nameFirstMatchedRunIds)
             : matchNamedOfferReply(candidates, claimTf.timeframe, "2");
