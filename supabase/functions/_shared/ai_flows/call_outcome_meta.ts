@@ -163,22 +163,113 @@ export function answeredByFromReachContext(
 }
 
 /**
- * The proven answerer named in a run's vars, or null. Scans every
- * `<outcome>_answered_by` companion whose outcome is "transferred": the
- * fallback "a teammate" is not a name, and an answered_by beside any other
- * outcome is stale from an earlier attempt and must not be repeated.
+ * When a transferred outcome's answered_by was stamped, beside the
+ * companion itself. Internal bookkeeping, not a declared template var: a
+ * flow can hold more than one proven transfer under separate outcome
+ * vars, and this stamp is what lets a later alert name the teammate from
+ * the most recent handoff instead of whichever companion happens to sit
+ * first in the vars object.
+ */
+export function callOutcomeAnsweredByAtVar(outcomeVar: string): string {
+  return `${outcomeVar}_answered_by_at`;
+}
+
+function parseTimestampMs(value: unknown): number | null {
+  if (typeof value !== "string") return null;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+/**
+ * The answered_by a wait_for_call finish writes. The finish only knows
+ * the coarse outcome, but a linked inbound reach handoff may already
+ * have resumed this run as "transferred" with the proven answerer (and
+ * its stamp) stored beside saveAs: that name must survive the finish.
+ * Only when no answerer was stored does the finish fall back to
+ * "a teammate" (transferred) or blank (anything else, so a stale name
+ * from an earlier attempt reusing saveAs is never repeated).
+ */
+export function waitFinishAnsweredBy(
+  outcome: string,
+  existing: unknown,
+  existingAt: unknown,
+  nowIso: string
+): { answeredBy: string; answeredByAt: string } {
+  if (outcome !== "transferred") return { answeredBy: "", answeredByAt: "" };
+  const stored = typeof existing === "string" ? existing.trim() : "";
+  const keepStamp = stored !== "" && parseTimestampMs(existingAt) !== null;
+  return {
+    answeredBy: stored || UNKNOWN_HANDOFF_ANSWERER,
+    answeredByAt: keepStamp ? (existingAt as string) : nowIso
+  };
+}
+
+/**
+ * The proven answerer named in a run's vars, or null. The fallback
+ * "a teammate" is not a name, and an answered_by beside any outcome
+ * other than "transferred" is stale from an earlier attempt and must
+ * not be repeated.
+ *
+ * A flow can keep more than one transferred companion, so the pick is
+ * never object order: when the caller knows which outcome var the
+ * current step or alert references, that companion alone decides (an
+ * unknown answerer there names nobody, never an earlier teammate).
+ * Otherwise the most recent transfer by its answered_by_at stamp
+ * decides, and a latest transfer whose answerer is unknown also names
+ * nobody. Several transfers with no usable stamp order are ambiguous,
+ * so nobody is named rather than guessing the wrong teammate.
  */
 export function liveHandoffAnsweredBy(
-  vars: Record<string, unknown>
+  vars: Record<string, unknown>,
+  outcomeVar?: string
 ): string | null {
+  const provenName = (value: unknown): string | null => {
+    const name = typeof value === "string" ? value.trim() : "";
+    return name && name !== UNKNOWN_HANDOFF_ANSWERER ? name : null;
+  };
+  if (outcomeVar !== undefined) {
+    if (vars[outcomeVar] !== "transferred") return null;
+    return provenName(vars[`${outcomeVar}_answered_by`]);
+  }
+  const candidates: { name: string | null; atMs: number | null }[] = [];
   for (const [key, value] of Object.entries(vars)) {
     if (!key.endsWith("_answered_by")) continue;
-    const outcomeVar = key.slice(0, -"_answered_by".length);
-    if (vars[outcomeVar] !== "transferred") continue;
-    const name = typeof value === "string" ? value.trim() : "";
-    if (name && name !== UNKNOWN_HANDOFF_ANSWERER) return name;
+    const candidateVar = key.slice(0, -"_answered_by".length);
+    if (vars[candidateVar] !== "transferred") continue;
+    candidates.push({
+      name: provenName(value),
+      atMs: parseTimestampMs(vars[callOutcomeAnsweredByAtVar(candidateVar)])
+    });
   }
-  return null;
+  if (candidates.length === 0) return null;
+  if (candidates.length === 1) return candidates[0].name;
+  if (candidates.some((c) => c.atMs === null)) return null;
+  const latestMs = Math.max(...candidates.map((c) => c.atMs as number));
+  const winners = candidates.filter((c) => c.atMs === latestMs);
+  const winnerNames = new Set(winners.map((c) => c.name));
+  return winnerNames.size === 1 ? winners[0].name : null;
+}
+
+/**
+ * The single call outcome var an alert template references, via
+ * {{vars.<outcome>}} or {{vars.<outcome>_answered_by}}, or undefined
+ * when it references none or several (recency then decides). A
+ * reference only counts when that outcome's answered_by companion is
+ * actually present in vars, so {{vars.lead_name}} never matches.
+ */
+function referencedOutcomeVar(
+  template: string | undefined,
+  vars: Record<string, unknown>
+): string | undefined {
+  const refs = new Set<string>();
+  for (const match of template?.matchAll(/\{\{\s*vars\.([A-Za-z0-9_]+)\s*\}\}/g) ?? []) {
+    const ref = match[1];
+    const base = ref.endsWith("_answered_by")
+      ? ref.slice(0, -"_answered_by".length)
+      : ref;
+    if (vars[`${base}_answered_by`] !== undefined) refs.add(base);
+  }
+  return refs.size === 1 ? [...refs][0] : undefined;
 }
 
 /**
@@ -191,16 +282,23 @@ export function liveHandoffAnsweredBy(
  */
 export function nameLiveHandoffTeammate(
   text: string,
-  vars: Record<string, unknown>
+  vars: Record<string, unknown>,
+  template?: string
 ): string {
-  const name = liveHandoffAnsweredBy(vars);
+  const name = liveHandoffAnsweredBy(vars, referencedOutcomeVar(template, vars));
   if (!name) return text;
   const substituted = text.replace(
     /\b(connected(?:[^.\n]*?)\bto )a teammate\b/gi,
-    `$1${name}`
+    (_match, prefix: string) => `${prefix}${name}`
   );
   if (substituted !== text) return substituted;
-  if (text.includes(name)) return text;
+  // Skip the appended line only when the copy already names the answerer
+  // as a whole name. A substring match is not a mention: the lead
+  // "Gabrielle Motamed" contains "Gabrielle Mota", and skipping there
+  // would leave the alert never saying who was connected.
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const wholeName = new RegExp(`(?<![A-Za-z0-9_])${escaped}(?![A-Za-z0-9_])`, "i");
+  if (wholeName.test(text)) return text;
   return `${text}\nConnected live to ${name}.`;
 }
 

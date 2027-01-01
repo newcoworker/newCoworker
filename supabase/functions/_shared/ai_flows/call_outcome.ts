@@ -29,6 +29,7 @@
 
 import {
   callOutcomeAnsweredBy,
+  callOutcomeAnsweredByAtVar,
   callOutcomeCompanionVars,
   callOutcomeLabel
 } from "./call_outcome_meta.ts";
@@ -599,6 +600,12 @@ export async function resumeFlowRunWithCallOutcome(
         [reasonVar]: reason ?? "",
         [labelVar]: callOutcomeLabel(outcome, reason),
         [answeredByVar]: callOutcomeAnsweredBy(outcome, answeredBy),
+        // When this transfer landed, so a later alert holding several
+        // transferred companions names the most recent answerer, never
+        // whichever companion sits first in the vars object. Blanked
+        // with the name on every non-transferred outcome.
+        [callOutcomeAnsweredByAtVar(saveAs)]:
+          outcome === "transferred" ? new Date().toISOString() : "",
         [marker]: "1"
       },
       waiting_call: {

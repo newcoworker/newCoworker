@@ -288,9 +288,11 @@ import {
 import {
   CALL_REASON,
   callOutcomeAnsweredBy,
+  callOutcomeAnsweredByAtVar,
   callOutcomeCompanionVars,
   callOutcomeLabel,
-  nameLiveHandoffTeammate
+  nameLiveHandoffTeammate,
+  waitFinishAnsweredBy
 } from "../_shared/ai_flows/call_outcome_meta.ts";
 import {
   waitCallFinishedOwnership,
@@ -17253,7 +17255,21 @@ async function waitForCallStep(
       callOutcomeCompanionVars(action.saveAs);
     scope.vars[waitReasonVar] = "";
     scope.vars[waitLabelVar] = callOutcomeLabel(outcome);
-    scope.vars[waitAnsweredByVar] = callOutcomeAnsweredBy(outcome);
+    // A linked inbound reach handoff may have resumed this run as
+    // "transferred" with the proven answerer already stored beside
+    // saveAs. The finish knows only the coarse outcome, so it must keep
+    // that name (and its stamp) instead of rewriting it to the
+    // "a teammate" fallback; only a finish with no stored answerer
+    // falls back or blanks.
+    const waitAnsweredByAtVar = callOutcomeAnsweredByAtVar(action.saveAs);
+    const finishedAnsweredBy = waitFinishAnsweredBy(
+      outcome,
+      scope.vars[waitAnsweredByVar],
+      scope.vars[waitAnsweredByAtVar],
+      new Date().toISOString()
+    );
+    scope.vars[waitAnsweredByVar] = finishedAnsweredBy.answeredBy;
+    scope.vars[waitAnsweredByAtVar] = finishedAnsweredBy.answeredByAt;
     scope.vars[action.marker] = "1";
     // The standard fields are always published (as "none"), so count only the
     // ones the AI genuinely came away with.
@@ -17914,6 +17930,7 @@ async function placeAiCallStep(
     // Refusals never connected anyone; clearing here keeps a retry attempt
     // from inheriting the previous attempt's answerer.
     scope.vars[answeredByVar] = callOutcomeAnsweredBy(outcome);
+    scope.vars[callOutcomeAnsweredByAtVar(action.saveAs)] = "";
     scope.vars[action.marker] = "1";
   };
 
@@ -19361,7 +19378,8 @@ async function routeToTeamStep(
         agentScope(scope, agent, formatInTimeZone(deadlineMs, offerWindow?.timezone || "UTC")),
         { collapseEmpty: true }
       ),
-      scope.vars
+      scope.vars,
+      action.offerTemplate
     );
     // If this teammate ALREADY holds a live offer from another run, lead with
     // a heads-up: a single "1" only answers the newest offer, so without it
@@ -19438,7 +19456,8 @@ async function maybeOwnerDirect(
   scope.vars.claimed_agent_eta_minutes = "0";
   const body = nameLiveHandoffTeammate(
     renderTemplate(action.ownerDirectTemplate, scope, { collapseEmpty: true }),
-    scope.vars
+    scope.vars,
+    action.ownerDirectTemplate
   );
   appendActionTaken(
     scope,
@@ -20130,7 +20149,8 @@ async function routeBroadcastStep(
         renderTemplate(action.offerTemplate, agentScope(scope, agent, deadlineText), { collapseEmpty: true }),
         scope.vars
       ),
-      scope.vars
+      scope.vars,
+      action.offerTemplate
     );
     // Same multi-offer heads-up as the single path, per recipient.
     const alreadyPending = await countOtherLiveOffers(supabase, run, agent.phone);
@@ -21550,7 +21570,8 @@ async function ownerDirectResume(
   const alertBody = action.ownerDirectTemplate
     ? nameLiveHandoffTeammate(
         renderTemplate(action.ownerDirectTemplate, scope, { collapseEmpty: true }),
-        scope.vars
+        scope.vars,
+        action.ownerDirectTemplate
       )
     : "";
   const nudges = typeof routing.owner_nudges === "number" ? routing.owner_nudges : 0;

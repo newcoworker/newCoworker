@@ -5,7 +5,8 @@ import {
   callOutcomeAnsweredBy,
   callOutcomeCompanionVars,
   liveHandoffAnsweredBy,
-  nameLiveHandoffTeammate
+  nameLiveHandoffTeammate,
+  waitFinishAnsweredBy
 } from "../supabase/functions/_shared/ai_flows/call_outcome_meta";
 import { resumeFlowRunWithCallOutcome } from "../supabase/functions/_shared/ai_flows/call_outcome";
 import { isStaffLeadHandoffQuestion } from "../supabase/functions/_shared/staff_lead_question";
@@ -159,6 +160,188 @@ describe("naming the teammate in the handoff alert", () => {
     const text = "Gabrielle Mota already spoke with Herb. Reply 1 to claim.";
     expect(nameLiveHandoffTeammate(text, vars)).toBe(text);
   });
+
+  it("names the most recent proven transfer by timestamp, never object order", () => {
+    const vars = {
+      attempt_1: "transferred",
+      attempt_1_answered_by: "Gabrielle Mota",
+      attempt_1_answered_by_at: "2026-12-19T10:00:00.000Z",
+      attempt_2: "transferred",
+      attempt_2_answered_by: "Dave Lane",
+      attempt_2_answered_by_at: "2026-12-19T11:00:00.000Z"
+    };
+    expect(liveHandoffAnsweredBy(vars)).toBe("Dave Lane");
+    // The outcome var the alert references wins over recency.
+    expect(liveHandoffAnsweredBy(vars, "attempt_1")).toBe("Gabrielle Mota");
+    expect(
+      nameLiveHandoffTeammate(offer, vars, "Connected to {{vars.attempt_1_answered_by}}")
+    ).toContain("connected them LIVE to Gabrielle Mota");
+  });
+
+  it("does not name an earlier teammate when the latest transfer answerer is unknown", () => {
+    const vars = {
+      attempt_1: "transferred",
+      attempt_1_answered_by: "Gabrielle Mota",
+      attempt_1_answered_by_at: "2026-12-19T10:00:00.000Z",
+      attempt_2: "transferred",
+      attempt_2_answered_by: "a teammate",
+      attempt_2_answered_by_at: "2026-12-19T11:00:00.000Z"
+    };
+    expect(liveHandoffAnsweredBy(vars)).toBeNull();
+    expect(liveHandoffAnsweredBy(vars, "attempt_2")).toBeNull();
+    expect(liveHandoffAnsweredBy(vars, "attempt_1")).toBe("Gabrielle Mota");
+  });
+
+  it("refuses to guess between proven transfers with no usable timestamp order", () => {
+    const base = {
+      attempt_1: "transferred",
+      attempt_1_answered_by: "Gabrielle Mota",
+      attempt_2: "transferred",
+      attempt_2_answered_by: "Dave Lane"
+    };
+    expect(liveHandoffAnsweredBy(base)).toBeNull();
+    expect(
+      liveHandoffAnsweredBy({
+        ...base,
+        attempt_1_answered_by_at: "2026-12-19T10:00:00.000Z",
+        attempt_2_answered_by_at: "2026-12-19T10:00:00.000Z"
+      })
+    ).toBeNull();
+    expect(
+      liveHandoffAnsweredBy({
+        ...base,
+        attempt_1_answered_by_at: "not a date",
+        attempt_2_answered_by_at: "2026-12-19T11:00:00.000Z"
+      })
+    ).toBeNull();
+    // A tie naming the same teammate either way is not ambiguous.
+    expect(
+      liveHandoffAnsweredBy({
+        attempt_1: "transferred",
+        attempt_1_answered_by: "Gabrielle Mota",
+        attempt_1_answered_by_at: "2026-12-19T10:00:00.000Z",
+        attempt_2: "transferred",
+        attempt_2_answered_by: "Gabrielle Mota",
+        attempt_2_answered_by_at: "2026-12-19T10:00:00.000Z"
+      })
+    ).toBe("Gabrielle Mota");
+    // A referenced var that is not a transferred outcome names nobody.
+    expect(liveHandoffAnsweredBy(base, "missing_outcome")).toBeNull();
+    expect(
+      liveHandoffAnsweredBy(
+        { attempt_1: "transferred", attempt_1_answered_by: 42 },
+        "attempt_1"
+      )
+    ).toBeNull();
+  });
+
+  it("reads the referenced outcome var from the alert template", () => {
+    const vars = {
+      lead_name: "Herb Wuesthoff",
+      attempt_1: "transferred",
+      attempt_1_answered_by: "Gabrielle Mota",
+      attempt_1_answered_by_at: "2026-12-19T10:00:00.000Z",
+      attempt_2: "transferred",
+      attempt_2_answered_by: "Dave Lane",
+      attempt_2_answered_by_at: "2026-12-19T11:00:00.000Z"
+    };
+    // Bare outcome reference, beside an unrelated var reference.
+    expect(
+      nameLiveHandoffTeammate(
+        offer,
+        vars,
+        "{{vars.lead_name}} via {{vars.attempt_1}}"
+      )
+    ).toContain("connected them LIVE to Gabrielle Mota");
+    // Several referenced outcome vars: recency decides instead.
+    expect(
+      nameLiveHandoffTeammate(
+        offer,
+        vars,
+        "{{vars.attempt_1_answered_by}} then {{vars.attempt_2_answered_by}}"
+      )
+    ).toContain("connected them LIVE to Dave Lane");
+    // No outcome reference at all: recency decides.
+    expect(nameLiveHandoffTeammate(offer, vars, "{{vars.lead_name}}")).toContain(
+      "connected them LIVE to Dave Lane"
+    );
+  });
+
+  it("appends the line when the name is only a substring of the lead name", () => {
+    const vars = { call_outcome: "transferred", call_outcome_answered_by: "Gabrielle Mota" };
+    const text = "New lead: Gabrielle Motamed. Reply 1 to claim.";
+    expect(nameLiveHandoffTeammate(text, vars)).toBe(
+      `${text}\nConnected live to Gabrielle Mota.`
+    );
+    const annVars = { call_outcome: "transferred", call_outcome_answered_by: "Ann Lee" };
+    const annText = "New lead: Ann Leech. Reply 1 to claim.";
+    expect(nameLiveHandoffTeammate(annText, annVars)).toBe(
+      `${annText}\nConnected live to Ann Lee.`
+    );
+  });
+
+  it("skips the line only for a whole-name mention, case-insensitive", () => {
+    const vars = { call_outcome: "transferred", call_outcome_answered_by: "Gabrielle Mota" };
+    const lower = "gabrielle mota already spoke with Herb. Reply 1 to claim.";
+    expect(nameLiveHandoffTeammate(lower, vars)).toBe(lower);
+    const punctVars = {
+      call_outcome: "transferred",
+      call_outcome_answered_by: "Mary-Jane O'Neil"
+    };
+    const whole = "Mary-Jane O'Neil has Herb. Reply 1 to claim.";
+    expect(nameLiveHandoffTeammate(whole, punctVars)).toBe(whole);
+    const substring = "New lead: Mary-Jane O'Neilson. Reply 1 to claim.";
+    expect(nameLiveHandoffTeammate(substring, punctVars)).toBe(
+      `${substring}\nConnected live to Mary-Jane O'Neil.`
+    );
+  });
+});
+
+describe("wait_for_call finish keeps the proven answerer", () => {
+  const now = "2026-12-19T12:00:00.000Z";
+
+  it("keeps the proven name and its timestamp on a transferred finish", () => {
+    expect(
+      waitFinishAnsweredBy("transferred", "Gabrielle Mota", "2026-12-19T11:00:00.000Z", now)
+    ).toEqual({ answeredBy: "Gabrielle Mota", answeredByAt: "2026-12-19T11:00:00.000Z" });
+  });
+
+  it("stamps now when a proven name has no usable timestamp", () => {
+    expect(waitFinishAnsweredBy("transferred", "Gabrielle Mota", undefined, now)).toEqual({
+      answeredBy: "Gabrielle Mota",
+      answeredByAt: now
+    });
+    expect(waitFinishAnsweredBy("transferred", "Gabrielle Mota", "junk", now)).toEqual({
+      answeredBy: "Gabrielle Mota",
+      answeredByAt: now
+    });
+  });
+
+  it("only falls back or blanks when no proven answerer exists", () => {
+    expect(waitFinishAnsweredBy("transferred", "a teammate", "2026-12-19T11:00:00.000Z", now)).toEqual(
+      { answeredBy: "a teammate", answeredByAt: "2026-12-19T11:00:00.000Z" }
+    );
+    expect(waitFinishAnsweredBy("transferred", "", undefined, now)).toEqual({
+      answeredBy: "a teammate",
+      answeredByAt: now
+    });
+    expect(waitFinishAnsweredBy("transferred", 42, undefined, now)).toEqual({
+      answeredBy: "a teammate",
+      answeredByAt: now
+    });
+    expect(waitFinishAnsweredBy("answered", "Gabrielle Mota", "2026-12-19T11:00:00.000Z", now)).toEqual(
+      { answeredBy: "", answeredByAt: "" }
+    );
+    expect(waitFinishAnsweredBy("no_call", undefined, undefined, now)).toEqual({
+      answeredBy: "",
+      answeredByAt: ""
+    });
+  });
+
+  it("the worker finish routes through the preserving helper", () => {
+    const src = readFileSync("supabase/functions/ai-flow-worker/index.ts", "utf8");
+    expect(src).toContain("waitFinishAnsweredBy(");
+  });
 });
 
 describe("resume stamps who answered", () => {
@@ -170,7 +353,11 @@ describe("resume stamps who answered", () => {
           id: "run-1",
           status: "awaiting_call",
           context: {
-            vars: { lead_name: "Herb Wuesthoff", call_outcome_answered_by: "Stale Name" },
+            vars: {
+              lead_name: "Herb Wuesthoff",
+              call_outcome_answered_by: "Stale Name",
+              call_outcome_answered_by_at: "2026-12-18T10:00:00.000Z"
+            },
             waiting_call: { step_index: 2 }
           },
           revision: 3
@@ -206,6 +393,19 @@ describe("resume stamps who answered", () => {
       context: { vars: Record<string, unknown> };
     };
     expect(update.context.vars.call_outcome_answered_by).toBe("Gabrielle Mota");
+    const stampedAt = update.context.vars.call_outcome_answered_by_at as string;
+    expect(Number.isFinite(Date.parse(stampedAt))).toBe(true);
+    expect(stampedAt).not.toBe("2026-12-18T10:00:00.000Z");
+  });
+
+  it("blanks the answerer and its stamp on a non-transferred resume", async () => {
+    const { db, calls } = makeDb();
+    await resumeFlowRunWithCallOutcome(db, link, "answered");
+    const update = calls.find((c) => c.name === "update")!.args[0] as {
+      context: { vars: Record<string, unknown> };
+    };
+    expect(update.context.vars.call_outcome_answered_by).toBe("");
+    expect(update.context.vars.call_outcome_answered_by_at).toBe("");
   });
 
   it("overwrites a stale answerer with the fallback when unknown", async () => {
@@ -272,6 +472,7 @@ describe("wiring", () => {
     const src = read("vps/voice-bridge/src/index.ts");
     expect(src).toContain("result.connectedName");
     expect(src).toContain("_answered_by");
+    expect(src).toContain("_answered_by_at");
   });
 
   it("call-end derives the answerer from the reach stamps", () => {

@@ -1410,6 +1410,11 @@ async function resumeFlowRunWithCallOutcome(
           outcome === "transferred"
             ? (answeredBy?.trim() ? answeredBy.trim() : "a teammate")
             : "",
+        // When this transfer landed, mirroring callOutcomeAnsweredByAtVar
+        // in call_outcome_meta.ts, so a later alert holding several
+        // transferred companions names the most recent answerer.
+        [`${saveAs}_answered_by_at`]:
+          outcome === "transferred" ? new Date().toISOString() : "",
         [marker]: "1"
       },
       waiting_call: {
