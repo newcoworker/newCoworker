@@ -235,13 +235,71 @@ const OFFER_BEFORE_CONNECT =
   /\b(?:would you (?:like|want|prefer)|do you want|want me to|like me to|can i|could i|shall i|should i|may i|if you (?:like|want|would)|not possible to)\b/i;
 const MODAL_OR_NEGATION_BEFORE_CONNECT =
   /\b(?:can't|cannot|can not|couldn't|won't|will not|wouldn't|don't|do not|unable|not able|never|can|could|may|might|would|should)(?:\s+(?:to|really|just|now))?\s*$/i;
-const REFUSAL_BEFORE_CONNECT = new RegExp(
-  "(?:\\b(?:not(?!\\s+only\\b)|never|no way|rather than|instead of|without|" +
-    "unable|not able|no longer able|impossible|refuse|refusing|decline|declining)|" +
-    "n't|\\bwill not|\\bwould not)" +
-    "(?:\\s+(?:going to|gonna|be able to|able to|to|be|really|just|now|ever))*\\s*$",
-  "i"
-);
+/**
+ * Refusal check as simple word steps, never a repeated regex group: the
+ * earlier pattern ended in a repeated filler group whose alternatives
+ * could split the same spaces several ways, so a long run of "be able
+ * to" after a negation backtracked exponentially on live spoken text
+ * (CodeQL inefficient regular expression). Walking the governing words
+ * backwards is linear: consume filler phrases and words off the tail,
+ * then the words left standing at the tail must be a refusal head.
+ * "not only ..." is not a refusal: "only" is neither filler nor head,
+ * so the walk stops on it and no head matches.
+ */
+const REFUSAL_FILLER_WORDS = new Set([
+  "gonna",
+  "to",
+  "be",
+  "really",
+  "just",
+  "now",
+  "ever"
+]);
+const REFUSAL_HEADS = new Set([
+  "not",
+  "never",
+  "without",
+  "unable",
+  "impossible",
+  "refuse",
+  "refusing",
+  "decline",
+  "declining",
+  "no way",
+  "rather than",
+  "instead of",
+  "not able",
+  "will not",
+  "would not",
+  "no longer",
+  "no longer able"
+]);
+
+function refusalBeforeConnect(governing: string): boolean {
+  const words = governing
+    .toLowerCase()
+    .split(/[^a-z']+/)
+    .filter((word) => word.length > 0);
+  let end = words.length;
+  for (;;) {
+    if (words.slice(end - 3, end).join(" ") === "be able to") {
+      end -= 3;
+    } else if (["able to", "going to"].includes(words.slice(end - 2, end).join(" "))) {
+      end -= 2;
+    } else if (end > 0 && REFUSAL_FILLER_WORDS.has(words[end - 1]!)) {
+      end -= 1;
+    } else {
+      break;
+    }
+  }
+  const lastWord = words[end - 1] ?? "";
+  return (
+    lastWord.endsWith("n't") ||
+    REFUSAL_HEADS.has(lastWord) ||
+    REFUSAL_HEADS.has(words.slice(end - 2, end).join(" ")) ||
+    REFUSAL_HEADS.has(words.slice(end - 3, end).join(" "))
+  );
+}
 
 function isAffirmativeConnect(text: string, match: RegExpMatchArray): boolean {
   const before = text.slice(0, match.index!);
@@ -254,7 +312,7 @@ function isAffirmativeConnect(text: string, match: RegExpMatchArray): boolean {
   const governing = before.slice(sentenceStart + 1);
   if (OFFER_BEFORE_CONNECT.test(governing)) return false;
   if (MODAL_OR_NEGATION_BEFORE_CONNECT.test(governing)) return false;
-  if (REFUSAL_BEFORE_CONNECT.test(governing)) return false;
+  if (refusalBeforeConnect(governing)) return false;
   const after = text.slice(match.index! + match[0].length);
   // "Connecting you with Amy is not possible" and a bare question form
   // ("connecting you with her?") are not commitments either.

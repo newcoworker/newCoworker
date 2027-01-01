@@ -242,6 +242,52 @@ describe("detectFalseOutBeforeTransfer", () => {
     }
   });
 
+  it("round 5: long repeated refusal filler returns quickly", () => {
+    // The old refusal pattern repeated a group whose alternatives could
+    // split the same spaces several ways, so a long run of "be able to"
+    // after a negation backtracked exponentially on live spoken text
+    // (CodeQL inefficient regular expression). Both shapes must settle
+    // fast: a genuine long refusal stays silent, and a long run broken
+    // by a non-filler word is not a refusal, so the contradiction fires.
+    const filler = "be able to ".repeat(60);
+    const started = Date.now();
+    expect(
+      detectFalseOutBeforeTransfer(
+        `Amy is out today, so I won't ${filler}connect you with Amy.`
+      )
+    ).toBeNull();
+    expect(
+      detectFalseOutBeforeTransfer(
+        `Amy is out today, so I won't ${filler}somehow connect you with Amy.`
+      )
+    ).not.toBeNull();
+    expect(Date.now() - started).toBeLessThan(1000);
+    // Every refusal head and filler shape the word walk replaces still
+    // stays silent, and "not only" is not a refusal.
+    for (const text of [
+      "Amy is out today, so I will never connect you with Amy.",
+      "Amy is out today, so without connecting you with Amy, I can help.",
+      "Amy is out today, so it is impossible to connect you with Amy.",
+      "Amy is out today, so I refuse to connect you with Amy.",
+      "Amy is out today, so I am refusing to connect you with Amy.",
+      "Amy is out today, so I decline to connect you with Amy.",
+      "Amy is out today, so I am declining to connect you with Amy.",
+      "Amy is out today, so I am no longer able to connect you with Amy.",
+      "Amy is out today, so I would not connect you with Amy.",
+      "Amy is out today, so I'm not gonna connect you with Amy.",
+      "Amy is out today, so I'm not ever going to connect you with Amy.",
+      "Amy is out today, so I won't just connect you with Amy.",
+      "Amy is out today, so I'm not really able to connect you with Amy."
+    ]) {
+      expect(detectFalseOutBeforeTransfer(text), text).toBeNull();
+    }
+    expect(
+      detectFalseOutBeforeTransfer(
+        "Amy is out today, so I'm not only connecting you with Amy, I will help too."
+      )
+    ).not.toBeNull();
+  });
+
   it("round 3 item 3: capitalized non-names do not hide a pronoun transfer", () => {
     for (const text of [
       "Thanks for calling Acme Realty on Monday. Amy is out, connecting you with her.",
