@@ -74,13 +74,25 @@
  * flows), and stopOnResponse flows (they cancel instead). An explicit
  * pauseOnResponse keeps its own days, its wait exemption, and its
  * whole-run park; an invalid one is never guessed into the default.
+ *
+ * Round 3 closes the stamp race: a wait reply requeues its run before
+ * the stamp lands and the worker can claim it first, so a lost stamp is
+ * retried once after re-reading the run (pauseRunWithRetry), and a run
+ * already executing is covered by the worker backstop, which re-reads
+ * the lead's latest substantive reply right before a lead-facing send
+ * and holds inside the 5 day window, so a reply during execution
+ * extends the hold the same way. A held follow_up_cadence step honors
+ * the wait-sequence var as a pause (cadenceRecordedPause) and resumes
+ * after it instead of ending on the reply that opened it.
  */
 import { emailIlikePattern } from "../contact_key.ts";
 import {
   RESPONSE_PAUSE_VAR,
   WAIT_SEQUENCE_HOLD_VAR,
+  WAIT_SEQUENCE_PAUSE_DAYS,
   WAIT_SEQUENCE_PAUSE_LEAD_VAR,
   WAIT_SEQUENCE_PAUSE_VAR,
+  isSubstantiveReplyText,
   pauseOnResponseDays,
   readResponsePauseMs,
   readWaitSequencePauseMs,
@@ -88,8 +100,8 @@ import {
   writeResponsePauseTrigger
 } from "../follow_up_cadence.ts";
 import { isTestModeTrigger } from "./test_mode.ts";
-import { isTapbackText } from "../sms_tapback.ts";
-import { isStopKeyword } from "../telnyx_sms_compliance.ts";
+
+export { WAIT_SEQUENCE_PAUSE_DAYS, isSubstantiveReplyText };
 
 /** `context.canceled.by` marker for a stop-on-response cancel. */
 export const STOP_ON_RESPONSE_CANCELED_BY = "stop_on_response";
@@ -292,7 +304,7 @@ export async function pauseRunsOnResponse(
       if (consumedThisReply && !plan.includeWaitConsumed) continue;
       const days = plan.days;
       if (
-        await pauseRun(
+        await pauseRunWithRetry(
           supabase,
           run,
           responsePauseUntilMs(nowMs, days),
@@ -300,7 +312,10 @@ export async function pauseRunsOnResponse(
           nowMs,
           triggerSmsId ? { channel: "sms", id: triggerSmsId } : undefined,
           plan,
-          leadE164
+          leadE164,
+          // On a re-read, an explicit pause still never stamps a run that
+          // parked on this sender's reply during the race.
+          (fresh) => plan.includeWaitConsumed || !isAwaitingThisSendersReply(fresh, leadE164)
         )
       ) {
         paused += 1;
@@ -360,7 +375,7 @@ export async function pauseRunsOnEmailResponse(
       if (plan === undefined) continue;
       const days = plan.days;
       if (
-        await pauseRun(
+        await pauseRunWithRetry(
           supabase,
           run,
           responsePauseUntilMs(nowMs, days),
@@ -414,26 +429,6 @@ async function loadSmsResponseRuns(
       (STOPPABLE_STATUSES as readonly string[]).includes(r.status) &&
       !isTestModeTrigger(r.context?.trigger as Record<string, unknown> | undefined)
   );
-}
-
-/** Days a substantive reply pauses a wait-for-reply follow-up sequence. */
-export const WAIT_SEQUENCE_PAUSE_DAYS = 5;
-
-/**
- * Is this inbound text a substantive reply, the kind that pauses a
- * wait-for-reply sequence? Reactions, opt-out keywords (the sequence ends
- * on those instead), and letter-free answers ("1", an emoji) are not: a
- * digit answer belongs to the authored branch logic right away. An
- * unknown body (a caller that cannot pass one) counts as substantive, so
- * the pause is never skipped for lack of plumbing.
- */
-export function isSubstantiveReplyText(bodyText?: string | null): boolean {
-  if (bodyText === undefined || bodyText === null) return true;
-  const text = bodyText.trim();
-  if (!text) return false;
-  if (isTapbackText(text)) return false;
-  if (isStopKeyword(text.toUpperCase())) return false;
-  return /\p{L}/u.test(text);
 }
 
 /** Step types a flow definition carries, branch arms included. */
@@ -524,6 +519,17 @@ function flowPausePlan(definition: unknown, substantive: boolean): FlowPausePlan
   return { days: WAIT_SEQUENCE_PAUSE_DAYS, includeWaitConsumed: true, leadHoldOnly: true };
 }
 
+/**
+ * Is this definition a default wait-sequence hold flow, the kind the
+ * worker backstop re-reads the lead's latest substantive reply for right
+ * before a lead-facing send? An explicit pauseOnResponse flow is not:
+ * its whole-run park is unchanged and its wait-consuming runs stay
+ * exempt.
+ */
+export function isWaitSequenceHoldFlow(definition: unknown): boolean {
+  return flowPausePlan(definition, true)?.leadHoldOnly === true;
+}
+
 /** Pause plan per flow id for flows that pause on this reply. */
 async function loadFlowPausePlans(
   supabase: AnyClient,
@@ -546,6 +552,54 @@ async function loadFlowPausePlans(
     if (plan !== null) out.set(row.id, plan);
   }
   return out;
+}
+
+/**
+ * Stamp one run's pause, retrying a lost stamp once after re-reading
+ * the run (round 3). A wait reply requeues its run before this stamp
+ * lands, so the revision-gated write can miss a run that is still
+ * parked or queued under a newer revision; that stamp must not be
+ * dropped, or the canned nudge goes out unstamped. The re-read row is
+ * stamped only while it is still machine-parked and still eligible: a
+ * run the worker already claimed is executing from its own copy of the
+ * context, so a stamp here would be clobbered on its next persist. That
+ * run is covered instead by the worker backstop, which re-reads the
+ * lead's latest substantive reply right before a lead-facing send and
+ * holds inside the window, extension replies included.
+ */
+async function pauseRunWithRetry(
+  supabase: AnyClient,
+  run: CandidateRun,
+  untilMs: number,
+  days: number,
+  nowMs: number,
+  trigger: { channel: "sms" | "email"; id: string } | undefined,
+  plan: FlowPausePlan,
+  leadIdentity: string,
+  stillEligible?: (fresh: CandidateRun) => boolean
+): Promise<boolean> {
+  if (await pauseRun(supabase, run, untilMs, days, nowMs, trigger, plan, leadIdentity)) {
+    return true;
+  }
+  const { data, error } = await supabase
+    .from("ai_flow_runs")
+    .select("id, flow_id, status, context, revision, earliest_claim_at")
+    .eq("id", run.id)
+    .maybeSingle();
+  if (error) {
+    console.error("response_pause: run re-read", error);
+    return false;
+  }
+  const fresh = data as CandidateRun | null;
+  if (
+    !fresh ||
+    !(STOPPABLE_STATUSES as readonly string[]).includes(fresh.status) ||
+    isTestModeTrigger(fresh.context?.trigger as Record<string, unknown> | undefined) ||
+    (stillEligible !== undefined && !stillEligible(fresh))
+  ) {
+    return false;
+  }
+  return pauseRun(supabase, fresh, untilMs, days, nowMs, trigger, plan, leadIdentity);
 }
 
 /**

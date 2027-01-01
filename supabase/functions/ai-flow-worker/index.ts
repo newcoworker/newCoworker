@@ -480,11 +480,13 @@ import {
 import {
   cadenceGreetingName,
   cadenceIdempotencySuffix,
+  cadenceRecordedPause,
   continueAfterCadenceSend,
   decideFollowUp,
   defaultFirstWeekCadence,
   followUpHumanReplied,
   followUpLatestReplyNotInterested,
+  followUpWaitSequenceReplyHold,
   isNurtureCadence,
   matchedNurtureStopTag,
   nurtureEnteredOnSend,
@@ -493,9 +495,7 @@ import {
   parseLeadFollowUpCadence,
   pauseOnResponseDays,
   readCadenceState,
-  readResponsePauseMs,
   readResponsePauseTrigger,
-  responsePauseStartedAtMs,
   responsePauseStampFromMs,
   responsePauseUntilMs,
   usableEmail,
@@ -503,6 +503,7 @@ import {
   WAIT_SEQUENCE_HOLD_STEP_TYPES,
   WAIT_SEQUENCE_HOLD_VAR,
   WAIT_SEQUENCE_PAUSE_LEAD_VAR,
+  WAIT_SEQUENCE_PAUSE_VAR,
   readWaitSequencePauseMs,
   waitSequenceLeadHoldUntilMs,
   writeCadenceState,
@@ -512,6 +513,7 @@ import {
   type FoundHumanReply,
   type LeadFollowUpCadence
 } from "../_shared/follow_up_cadence.ts";
+import { isWaitSequenceHoldFlow } from "../_shared/ai_flows/response_stop.ts";
 import {
   DO_NOT_CONTACT_SKIP_REASON,
   applyDoNotContact,
@@ -929,6 +931,10 @@ type RunRow = {
   flow_id: string;
   business_id: string;
   status: string;
+  // The claim RPC returns the whole row. The wait-sequence backstop
+  // anchors its reply re-read here so the reply that triggered the run
+  // never holds the run's opening send.
+  created_at?: string;
   context: Record<string, unknown>;
   current_step: number;
   attempt_count: number;
@@ -2868,20 +2874,51 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
     // this gate (its runs are parked by earliest_claim_at and carry no
     // wait-sequence var). Test runs never hold: their sends are
     // simulated and must finish in seconds.
+    //
+    // Round 3: the stamped var alone cannot be trusted. A wait reply
+    // requeues its run before the inbound stamp lands and this worker
+    // can claim it first (the stamp then misses or is clobbered), and a
+    // reply that arrives while the run is executing never reaches the
+    // parked-run stamp at all. So for a hold flow the gate also
+    // re-reads the lead's latest substantive reply right before the
+    // send and holds when it is inside the 5 day window, which extends
+    // the hold for an executing run exactly like a landed stamp. The
+    // re-read anchors at the run creation instant, so the reply that
+    // triggered the run never holds its opening send. A backstop hold
+    // is stamped onto the run vars before the repark, so a held
+    // follow_up_cadence step and later extension replies see it.
     if (
       !scope.testMode &&
-      // Cheap pre-checks first, so an unpaused run never pays the
-      // recipient resolution isLeadFacingStep may do for a contact ref.
-      readWaitSequencePauseMs(scope.vars) > Date.now() &&
       WAIT_SEQUENCE_HOLD_STEP_TYPES.has(step.type) &&
-      (!step.when || evaluateStepCondition(step.when, scope))
+      (!step.when || evaluateStepCondition(step.when, scope)) &&
+      (readWaitSequencePauseMs(scope.vars) > Date.now() || isWaitSequenceHoldFlow(def))
     ) {
-      const holdUntilMs = waitSequenceLeadHoldUntilMs(scope.vars, {
+      const leadFacing = await isLeadFacingStep(supabase, run, step, scope);
+      let holdUntilMs = waitSequenceLeadHoldUntilMs(scope.vars, {
         nowMs: Date.now(),
         stepType: step.type,
         whenMet: true,
-        leadFacing: await isLeadFacingStep(supabase, run, step, scope)
+        leadFacing
       });
+      if (leadFacing && isWaitSequenceHoldFlow(def)) {
+        const identity = waitSequenceLeadIdentity(scope);
+        const runCreatedMs =
+          typeof run.created_at === "string" ? Date.parse(run.created_at) : NaN;
+        const backstop = await followUpWaitSequenceReplyHold(
+          supabase,
+          run.business_id,
+          identity.phone,
+          identity.email,
+          Number.isFinite(runCreatedMs) ? runCreatedMs : 0,
+          Date.now()
+        );
+        if (backstop !== null && backstop.untilMs > (holdUntilMs ?? 0)) {
+          holdUntilMs = backstop.untilMs;
+          scope.vars[WAIT_SEQUENCE_PAUSE_VAR] = String(holdUntilMs);
+          scope.vars[WAIT_SEQUENCE_PAUSE_LEAD_VAR] = backstop.leadIdentity;
+          writeResponsePauseTrigger(scope.vars, backstop.channel, backstop.id);
+        }
+      }
       if (holdUntilMs !== null) {
         const resumeIso = new Date(holdUntilMs).toISOString();
         await recordStep(supabase, run, index, step, "pending", {
@@ -5721,6 +5758,46 @@ async function isLeadFacingStep(
 }
 
 /**
+ * The lead identity the wait-sequence backstop re-reads replies for: the
+ * extracted lead phone / email vars first, then the identity a landed
+ * stamp recorded, then the trigger sender when the flow does not deal
+ * in lead phones (a partner-fed flow's trigger.from is the partner's
+ * line, never the lead). Mirrors the identity set isLeadFacingStep
+ * counts as the lead, so the backstop watches exactly the person whose
+ * nudge would be held.
+ */
+function waitSequenceLeadIdentity(scope: Scope): { phone: string | null; email: string } {
+  const stampedLead = scope.vars[WAIT_SEQUENCE_PAUSE_LEAD_VAR];
+  const stamped = typeof stampedLead === "string" ? stampedLead.trim() : "";
+  const triggerFrom =
+    scope.dealsInLeadPhone !== true && typeof scope.trigger.from === "string"
+      ? scope.trigger.from
+      : "";
+  const phone =
+    normalizeE164(leadPhoneFromVars(scope.vars)) ??
+    normalizeE164(stamped) ??
+    normalizeE164(triggerFrom);
+  let email = "";
+  for (const key of LEAD_EMAIL_KEYS) {
+    const value = scope.vars[key];
+    if (typeof value === "string" && usableEmail(value)) {
+      email = value.trim().toLowerCase();
+      break;
+    }
+  }
+  if (!email && usableEmail(stamped)) email = stamped.toLowerCase();
+  if (!email) {
+    const contactEmail = scope.trigger.contact_email;
+    if (typeof contactEmail === "string" && usableEmail(contactEmail)) {
+      email = contactEmail.trim().toLowerCase();
+    } else if (usableEmail(triggerFrom)) {
+      email = triggerFrom.trim().toLowerCase();
+    }
+  }
+  return { phone, email };
+}
+
+/**
  * Customer-called diversion (shared core): a lead who phoned in stops
  * getting automated follow-ups, even when the flow never authored a
  * customer_called arm.
@@ -6096,17 +6173,21 @@ async function followUpCadenceStep(
   // cutoff alone cannot tell it from a genuinely new reply. Without a
   // recorded trigger the time cutoff is the only guard, and a late insert
   // still counts (pauses recorded before triggers were kept).
-  const recordedPauseUntilMs = readResponsePauseMs(scope.vars);
+  // Round 3: a wait-sequence hold counts as a recorded pause here too
+  // (cadenceRecordedPause). The worker gate holds this step until the
+  // hold ends, and on the wake the cadence must resume the series, never
+  // end it as human_replied on the reply that opened the hold.
   const pauseTrigger = readResponsePauseTrigger(scope.vars);
   // Nurture pauses on every reply by default (5 days); a flow
   // pauseOnResponse wins when one is set, then the cadence's own
-  // pauseDays. The effective pause length is what
-  // responsePauseStartedAtMs subtracts, or the reply that opened the
-  // pause counts again when the run wakes.
+  // pauseDays. The effective pause length is what the recorded-pause
+  // cutoff subtracts, or the reply that opened the pause counts again
+  // when the run wakes.
   const pauseDays = nurture
     ? nurturePauseDays(cadence, pauseOnResponseDays(scope.definition?.options))
     : pauseOnResponseDays(scope.definition?.options);
-  const pauseStartedAtMs = responsePauseStartedAtMs(recordedPauseUntilMs, pauseDays);
+  const recordedPause = cadenceRecordedPause(scope.vars, pauseDays);
+  const recordedPauseUntilMs = recordedPause.pausedUntilMs;
   let replyTrigger: FoundHumanReply | null = null;
   if (!optedOut && prior.anchorMs > 0) {
     replyTrigger = await followUpHumanReplied(
@@ -6114,7 +6195,7 @@ async function followUpCadenceStep(
       run.business_id,
       dial,
       email,
-      Math.max(prior.anchorMs, pauseStartedAtMs),
+      Math.max(prior.anchorMs, recordedPause.replyCutoffMs),
       pauseTrigger
     );
   }

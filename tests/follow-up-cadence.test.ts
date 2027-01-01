@@ -15,8 +15,11 @@ import {
   DECAY_DELAYS,
   FIRST_WEEK_DELAYS,
   RESPONSE_PAUSE_TRIGGER_VAR,
+  RESPONSE_PAUSE_VAR,
+  WAIT_SEQUENCE_PAUSE_VAR,
   buildLeadFollowUpCadence,
   cadenceGreetingName,
+  cadenceRecordedPause,
   cadenceIdempotencySuffix,
   cadenceProblems,
   continueAfterCadenceSend,
@@ -25,6 +28,7 @@ import {
   emptyCadenceState,
   followUpHumanReplied,
   followUpLatestReplyNotInterested,
+  followUpWaitSequenceReplyHold,
   NURTURE_DEFAULT_PAUSE_DAYS,
   pauseOnResponseDays,
   readCadenceState,
@@ -1859,5 +1863,183 @@ describe("continueAfterCadenceSend", () => {
       status: "sent"
     });
     expect(done).toMatchObject({ kind: "finish", reason: "complete" });
+  });
+});
+
+describe("wait-sequence hold backstop and held cadence (round 3)", () => {
+  const dayMs = 24 * 60 * 60_000;
+  const now = Date.parse("2026-06-20T22:00:00.000Z");
+
+  it("re-reads the latest substantive SMS reply, skipping digit and tapback replies", async () => {
+    const replyAt = now - 60_000;
+    const { db } = replyDb([
+      smsPayloadRow("job-substantive", replyAt, "We are away for the holidays"),
+      smsPayloadRow("job-digit", now - 30_000, "1"),
+      smsPayloadRow("job-tapback", now - 10_000, 'Liked "Your intro call is still open"')
+    ]);
+    expect(
+      await followUpWaitSequenceReplyHold(db, REPLY_BIZ, REPLY_PHONE, "", now - dayMs, now)
+    ).toEqual({
+      untilMs: replyAt + 5 * dayMs,
+      channel: "sms",
+      id: "job-substantive",
+      replyAtMs: replyAt,
+      leadIdentity: REPLY_PHONE
+    });
+  });
+
+  it("a reply at or before the run start, or older than the window, holds nothing", async () => {
+    const runStart = now - 2 * dayMs;
+    const { db } = replyDb([
+      smsPayloadRow("job-trigger", runStart - 60_000, "Hi, tell me more"),
+      smsPayloadRow("job-old", now - 6 * dayMs, "An older substantive reply")
+    ]);
+    expect(
+      await followUpWaitSequenceReplyHold(db, REPLY_BIZ, REPLY_PHONE, "", runStart, now)
+    ).toBeNull();
+    // No identity at all: no lookup, no hold.
+    expect(await followUpWaitSequenceReplyHold(db, REPLY_BIZ, null, "", 0, now)).toBeNull();
+  });
+
+  it("an email reply holds too, and the later channel wins", async () => {
+    const smsAt = now - 2 * 60_000;
+    const emailAt = now - 60_000;
+    const { db } = replyDb(
+      [smsPayloadRow("job-sms", smsAt, "Back next week")],
+      [emailPreviewRow("log-email", emailAt, "Back next week, thanks")]
+    );
+    expect(
+      await followUpWaitSequenceReplyHold(db, REPLY_BIZ, REPLY_PHONE, REPLY_EMAIL, 0, now)
+    ).toMatchObject({ channel: "email", id: "log-email", untilMs: emailAt + 5 * dayMs });
+
+    const tie = replyDb(
+      [smsPayloadRow("job-sms", emailAt, "Back next week")],
+      [emailPreviewRow("log-email", emailAt, "Back next week, thanks")]
+    );
+    expect(
+      await followUpWaitSequenceReplyHold(tie.db, REPLY_BIZ, REPLY_PHONE, REPLY_EMAIL, 0, now)
+    ).toMatchObject({ channel: "sms", id: "job-sms" });
+  });
+
+  it("a vps tenant email reply is read from the box", async () => {
+    const emailAt = now - 60_000;
+    const { db } = vpsReplyDb();
+    const gateway = stubGateway([
+      {
+        id: "log-vps",
+        created_at: new Date(emailAt).toISOString(),
+        body_preview: "Away until Monday"
+      }
+    ]);
+    try {
+      expect(
+        await followUpWaitSequenceReplyHold(db, REPLY_BIZ_VPS, null, REPLY_EMAIL, 0, now)
+      ).toMatchObject({ channel: "email", id: "log-vps", untilMs: emailAt + 5 * dayMs });
+      expect(gateway.calls).toHaveLength(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("a lookup failure throws so the run retries instead of sending the nudge", async () => {
+    const smsDown = replyDb([], [], {
+      sms_inbound_jobs: { data: null, error: { message: "sms down" } }
+    });
+    await expect(
+      followUpWaitSequenceReplyHold(smsDown.db, REPLY_BIZ, REPLY_PHONE, "", 0, now)
+    ).rejects.toThrow("sms down");
+    const emailDown = replyDb([], [], {
+      email_log: { data: null, error: { message: "email down" } }
+    });
+    await expect(
+      followUpWaitSequenceReplyHold(emailDown.db, REPLY_BIZ, null, REPLY_EMAIL, 0, now)
+    ).rejects.toThrow("email down");
+  });
+
+  it("junk rows and null pages hold nothing", async () => {
+    const junk = replyDb(
+      [
+        { ...smsRow("job-junk-date", now), created_at: "junk", payload: { text: "Hello there" } },
+        { ...smsPayloadRow("job-no-payload", now - 1000, "Hello there"), payload: null },
+        { ...smsPayloadRow("job-bad-id", now - 2000, "Hello there"), id: 7 },
+        { ...smsPayloadRow("job-empty-id", now - 3000, "Hello there"), id: "" }
+      ],
+      [
+        { ...emailPreviewRow("log-junk-date", now, "Hello there"), created_at: "junk" },
+        { ...emailPreviewRow("log-no-body", now - 1000, null), body_preview: 7 },
+        { ...emailPreviewRow("log-bad-id", now - 2000, "Hello there"), id: 7 }
+      ]
+    );
+    expect(
+      await followUpWaitSequenceReplyHold(junk.db, REPLY_BIZ, REPLY_PHONE, REPLY_EMAIL, 0, now)
+    ).toBeNull();
+    const nullPages = replyDb([], [], {
+      sms_inbound_jobs: { data: null, error: null },
+      email_log: { data: null, error: null }
+    });
+    expect(
+      await followUpWaitSequenceReplyHold(
+        nullPages.db,
+        REPLY_BIZ,
+        REPLY_PHONE,
+        REPLY_EMAIL,
+        0,
+        now
+      )
+    ).toBeNull();
+  });
+
+  it("the cadence step honors the wait-sequence var as a pause and resumes after it", () => {
+    const replyAt = now - dayMs;
+    const waitUntil = replyAt + 5 * dayMs;
+    const vars = { [WAIT_SEQUENCE_PAUSE_VAR]: String(waitUntil) };
+    const recorded = cadenceRecordedPause(vars, null);
+    expect(recorded.pausedUntilMs).toBe(waitUntil);
+    // The reply cutoff is the hold start, so the opening reply (excluded
+    // by its recorded trigger id as well) cannot end the series as
+    // human_replied when the held cadence wakes.
+    expect(recorded.replyCutoffMs).toBe(replyAt);
+
+    const cadence = hqDecayCadence();
+    const anchor = now - 3 * dayMs;
+    const held = decideFollowUp({
+      cadence,
+      state: state({ anchorMs: anchor, index: 1, smsCount: 1, lastSmsMs: anchor }),
+      facts: facts({ nowMs: now, humanReplied: true, pausedUntilMs: recorded.pausedUntilMs })
+    });
+    expect(held).toMatchObject({ action: "defer", reason: "paused" });
+    const resumed = decideFollowUp({
+      cadence,
+      state: state({ anchorMs: anchor, index: 1, smsCount: 1, lastSmsMs: anchor }),
+      facts: facts({
+        nowMs: waitUntil + 60 * 60_000,
+        humanReplied: false,
+        pausedUntilMs: recorded.pausedUntilMs
+      })
+    });
+    expect(resumed.action).not.toBe("done");
+  });
+
+  it("explicit and wait pauses combine by the later end and the later cutoff", () => {
+    const explicitUntil = now + 2 * dayMs;
+    const waitUntil = now + 4 * dayMs;
+    const both = cadenceRecordedPause(
+      {
+        [RESPONSE_PAUSE_VAR]: String(explicitUntil),
+        [WAIT_SEQUENCE_PAUSE_VAR]: String(waitUntil)
+      },
+      3
+    );
+    expect(both.pausedUntilMs).toBe(waitUntil);
+    expect(both.replyCutoffMs).toBe(waitUntil - 5 * dayMs);
+    expect(cadenceRecordedPause({}, null)).toEqual({ pausedUntilMs: 0, replyCutoffMs: 0 });
+    const explicitOnly = cadenceRecordedPause(
+      { [RESPONSE_PAUSE_VAR]: String(explicitUntil) },
+      3
+    );
+    expect(explicitOnly).toEqual({
+      pausedUntilMs: explicitUntil,
+      replyCutoffMs: explicitUntil - 3 * dayMs
+    });
   });
 });

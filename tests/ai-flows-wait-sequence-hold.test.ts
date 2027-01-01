@@ -49,7 +49,7 @@ describe("wait-sequence lead hold: worker gate", () => {
     // the condition before deciding, and runStep records the skip.
     expect(gate).toContain("(!step.when || evaluateStepCondition(step.when, scope))");
     expect(gate).toContain("waitSequenceLeadHoldUntilMs(scope.vars, {");
-    expect(gate).toContain("leadFacing: await isLeadFacingStep(supabase, run, step, scope)");
+    expect(gate).toContain("const leadFacing = await isLeadFacingStep(supabase, run, step, scope);");
   });
 
   it("reparks right before the held step until the hold end, attempt given back", () => {
@@ -81,5 +81,27 @@ describe("wait-sequence lead hold: worker gate", () => {
     expect(worker).toContain("addLeadPhone(scope.vars[WAIT_SEQUENCE_PAUSE_LEAD_VAR]);");
     expect(worker).toContain("const stampedLead = vars[WAIT_SEQUENCE_PAUSE_LEAD_VAR];");
     expect(worker).toContain("for (const copy of [...(step.cc ?? []), ...(step.bcc ?? [])])");
+  });
+});
+
+describe("wait-sequence lead hold: claimed-run backstop (round 3)", () => {
+  it("re-reads the latest substantive reply before a lead-facing send, stamped or not", () => {
+    // The stamp can lose its race to a claim, and a reply can arrive
+    // while the run executes. The gate must not key on the stamped var
+    // alone: an eligible flow re-reads the lead's latest substantive
+    // reply right before the send and holds inside the 5 day window.
+    expect(gate).toContain("isWaitSequenceHoldFlow(def)");
+    expect(gate).toContain("followUpWaitSequenceReplyHold(");
+    expect(gate).not.toContain("readWaitSequencePauseMs(scope.vars) > Date.now() &&");
+  });
+
+  it("stamps the backstop hold on the run so the cadence step and extensions see it", () => {
+    expect(gate).toContain("scope.vars[WAIT_SEQUENCE_PAUSE_VAR] = String(holdUntilMs);");
+    expect(gate).toContain("writeResponsePauseTrigger(scope.vars, backstop.channel, backstop.id);");
+  });
+
+  it("the cadence step honors the wait-sequence var instead of ending on the opening reply", () => {
+    expect(worker).toContain("cadenceRecordedPause(scope.vars, pauseDays)");
+    expect(worker).toContain("Math.max(prior.anchorMs, recordedPause.replyCutoffMs)");
   });
 });

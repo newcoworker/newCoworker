@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   PAUSE_ON_RESPONSE_PAUSED_BY,
   isSubstantiveReplyText,
+  isWaitSequenceHoldFlow,
   pauseRunsOnEmailResponse,
   pauseRunsOnResponse
 } from "../supabase/functions/_shared/ai_flows/response_stop";
@@ -43,7 +44,21 @@ function makeDb(results: Scripted[]) {
   const next = () => results[idx++] ?? { data: null, error: null };
   const from = (table: string) => {
     const builder: Record<string, unknown> = {};
-    for (const m of ["select", "update", "eq", "is", "or", "in", "limit", "filter"]) {
+    for (const m of [
+      "select",
+      "update",
+      "eq",
+      "is",
+      "or",
+      "in",
+      "limit",
+      "filter",
+      "maybeSingle",
+      "order",
+      "gt",
+      "ilike",
+      "neq"
+    ]) {
       builder[m] = (...args: unknown[]) => {
         calls.push({ table, name: m, args });
         return builder;
@@ -1259,5 +1274,154 @@ describe("wait-sequence lead hold decision (round 2)", () => {
     // An explicit pauseOnResponse stamp alone never triggers the hold:
     // those runs are parked by earliest_claim_at exactly as before.
     expect(ask({ [RESPONSE_PAUSE_VAR]: String(PAUSE_END) })).toBeNull();
+  });
+});
+
+describe("lost stamp retry and hold-flow eligibility (round 3)", () => {
+  const waitDefinition = {
+    version: 1,
+    trigger: { channel: "webhook", conditions: [] },
+    steps: [
+      { id: "s1", type: "send_sms" },
+      { id: "s2", type: "wait_for_reply", phoneVar: "lead_phone" },
+      { id: "s3", type: "send_sms" }
+    ]
+  };
+  const waitFlow = { id: "f1", definition: waitDefinition };
+
+  it("a stamp that loses the claim race is retried once after re-reading the run", async () => {
+    // The wait reply requeued the run, the candidate read saw revision 5,
+    // then another write bumped it to 6 before the stamp landed. The
+    // re-read sees the fresh queued row and the retry stamps it, so the
+    // canned nudge cannot slip out unstamped.
+    const { db, calls } = makeDb([
+      { data: [runRow({ revision: 5 })], error: null },
+      { data: [waitFlow], error: null },
+      { data: [], error: null },
+      { data: runRow({ revision: 6 }), error: null },
+      { data: [{ id: "r1" }], error: null }
+    ]);
+    expect(
+      await pauseRunsOnResponse(db, BIZ, LEAD, ["r1"], NOW, "job-1", "Back home next week")
+    ).toEqual({ pausedRuns: 1 });
+    const updates = calls.filter((c) => c.name === "update");
+    expect(updates).toHaveLength(2);
+    const revisionGuards = calls.filter((c) => c.name === "eq" && c.args[0] === "revision");
+    expect(revisionGuards.map((c) => c.args[1])).toEqual([5, 6]);
+    const vars = (updates[1].args[0] as Record<string, unknown>).context as Record<
+      string,
+      unknown
+    >;
+    expect((vars.vars as Record<string, unknown>)[WAIT_SEQUENCE_PAUSE_VAR]).toBe(
+      String(NOW + FIVE_DAYS_MS)
+    );
+  });
+
+  it("a run the worker already claimed is not stamped on retry (the worker backstop holds it)", async () => {
+    const { db, calls } = makeDb([
+      { data: [runRow({ revision: 5 })], error: null },
+      { data: [waitFlow], error: null },
+      { data: [], error: null },
+      { data: runRow({ revision: 6, status: "running" }), error: null }
+    ]);
+    expect(
+      await pauseRunsOnResponse(db, BIZ, LEAD, ["r1"], NOW, "job-1", "Back home next week")
+    ).toEqual({ pausedRuns: 0 });
+    expect(calls.filter((c) => c.name === "update")).toHaveLength(1);
+  });
+
+  it("a retry that also misses, a vanished run, and a re-read error all count nothing", async () => {
+    const twice = makeDb([
+      { data: [runRow({ revision: 5 })], error: null },
+      { data: [waitFlow], error: null },
+      { data: [], error: null },
+      { data: runRow({ revision: 6 }), error: null },
+      { data: [], error: null }
+    ]);
+    expect(
+      await pauseRunsOnResponse(twice.db, BIZ, LEAD, [], NOW, undefined, "Back home next week")
+    ).toEqual({ pausedRuns: 0 });
+    expect(twice.calls.filter((c) => c.name === "update")).toHaveLength(2);
+
+    const vanished = makeDb([
+      { data: [runRow()], error: null },
+      { data: [waitFlow], error: null },
+      { data: [], error: null },
+      { data: null, error: null }
+    ]);
+    expect(
+      await pauseRunsOnResponse(vanished.db, BIZ, LEAD, [], NOW, undefined, "Back home")
+    ).toEqual({ pausedRuns: 0 });
+
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    const readDown = makeDb([
+      { data: [runRow()], error: null },
+      { data: [waitFlow], error: null },
+      { data: [], error: null },
+      { data: null, error: { message: "read down" } }
+    ]);
+    expect(
+      await pauseRunsOnResponse(readDown.db, BIZ, LEAD, [], NOW, undefined, "Back home")
+    ).toEqual({ pausedRuns: 0 });
+    expect(err).toHaveBeenCalled();
+    err.mockRestore();
+  });
+
+  it("the email path retries a lost stamp the same way", async () => {
+    const emailRun = (revision: number) =>
+      runRow({
+        revision,
+        context: { vars: { lead_email: "sam@example.com" }, trigger: { from: "clinic-sheet" } }
+      });
+    const { db, calls } = makeDb([
+      { data: [emailRun(5)], error: null },
+      { data: [waitFlow], error: null },
+      { data: [], error: null },
+      { data: emailRun(7), error: null },
+      { data: [{ id: "r1" }], error: null }
+    ]);
+    expect(
+      await pauseRunsOnEmailResponse(db, BIZ, "sam@example.com", NOW, "log-1", "Back home")
+    ).toEqual({ pausedRuns: 1 });
+    expect(calls.filter((c) => c.name === "update")).toHaveLength(2);
+  });
+
+  it("an explicit pause never stamps a run that parked on this sender during the race", async () => {
+    const explicit = {
+      id: "f1",
+      definition: { ...waitDefinition, options: { pauseOnResponse: { days: 3 } } }
+    };
+    const { db, calls } = makeDb([
+      { data: [runRow({ revision: 5 })], error: null },
+      { data: [explicit], error: null },
+      { data: [], error: null },
+      {
+        data: runRow({
+          revision: 6,
+          status: "awaiting_reply",
+          context: { vars: {}, trigger: { from: LEAD }, waiting_reply: { from: LEAD } }
+        }),
+        error: null
+      }
+    ]);
+    expect(await pauseRunsOnResponse(db, BIZ, LEAD, [], NOW)).toEqual({ pausedRuns: 0 });
+    expect(calls.filter((c) => c.name === "update")).toHaveLength(1);
+  });
+
+  it("only default wait-sequence flows are hold flows for the worker backstop", () => {
+    expect(isWaitSequenceHoldFlow(waitDefinition)).toBe(true);
+    expect(
+      isWaitSequenceHoldFlow({ ...waitDefinition, options: { pauseOnResponse: { days: 3 } } })
+    ).toBe(false);
+    expect(
+      isWaitSequenceHoldFlow({ ...waitDefinition, options: { stopOnResponse: true } })
+    ).toBe(false);
+    expect(isWaitSequenceHoldFlow(null)).toBe(false);
+    expect(
+      isWaitSequenceHoldFlow({
+        ...waitDefinition,
+        steps: [...waitDefinition.steps, { id: "x", type: "route_to_team" }]
+      })
+    ).toBe(false);
   });
 });
