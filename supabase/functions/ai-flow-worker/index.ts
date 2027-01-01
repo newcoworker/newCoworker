@@ -500,6 +500,11 @@ import {
   responsePauseUntilMs,
   usableEmail,
   usablePhone,
+  WAIT_SEQUENCE_HOLD_STEP_TYPES,
+  WAIT_SEQUENCE_HOLD_VAR,
+  WAIT_SEQUENCE_PAUSE_LEAD_VAR,
+  readWaitSequencePauseMs,
+  waitSequenceLeadHoldUntilMs,
   writeCadenceState,
   writeResponsePauseMs,
   writeResponsePauseTrigger,
@@ -1591,6 +1596,15 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
   // on the object buildContext persists.
   run.context.vars = scope.vars;
   if (testMode) scope.testMode = true;
+  // The wait-sequence hold marker describes only the repark this claim
+  // woke from (the worker set it when it parked the run right before a
+  // held lead-facing send, so an extension reply could move that claim).
+  // Clear it in scope on every claim: the first context persist drops it
+  // from the row, so a later park (a wait, a sleep) never carries a stale
+  // marker an extension could mistake for a held send. Early returns
+  // above persist no context, so a run deferred before this point keeps
+  // its marker and its held claim together.
+  delete scope.vars[WAIT_SEQUENCE_HOLD_VAR];
   if (scope.debugAttemptSeq) {
     run.context.debugAttemptSeq = scope.debugAttemptSeq;
     await persistDebugCounters(supabase, run, scope);
@@ -2833,6 +2847,79 @@ async function executeRun(supabase: Supabase, run: RunRow): Promise<void> {
           sentinelVars: [CUSTOMER_CALLED_AT_VAR]
         })
       ) {
+        return;
+      }
+    }
+    // Wait-sequence lead hold (Item E round 2): a substantive reply to a
+    // wait_for_reply sequence stamps __fu_wait_sequence_paused_until
+    // without parking the run, so every non-lead-facing step above and
+    // below this gate runs immediately (branch, classify, notify_owner,
+    // update_contact, goal, a later wait). Only a lead-facing send
+    // reached before the hold ends waits: repark the run right before
+    // this step until the hold end and resume here, where every gate
+    // (branch path, when, booking precheck, customer-called, quiet
+    // hours) is re-checked on the resume claim instead of frozen now.
+    // The gate sits last before runStep on purpose: the pre-send gates
+    // above may skip or complete the run (booked, duplicate, thread
+    // active, customer called), and none of that internal work should
+    // wait out the hold. A send skipped by its own when-gate holds
+    // nothing, so the when check is part of the decision; runStep
+    // records that skip. An explicit pauseOnResponse stamp never reaches
+    // this gate (its runs are parked by earliest_claim_at and carry no
+    // wait-sequence var). Test runs never hold: their sends are
+    // simulated and must finish in seconds.
+    if (
+      !scope.testMode &&
+      // Cheap pre-checks first, so an unpaused run never pays the
+      // recipient resolution isLeadFacingStep may do for a contact ref.
+      readWaitSequencePauseMs(scope.vars) > Date.now() &&
+      WAIT_SEQUENCE_HOLD_STEP_TYPES.has(step.type) &&
+      (!step.when || evaluateStepCondition(step.when, scope))
+    ) {
+      const holdUntilMs = waitSequenceLeadHoldUntilMs(scope.vars, {
+        nowMs: Date.now(),
+        stepType: step.type,
+        whenMet: true,
+        leadFacing: await isLeadFacingStep(supabase, run, step, scope)
+      });
+      if (holdUntilMs !== null) {
+        const resumeIso = new Date(holdUntilMs).toISOString();
+        await recordStep(supabase, run, index, step, "pending", {
+          deferred_until: resumeIso,
+          reason: "wait_sequence_reply_pause"
+        });
+        // Mark the repark so an extension reply moves this claim with the
+        // new hold end (response_stop reads the marker); cleared on the
+        // next claim. Same park shape as a quiet-hours defer: queued at
+        // this step, claim at the resume instant, attempt given back.
+        scope.vars[WAIT_SEQUENCE_HOLD_VAR] = String(holdUntilMs);
+        stampResumeMarker(index);
+        const held = await updateRun(supabase, run.id, {
+          status: "queued",
+          current_step: index,
+          context: buildContext(scope, approval, routing),
+          earliest_claim_at: resumeIso,
+          claimed_at: null,
+          attempt_count: Math.max(0, run.attempt_count - 1)
+        });
+        if (!held) {
+          await stoppedMidExecutionLog(supabase, run, index);
+          return;
+        }
+        await telemetryRecord(supabase, "ai_flow_run_held_wait_sequence_pause", {
+          run_id: run.id,
+          business_id: run.business_id,
+          step_index: index,
+          resume_at: resumeIso
+        });
+        await systemLog(supabase, {
+          businessId: run.business_id,
+          source: "aiflow",
+          level: "info",
+          event: "ai_flow_run_held_wait_sequence_pause",
+          message: `Run held until ${resumeIso}: lead replied, so this lead-facing step waits out the reply pause`,
+          payload: { run_id: run.id, flow_id: run.flow_id, step_index: index, resume_at: resumeIso }
+        });
         return;
       }
     }
@@ -5539,6 +5626,10 @@ function isLeadEmailAddress(scope: Scope, email: string): boolean {
     const value = vars[key];
     if (typeof value === "string" && value.trim().toLowerCase() === lower) return true;
   }
+  // The wait-sequence pause stamp names the lead who replied, even when
+  // the run never extracted a lead email var.
+  const stampedLead = vars[WAIT_SEQUENCE_PAUSE_LEAD_VAR];
+  if (typeof stampedLead === "string" && stampedLead.trim().toLowerCase() === lower) return true;
   const trigger = scope.trigger;
   if (trigger) {
     const keys =
@@ -5567,6 +5658,11 @@ async function isLeadFacingStep(
   };
   addLeadPhone(leadPhoneFromVars(scope.vars));
   addLeadPhone(scope.vars[CUSTOMER_CALLED_FROM_VAR]);
+  // The wait-sequence pause stamp names the lead who replied, even when
+  // the run never extracted lead_phone (a nudge addressed straight to the
+  // replier must still read as lead-facing for the reply hold). An email
+  // stamp normalizes to no phone and adds nothing here.
+  addLeadPhone(scope.vars[WAIT_SEQUENCE_PAUSE_LEAD_VAR]);
   // trigger.from is the lead only when the flow does not deal in lead
   // phones: a partner-fed flow's trigger.from is the partner's line,
   // and a send to it is not a send to the lead.
@@ -5610,8 +5706,14 @@ async function isLeadFacingStep(
     }
     case "send_email": {
       const to = renderTemplate(step.to ?? "", scope).trim().toLowerCase();
-      if (!to || !to.includes("@")) return false;
-      return isLeadEmail(to);
+      if (to.includes("@") && isLeadEmail(to)) return true;
+      // A cc / bcc to the lead reaches the lead too, whichever address
+      // the To line names.
+      for (const copy of [...(step.cc ?? []), ...(step.bcc ?? [])]) {
+        const rendered = renderTemplate(copy, scope).trim().toLowerCase();
+        if (rendered.includes("@") && isLeadEmail(rendered)) return true;
+      }
+      return false;
     }
     default:
       return false;

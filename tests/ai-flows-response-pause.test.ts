@@ -9,7 +9,12 @@ import { stopRunsOnResponse } from "../supabase/functions/_shared/ai_flows/respo
 import {
   RESPONSE_PAUSE_TRIGGER_VAR,
   RESPONSE_PAUSE_VAR,
-  RESPONSE_PAUSE_DAY_MS
+  RESPONSE_PAUSE_DAY_MS,
+  WAIT_SEQUENCE_HOLD_VAR,
+  WAIT_SEQUENCE_PAUSE_LEAD_VAR,
+  WAIT_SEQUENCE_PAUSE_VAR,
+  readWaitSequencePauseMs,
+  waitSequenceLeadHoldUntilMs
 } from "../supabase/functions/_shared/follow_up_cadence";
 
 /**
@@ -717,9 +722,18 @@ describe("wait-for-reply sequence pause (Item E)", () => {
     ).toEqual({ pausedRuns: 1 });
     const update = pauseUpdate(calls);
     expect(update.status).toBeUndefined();
-    expect(update.earliest_claim_at).toBe(new Date(NOW + FIVE_DAYS_MS).toISOString());
+    // Round 2: the reply resumes the run at once. The stamp must NOT push
+    // earliest_claim_at, or every authored step after the wait (branch,
+    // classify, notify_owner) would sit for 5 days. Only a lead-facing
+    // send reached before the pause end is held, by the worker.
+    expect(update.earliest_claim_at).toBeNull();
     const vars = (update.context as Record<string, unknown>).vars as Record<string, unknown>;
-    expect(vars[RESPONSE_PAUSE_VAR]).toBe(String(NOW + FIVE_DAYS_MS));
+    expect(vars[WAIT_SEQUENCE_PAUSE_VAR]).toBe(String(NOW + FIVE_DAYS_MS));
+    expect(vars[WAIT_SEQUENCE_PAUSE_LEAD_VAR]).toBe(LEAD);
+    // The explicit pauseOnResponse var stays untouched: the worker hold
+    // keys on the wait-sequence var alone, so an explicit pause keeps its
+    // exact old behavior.
+    expect(vars[RESPONSE_PAUSE_VAR]).toBeUndefined();
     expect(vars.reply_text).toBe(SAM_REPLY);
     const pause = (update.context as Record<string, unknown>).response_pause as Record<
       string,
@@ -774,7 +788,13 @@ describe("wait-for-reply sequence pause (Item E)", () => {
     });
   });
 
-  it("a new reply during the pause extends the wait-sequence pause", async () => {
+  it("a new reply during the hold extends a run reparked before a lead send", async () => {
+    // The worker reparked this run right before its canned nudge:
+    // earliest_claim_at is the old pause end and the hold marker is set.
+    // The extension must push the claim to the new end too, or the run
+    // wakes at the old end and the worker just reparks it (correct but a
+    // wasted claim), and any path that reads the claim alone
+    // would think the hold is over.
     const firstEnd = NOW + 3 * RESPONSE_PAUSE_DAY_MS;
     const secondAt = NOW + 2 * RESPONSE_PAUSE_DAY_MS;
     const { db, calls } = makeDb([
@@ -782,7 +802,11 @@ describe("wait-for-reply sequence pause (Item E)", () => {
         data: [
           runRow({
             context: {
-              vars: { [RESPONSE_PAUSE_VAR]: String(firstEnd) },
+              vars: {
+                [WAIT_SEQUENCE_PAUSE_VAR]: String(firstEnd),
+                [WAIT_SEQUENCE_PAUSE_LEAD_VAR]: LEAD,
+                [WAIT_SEQUENCE_HOLD_VAR]: String(firstEnd)
+              },
               trigger: { from: LEAD }
             },
             earliest_claim_at: new Date(firstEnd).toISOString()
@@ -796,9 +820,108 @@ describe("wait-for-reply sequence pause (Item E)", () => {
     expect(
       await pauseRunsOnResponse(db, BIZ, LEAD, [], secondAt, undefined, "Back home next week")
     ).toEqual({ pausedRuns: 1 });
-    expect(pauseUpdate(calls).earliest_claim_at).toBe(
-      new Date(secondAt + FIVE_DAYS_MS).toISOString()
-    );
+    const update = pauseUpdate(calls);
+    expect(update.earliest_claim_at).toBe(new Date(secondAt + FIVE_DAYS_MS).toISOString());
+    const vars = (update.context as Record<string, unknown>).vars as Record<string, unknown>;
+    expect(vars[WAIT_SEQUENCE_PAUSE_VAR]).toBe(String(secondAt + FIVE_DAYS_MS));
+  });
+
+  it("a new reply extends the stamp without pushing a run that is not reparked", async () => {
+    // Queued between nudges on an authored sleep (claim in the future for
+    // the sleep, not for the hold): the extension updates the pause var
+    // but must not push the claim, or the non-lead steps after the sleep
+    // would wait out the whole pause.
+    const firstEnd = NOW + 3 * RESPONSE_PAUSE_DAY_MS;
+    const sleepUntil = NOW + RESPONSE_PAUSE_DAY_MS;
+    const secondAt = NOW + 60_000;
+    const { db, calls } = makeDb([
+      {
+        data: [
+          runRow({
+            context: {
+              vars: {
+                [WAIT_SEQUENCE_PAUSE_VAR]: String(firstEnd),
+                [WAIT_SEQUENCE_PAUSE_LEAD_VAR]: LEAD
+              },
+              trigger: { from: LEAD }
+            },
+            earliest_claim_at: new Date(sleepUntil).toISOString()
+          })
+        ],
+        error: null
+      },
+      { data: [waitFlowRow("f1")], error: null },
+      { data: [{ id: "r1" }], error: null }
+    ]);
+    expect(
+      await pauseRunsOnResponse(db, BIZ, LEAD, [], secondAt, undefined, "Back home next week")
+    ).toEqual({ pausedRuns: 1 });
+    const update = pauseUpdate(calls);
+    expect(update.earliest_claim_at).toBe(new Date(sleepUntil).toISOString());
+    const vars = (update.context as Record<string, unknown>).vars as Record<string, unknown>;
+    expect(vars[WAIT_SEQUENCE_PAUSE_VAR]).toBe(String(secondAt + FIVE_DAYS_MS));
+  });
+
+  it("a run parked on a later wait keeps its claim; the hold applies when it resumes", async () => {
+    const { db, calls } = makeDb([
+      {
+        data: [
+          runRow({
+            status: "awaiting_reply",
+            context: {
+              vars: { lead_phone: LEAD },
+              trigger: { from: "clinic-sheet" },
+              waiting_reply: { from: LEAD }
+            },
+            earliest_claim_at: null
+          })
+        ],
+        error: null
+      },
+      { data: [waitFlowRow("f1")], error: null },
+      { data: [{ id: "r1" }], error: null }
+    ]);
+    expect(await pauseRunsOnResponse(db, BIZ, LEAD, [], NOW, undefined, SAM_REPLY)).toEqual({
+      pausedRuns: 1
+    });
+    const update = pauseUpdate(calls);
+    expect(update.status).toBeUndefined();
+    expect(update.earliest_claim_at).toBeNull();
+    const vars = (update.context as Record<string, unknown>).vars as Record<string, unknown>;
+    expect(vars[WAIT_SEQUENCE_PAUSE_VAR]).toBe(String(NOW + FIVE_DAYS_MS));
+  });
+
+  it("an extension never delays a run a goal jump already freed from the hold", async () => {
+    // The run was reparked before its nudge, then a booking goal jump
+    // moved it to the goal step and cleared earliest_claim_at. The stale
+    // hold marker remains in vars, but the claim no longer matches the
+    // old hold end, so the extension stamps the var and leaves the claim
+    // null: the goal step runs at once.
+    const firstEnd = NOW + 3 * RESPONSE_PAUSE_DAY_MS;
+    const { db, calls } = makeDb([
+      {
+        data: [
+          runRow({
+            context: {
+              vars: {
+                [WAIT_SEQUENCE_PAUSE_VAR]: String(firstEnd),
+                [WAIT_SEQUENCE_PAUSE_LEAD_VAR]: LEAD,
+                [WAIT_SEQUENCE_HOLD_VAR]: String(firstEnd)
+              },
+              trigger: { from: LEAD }
+            },
+            earliest_claim_at: null
+          })
+        ],
+        error: null
+      },
+      { data: [waitFlowRow("f1")], error: null },
+      { data: [{ id: "r1" }], error: null }
+    ]);
+    expect(
+      await pauseRunsOnResponse(db, BIZ, LEAD, [], NOW, undefined, "Booked, see you then")
+    ).toEqual({ pausedRuns: 1 });
+    expect(pauseUpdate(calls).earliest_claim_at).toBeNull();
   });
 
   it("claim, approval, and booked-call reminder flows never pause", async () => {
@@ -887,7 +1010,7 @@ describe("wait-for-reply sequence pause (Item E)", () => {
       runRow({
         context: { vars: { lead_email: "sam@example.com" }, trigger: { from: "clinic-sheet" } }
       });
-    const { db } = makeDb([
+    const { db, calls } = makeDb([
       { data: [emailRun()], error: null },
       { data: [waitFlowRow("f1")], error: null },
       { data: [{ id: "r1" }], error: null }
@@ -895,6 +1018,14 @@ describe("wait-for-reply sequence pause (Item E)", () => {
     expect(
       await pauseRunsOnEmailResponse(db, BIZ, "sam@example.com", NOW, "log-1", SAM_REPLY)
     ).toEqual({ pausedRuns: 1 });
+    // Same round-2 shape on the email path: hold var plus lead identity,
+    // claim untouched, explicit pause var untouched.
+    const update = pauseUpdate(calls);
+    expect(update.earliest_claim_at).toBeNull();
+    const vars = (update.context as Record<string, unknown>).vars as Record<string, unknown>;
+    expect(vars[WAIT_SEQUENCE_PAUSE_VAR]).toBe(String(NOW + FIVE_DAYS_MS));
+    expect(vars[WAIT_SEQUENCE_PAUSE_LEAD_VAR]).toBe("sam@example.com");
+    expect(vars[RESPONSE_PAUSE_VAR]).toBeUndefined();
 
     const quiet = makeDb([
       { data: [emailRun()], error: null },
@@ -973,5 +1104,160 @@ describe("isSubstantiveReplyText and odd definition shapes", () => {
     expect(
       await pauseRunsOnResponse(db, BIZ, LEAD, [], NOW, undefined, "Back home next week")
     ).toEqual({ pausedRuns: 1 });
+  });
+});
+
+/**
+ * Round 2: the wait-sequence pause holds only lead-facing sends. The reply
+ * resumes the run at once and every non-lead-facing authored step keeps
+ * running immediately; the worker reparks the run right before a
+ * lead-facing send reached before the pause end and resumes there,
+ * re-checking the step gates. waitSequenceLeadHoldUntilMs is the pure
+ * decision the worker gate reads; these walks pin the three live shapes.
+ */
+describe("wait-sequence lead hold decision (round 2)", () => {
+  const PAUSE_END = NOW + FIVE_DAYS_MS;
+  const pausedVars = {
+    [WAIT_SEQUENCE_PAUSE_VAR]: String(PAUSE_END),
+    [WAIT_SEQUENCE_PAUSE_LEAD_VAR]: LEAD
+  };
+
+  type WalkStep = { type: string; whenMet?: boolean; leadFacing?: boolean };
+
+  /** Walk authored steps the way the worker loop does: hold or run. */
+  function walk(vars: Record<string, unknown>, steps: WalkStep[], nowMs: number) {
+    const ran: string[] = [];
+    for (const step of steps) {
+      const holdUntil = waitSequenceLeadHoldUntilMs(vars, {
+        nowMs,
+        stepType: step.type,
+        whenMet: step.whenMet ?? true,
+        leadFacing: step.leadFacing ?? false
+      });
+      if (holdUntil !== null) return { ran, heldAt: step.type, holdUntil };
+      ran.push(step.type);
+    }
+    return { ran, heldAt: null as string | null, holdUntil: null as number | null };
+  }
+
+  it("a. HQ Demo/Webchat: reply then notify_owner runs immediately, nothing held", () => {
+    // wait -> branch -> classify -> notify_owner (the reply alert). Round 1
+    // parked the whole run, so the alert landed 5 days late.
+    const result = walk(
+      pausedVars,
+      [
+        { type: "branch" },
+        { type: "classify" },
+        { type: "extract_text" },
+        { type: "notify_owner" },
+        { type: "notify_lead_owner" },
+        { type: "update_contact" },
+        { type: "upsert_customer" },
+        { type: "goal" },
+        { type: "wait_for_reply", leadFacing: true }
+      ],
+      NOW
+    );
+    expect(result.heldAt).toBeNull();
+    expect(result.ran).toHaveLength(9);
+  });
+
+  it("b. KYP: gated no_reply sends skip by their when-gate and hold nothing", () => {
+    // After a reply the no_reply sends are gated off; the closing
+    // update_contact / goal must not slip 5 days, and no lead send goes out.
+    const result = walk(
+      pausedVars,
+      [
+        { type: "classify" },
+        { type: "branch" },
+        { type: "send_sms", whenMet: false, leadFacing: true },
+        { type: "send_email", whenMet: false, leadFacing: true },
+        { type: "update_contact" },
+        { type: "goal" }
+      ],
+      NOW
+    );
+    expect(result.heldAt).toBeNull();
+    expect(result.ran).toHaveLength(6);
+  });
+
+  it("c. Sam unclear: the canned nudge is held to the pause end, then sends", () => {
+    const steps: WalkStep[] = [
+      { type: "classify" },
+      { type: "branch" },
+      { type: "send_sms", leadFacing: true },
+      { type: "wait_for_reply", leadFacing: true },
+      { type: "send_sms", leadFacing: true }
+    ];
+    const held = walk(pausedVars, steps, NOW + 60_000);
+    expect(held.ran).toEqual(["classify", "branch"]);
+    expect(held.heldAt).toBe("send_sms");
+    expect(held.holdUntil).toBe(PAUSE_END);
+    // At the pause end the same step runs: the nudge sends, 5 days on.
+    const resumed = walk(pausedVars, steps, PAUSE_END);
+    expect(resumed.heldAt).toBeNull();
+    expect(resumed.ran).toHaveLength(5);
+  });
+
+  it("d. a second reply during the hold extends the held send", () => {
+    const extendedEnd = NOW + 2 * RESPONSE_PAUSE_DAY_MS + FIVE_DAYS_MS;
+    const extendedVars = {
+      [WAIT_SEQUENCE_PAUSE_VAR]: String(extendedEnd),
+      [WAIT_SEQUENCE_PAUSE_LEAD_VAR]: LEAD
+    };
+    // At the ORIGINAL end the nudge is still held, to the extended end.
+    const result = walk(extendedVars, [{ type: "send_sms", leadFacing: true }], PAUSE_END);
+    expect(result.heldAt).toBe("send_sms");
+    expect(result.holdUntil).toBe(extendedEnd);
+    expect(readWaitSequencePauseMs(extendedVars)).toBe(extendedEnd);
+  });
+
+  it("holds every lead-facing send type, only when it reaches the lead", () => {
+    for (const type of [
+      "send_sms",
+      "send_whatsapp",
+      "send_email",
+      "reply_to_comment",
+      "share_document",
+      "place_ai_call",
+      "warm_call",
+      "follow_up_cadence"
+    ]) {
+      expect(
+        waitSequenceLeadHoldUntilMs(pausedVars, {
+          nowMs: NOW,
+          stepType: type,
+          whenMet: true,
+          leadFacing: true
+        })
+      ).toBe(PAUSE_END);
+      // The same step aimed at a teammate / the owner is internal: it runs.
+      expect(
+        waitSequenceLeadHoldUntilMs(pausedVars, {
+          nowMs: NOW,
+          stepType: type,
+          whenMet: true,
+          leadFacing: false
+        })
+      ).toBeNull();
+    }
+  });
+
+  it("no pause, an expired pause, and junk vars hold nothing", () => {
+    const ask = (vars: Record<string, unknown>, nowMs = NOW) =>
+      waitSequenceLeadHoldUntilMs(vars, {
+        nowMs,
+        stepType: "send_sms",
+        whenMet: true,
+        leadFacing: true
+      });
+    expect(ask({})).toBeNull();
+    expect(ask(pausedVars, PAUSE_END + 1)).toBeNull();
+    expect(ask({ [WAIT_SEQUENCE_PAUSE_VAR]: "garbage" })).toBeNull();
+    expect(readWaitSequencePauseMs({})).toBe(0);
+    expect(readWaitSequencePauseMs({ [WAIT_SEQUENCE_PAUSE_VAR]: "garbage" })).toBe(0);
+    // An explicit pauseOnResponse stamp alone never triggers the hold:
+    // those runs are parked by earliest_claim_at exactly as before.
+    expect(ask({ [RESPONSE_PAUSE_VAR]: String(PAUSE_END) })).toBeNull();
   });
 });

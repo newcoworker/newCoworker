@@ -46,24 +46,44 @@
  * (rejected at save, like the stop contradiction).
  *
  * Wait-for-reply sequences pause by default (Item E, BA Fitness): a
- * follow-up sequence built from `wait_for_reply` steps parks its canned
+ * follow-up sequence built from `wait_for_reply` steps holds its canned
  * nudges for 5 days on any substantive inbound reply, even when the flow
  * never set pauseOnResponse, and including the run that was waiting on
- * that reply (its branch logic resumes after the pause; the coworker's
- * conversational reply is unaffected). A new reply during the pause
- * extends it. Sequences end only on booking/sign-up (goal jump),
- * opt-out, or the authored decline branch. Never paused this way: agent
- * claim waits and owner approvals (human-parked statuses, plus flows
- * carrying route_to_team / warm_call / approval_gate steps), booked-call
- * reminders (calendar-triggered flows), and stopOnResponse flows (they
- * cancel instead). An explicit pauseOnResponse keeps its own days and
- * its wait exemption; an invalid one is never guessed into the default.
+ * that reply. Round 2 narrows what "pause" parks: the reply resumes the
+ * run at once and every non-lead-facing authored step keeps running
+ * immediately (branch, classify, extract, notify_owner, notify_team,
+ * update_contact, upsert_customer, goal, tags, wait_for_reply), so an HQ
+ * Demo/Webchat reply alert and a KYP closing update_contact/goal never
+ * wait out the pause. Only a lead-facing send (send_sms, send_email, an
+ * AI call to the lead) reached before the pause end is held: the stamp
+ * here records the hold end on its own var
+ * (`__fu_wait_sequence_paused_until`, distinct from the explicit
+ * pauseOnResponse var) WITHOUT pushing earliest_claim_at, and the worker
+ * reparks the run right before that step until the hold ends, resuming
+ * there with the step gates re-checked. A send skipped by its own
+ * when-gate holds nothing. Queued runs between nudges and runs parked on
+ * a later wait get the same stamp and the same worker hold when they
+ * next run. A new substantive reply during the hold extends it; when the
+ * run is already reparked before a lead send, its claim moves with the
+ * extension, and otherwise the claim is left exactly as it was. The
+ * coworker's conversational reply is unaffected. Sequences end only on
+ * booking/sign-up (goal jump), opt-out, or the authored decline branch.
+ * Never paused this way: agent claim waits and owner approvals
+ * (human-parked statuses, plus flows carrying route_to_team / warm_call /
+ * approval_gate steps), booked-call reminders (calendar-triggered
+ * flows), and stopOnResponse flows (they cancel instead). An explicit
+ * pauseOnResponse keeps its own days, its wait exemption, and its
+ * whole-run park; an invalid one is never guessed into the default.
  */
 import { emailIlikePattern } from "../contact_key.ts";
 import {
   RESPONSE_PAUSE_VAR,
+  WAIT_SEQUENCE_HOLD_VAR,
+  WAIT_SEQUENCE_PAUSE_LEAD_VAR,
+  WAIT_SEQUENCE_PAUSE_VAR,
   pauseOnResponseDays,
   readResponsePauseMs,
+  readWaitSequencePauseMs,
   responsePauseUntilMs,
   writeResponsePauseTrigger
 } from "../follow_up_cadence.ts";
@@ -223,14 +243,16 @@ const PAUSE_NOOP: ResponsePauseResult = { pausedRuns: 0 };
 export const PAUSE_ON_RESPONSE_PAUSED_BY = "pause_on_response";
 
 /**
- * Pause every pending pause-on-response run for this lead until the reply
+ * Pause every pending run of a pausing flow for this lead until the reply
  * plus the flow's pause days. Same candidate shape and guards as the stop
- * path (machine-parked states only, wait-consuming runs exempt, test runs
- * exempt, revision-gated writes, best-effort everywhere), but the run is
- * PARKED, never canceled: the pause var is stamped on its vars and
- * `earliest_claim_at` is pushed to the pause end so the worker cannot wake
- * it early. A second reply during the pause extends it: the new end is the
- * later of the recorded end and this reply plus the flow's days.
+ * path (machine-parked states only, test runs exempt, revision-gated
+ * writes, best-effort everywhere), but the run is never canceled. An
+ * explicit pauseOnResponse parks the whole run (pause var stamped,
+ * `earliest_claim_at` pushed to the pause end, wait-consuming runs
+ * exempt); a default wait-sequence pause stamps its own hold var and
+ * leaves the claim alone, so only lead-facing sends wait (see pauseRun).
+ * A second reply during the pause extends it: the new end is the later
+ * of the recorded end and this reply plus the flow's days.
  * `triggerSmsId` is the sms_inbound_jobs row that carried this reply; it is
  * recorded on the run so the backstop never counts that message as a new
  * reply, even if its row lands after the pause stamp. When the id is
@@ -263,8 +285,8 @@ export async function pauseRunsOnResponse(
       // The run whose wait consumed this reply (resumed, or still parked
       // after a lost race) is exempt for an explicit pauseOnResponse flow,
       // whose authored branch logic owns the turn. A default wait-sequence
-      // pause parks exactly that run: the reply is the reason its next
-      // canned nudge must wait.
+      // pause stamps exactly that run: the reply is the reason its next
+      // canned nudge must wait, while its branch logic runs at once.
       const consumedThisReply =
         excludeRunIds.includes(run.id) || isAwaitingThisSendersReply(run, leadE164);
       if (consumedThisReply && !plan.includeWaitConsumed) continue;
@@ -276,7 +298,9 @@ export async function pauseRunsOnResponse(
           responsePauseUntilMs(nowMs, days),
           days,
           nowMs,
-          triggerSmsId ? { channel: "sms", id: triggerSmsId } : undefined
+          triggerSmsId ? { channel: "sms", id: triggerSmsId } : undefined,
+          plan,
+          leadE164
         )
       ) {
         paused += 1;
@@ -342,7 +366,9 @@ export async function pauseRunsOnEmailResponse(
           responsePauseUntilMs(nowMs, days),
           days,
           nowMs,
-          triggerEmailId ? { channel: "email", id: triggerEmailId } : undefined
+          triggerEmailId ? { channel: "email", id: triggerEmailId } : undefined,
+          plan,
+          email
         )
       ) {
         paused += 1;
@@ -450,14 +476,22 @@ function triggerChannels(definition: unknown): string[] {
 }
 
 type FlowPausePlan = {
-  /** Days this reply parks the flow's runs. */
+  /** Days this reply pauses the flow's runs. */
   days: number;
   /**
    * True for the default wait-sequence pause: the run whose wait consumed
-   * this reply pauses too. False for an explicit pauseOnResponse, whose
-   * wait-consuming runs stay exempt as before.
+   * this reply is stamped too. False for an explicit pauseOnResponse,
+   * whose wait-consuming runs stay exempt as before.
    */
   includeWaitConsumed: boolean;
+  /**
+   * True for the default wait-sequence pause: only lead-facing sends are
+   * held (the worker reparks right before one), so the stamp records the
+   * hold end on its own var and does not push earliest_claim_at. False
+   * for an explicit pauseOnResponse, which parks the whole run exactly as
+   * before.
+   */
+  leadHoldOnly: boolean;
 };
 
 /**
@@ -477,7 +511,7 @@ function flowPausePlan(definition: unknown, substantive: boolean): FlowPausePlan
     def?.options && typeof def.options === "object" ? def.options : undefined;
   if (options && "pauseOnResponse" in options) {
     const days = pauseOnResponseDays(options);
-    return days === null ? null : { days, includeWaitConsumed: false };
+    return days === null ? null : { days, includeWaitConsumed: false, leadHoldOnly: false };
   }
   if (!substantive) return null;
   if (options?.stopOnResponse === true) return null;
@@ -487,7 +521,7 @@ function flowPausePlan(definition: unknown, substantive: boolean): FlowPausePlan
   if (types.has("route_to_team") || types.has("warm_call") || types.has("approval_gate")) {
     return null;
   }
-  return { days: WAIT_SEQUENCE_PAUSE_DAYS, includeWaitConsumed: true };
+  return { days: WAIT_SEQUENCE_PAUSE_DAYS, includeWaitConsumed: true, leadHoldOnly: true };
 }
 
 /** Pause plan per flow id for flows that pause on this reply. */
@@ -515,15 +549,28 @@ async function loadFlowPausePlans(
 }
 
 /**
- * Park one run until `untilMs`. The pause var is the later of the recorded
- * end and this reply's end, so a reply during the pause extends it; the
- * claim is pushed to the same instant (never pulled earlier than a later
- * resume the run already holds). When `trigger` is given, the inbound row
+ * Stamp one run's pause until `untilMs`, per the flow's plan. The pause
+ * var is the later of the recorded end and this reply's end, so a reply
+ * during the pause extends it. When `trigger` is given, the inbound row
  * that caused this pause is recorded on the run so the backstop excludes
  * exactly that message; without one the existing trigger is kept, never
- * cleared. Returns whether the park landed (false = revision race lost or
- * a write failure). Status is untouched: the run is still pending, it just
- * cannot be claimed before the pause ends.
+ * cleared. Returns whether the stamp landed (false = revision race lost
+ * or a write failure). Status is untouched either way.
+ *
+ * An explicit pauseOnResponse parks the whole run: the claim is pushed to
+ * the pause end (never pulled earlier than a later resume the run already
+ * holds), exactly as before.
+ *
+ * A default wait-sequence pause holds only lead-facing sends, so the
+ * stamp records the hold end and the lead identity on their own vars and
+ * leaves earliest_claim_at exactly as it was: a resumed run runs its
+ * non-lead steps at once, a queued run keeps its authored sleep or quiet
+ * deferral, and a run parked on a later wait keeps its park. The one
+ * exception is a run the worker already reparked right before a held
+ * lead send (hold marker set, claim at the old hold end): an extension
+ * moves its claim to the new end too, so the held send cannot wake at
+ * the old end. A goal jump clears the claim, so a jumped run never
+ * matches that shape and its goal step is never delayed by an extension.
  */
 async function pauseRun(
   supabase: AnyClient,
@@ -531,11 +578,35 @@ async function pauseRun(
   untilMs: number,
   days: number,
   nowMs: number,
-  trigger?: { channel: "sms" | "email"; id: string }
+  trigger: { channel: "sms" | "email"; id: string } | undefined,
+  plan: FlowPausePlan,
+  leadIdentity: string
 ): Promise<boolean> {
   const vars = { ...((run.context?.vars as Record<string, unknown> | undefined) ?? {}) };
-  const nextUntilMs = Math.max(readResponsePauseMs(vars), untilMs);
-  vars[RESPONSE_PAUSE_VAR] = String(nextUntilMs);
+  const existingClaim =
+    typeof run.earliest_claim_at === "string" ? Date.parse(run.earliest_claim_at) : NaN;
+  let nextUntilMs: number;
+  let earliestClaimAt: string | null;
+  if (plan.leadHoldOnly) {
+    const recordedUntilMs = readWaitSequencePauseMs(vars);
+    nextUntilMs = Math.max(recordedUntilMs, untilMs);
+    vars[WAIT_SEQUENCE_PAUSE_VAR] = String(nextUntilMs);
+    vars[WAIT_SEQUENCE_PAUSE_LEAD_VAR] = leadIdentity;
+    const reparkedBeforeLeadSend =
+      run.status === "queued" &&
+      recordedUntilMs > 0 &&
+      vars[WAIT_SEQUENCE_HOLD_VAR] === String(recordedUntilMs) &&
+      existingClaim === recordedUntilMs;
+    earliestClaimAt = reparkedBeforeLeadSend
+      ? new Date(Math.max(existingClaim, nextUntilMs)).toISOString()
+      : (run.earliest_claim_at ?? null);
+  } else {
+    nextUntilMs = Math.max(readResponsePauseMs(vars), untilMs);
+    vars[RESPONSE_PAUSE_VAR] = String(nextUntilMs);
+    earliestClaimAt = new Date(
+      Number.isFinite(existingClaim) ? Math.max(existingClaim, nextUntilMs) : nextUntilMs
+    ).toISOString();
+  }
   if (trigger) writeResponsePauseTrigger(vars, trigger.channel, trigger.id);
   const nextContext = {
     ...(run.context ?? {}),
@@ -546,21 +617,17 @@ async function pauseRun(
       until: new Date(nextUntilMs).toISOString(),
       days,
       from_status: run.status,
+      ...(plan.leadHoldOnly ? { lead_hold_only: true } : {}),
       ...(trigger ? { trigger: { channel: trigger.channel, id: trigger.id } } : {})
     }
   };
-  const existingClaim =
-    typeof run.earliest_claim_at === "string" ? Date.parse(run.earliest_claim_at) : NaN;
-  const resumeIso = new Date(
-    Number.isFinite(existingClaim) ? Math.max(existingClaim, nextUntilMs) : nextUntilMs
-  ).toISOString();
   // Optimistic concurrency: gate on the revision we read (trigger-bumped on
   // every update) so a concurrent claim/resume/timeout wins cleanly.
   const { data: updated, error: updErr } = await supabase
     .from("ai_flow_runs")
     .update({
       context: nextContext,
-      earliest_claim_at: resumeIso,
+      earliest_claim_at: earliestClaimAt,
       updated_at: new Date(nowMs).toISOString()
     })
     .eq("id", run.id)

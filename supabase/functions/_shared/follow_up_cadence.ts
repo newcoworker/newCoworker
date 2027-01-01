@@ -331,6 +331,89 @@ export function responsePauseUntilMs(nowMs: number, days: number): number {
 }
 
 /**
+ * Wait-for-reply sequence pause (Item E round 2), deliberately a DISTINCT
+ * var from RESPONSE_PAUSE_VAR. An explicit pauseOnResponse parks the whole
+ * run (earliest_claim_at pushed to the pause end) exactly as before. The
+ * default wait-sequence pause must not: the reply resumes the run at once
+ * and every non-lead-facing authored step (branch, classify, extract,
+ * notify_owner, notify_team, update_contact, upsert_customer, goal, tags,
+ * wait_for_reply) keeps running immediately, so an HQ Demo/Webchat reply
+ * alert or a KYP closing update_contact/goal never waits out the pause.
+ * Only a lead-facing send reached before the pause end is held: the worker
+ * reparks the run right before that step until this instant and resumes
+ * there, re-checking the step gates. Value is the UTC millis the hold
+ * ends; 0 or absent means no hold. A later substantive reply overwrites
+ * it with a later end, so a reply during the hold extends it.
+ */
+export const WAIT_SEQUENCE_PAUSE_VAR = "__fu_wait_sequence_paused_until";
+
+/**
+ * The lead whose reply stamped the wait-sequence pause: an E.164 phone on
+ * the SMS path, a lowercased email on the email path. The worker counts a
+ * send to this identity as lead-facing even when the run never extracted
+ * lead_phone / lead_email, so a nudge addressed straight to the replier
+ * cannot slip the hold for lack of an extracted var.
+ */
+export const WAIT_SEQUENCE_PAUSE_LEAD_VAR = "__fu_wait_sequence_pause_lead";
+
+/**
+ * Marker the worker sets when it reparks a run right before a held
+ * lead-facing step, value the UTC millis it parked until. The inbound
+ * extension reads it (with the claim instant) to tell a run held before a
+ * lead send, whose earliest_claim_at must move with an extended pause,
+ * from a run merely queued between nudges or parked on a later wait,
+ * whose claim must not move or its non-lead steps would wait too. The
+ * worker clears it on every claim, so it only ever describes the current
+ * repark.
+ */
+export const WAIT_SEQUENCE_HOLD_VAR = "__fu_wait_sequence_held_until";
+
+/** UTC millis the wait-sequence hold ends, 0 when no hold is recorded. */
+export function readWaitSequencePauseMs(vars: Record<string, unknown>): number {
+  return readNonNeg(vars, WAIT_SEQUENCE_PAUSE_VAR);
+}
+
+/**
+ * Step types a wait-sequence pause can hold, when the step actually
+ * reaches the lead: the authored sends and AI calls to the lead. Every
+ * other step type runs immediately, wait_for_reply included (a later wait
+ * parks on the lead's next reply as authored; the hold applies to the
+ * first lead-facing send after it). outbound_call / voice_transfer /
+ * ring_handoff are voice-flow steps, never batch-run steps, so they do
+ * not appear here; place_ai_call is the batch AI call to the lead.
+ */
+export const WAIT_SEQUENCE_HOLD_STEP_TYPES: ReadonlySet<string> = new Set([
+  "send_sms",
+  "send_whatsapp",
+  "send_email",
+  "reply_to_comment",
+  "share_document",
+  "place_ai_call",
+  "warm_call",
+  "follow_up_cadence"
+]);
+
+/**
+ * The wait-sequence hold decision for one step about to run: the UTC
+ * millis to repark until, or null when the step runs now. A step holds
+ * only when every leg agrees: a pause is still running, the step type is
+ * a lead-facing send type, its own `when` gate is met (a send skipped by
+ * its gate holds nothing, so the steps after it still run), and the
+ * resolved recipient is the lead (a teammate / owner send is internal).
+ * At or after the pause end nothing holds, so the held step sends on the
+ * resume claim and its gates are re-checked then, not frozen at repark.
+ */
+export function waitSequenceLeadHoldUntilMs(
+  vars: Record<string, unknown>,
+  step: { nowMs: number; stepType: string; whenMet: boolean; leadFacing: boolean }
+): number | null {
+  if (!step.whenMet || !step.leadFacing) return null;
+  if (!WAIT_SEQUENCE_HOLD_STEP_TYPES.has(step.stepType)) return null;
+  const untilMs = readWaitSequencePauseMs(vars);
+  return untilMs > step.nowMs ? untilMs : null;
+}
+
+/**
  * Where the worker backstop stamps a reply pause from. Nurture measures
  * the pause from the reply itself: a late wake (nurture interval longer
  * than the pause) must not stretch it, so a wake past the pause goes
