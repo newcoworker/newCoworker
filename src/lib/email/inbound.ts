@@ -206,7 +206,8 @@ export async function processInboundTenantEmail(
     businessId,
     fromEmail,
     Date.now(),
-    emailLogId ?? undefined
+    emailLogId ?? undefined,
+    payload.text
   );
   if (hasOwnerHandoffHeaders(payload)) {
     const handoff = await ingestOwnerDelegatedEmail(businessId, payload, db);

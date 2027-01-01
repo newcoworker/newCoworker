@@ -126,6 +126,22 @@ export const RESIDENCY_WINDOWS_OUT_OF_SCOPE = [
   },
   {
     file: "supabase/functions/_shared/follow_up_cadence.ts",
+    constant: "WAIT_SEQUENCE_PAUSE_DAYS",
+    literal: 5,
+    hours: 5 * 24,
+    reads: "email_log + sms_inbound_jobs, the reply cutoff for a wait-sequence pause",
+    /** Pinned by the lockstep test: the cutoff derives from the recorded pause end. */
+    evidenceFile: "supabase/functions/_shared/follow_up_cadence.ts",
+    evidence: "waitUntilMs - WAIT_SEQUENCE_PAUSE_DAYS * RESPONSE_PAUSE_DAY_MS",
+    why:
+      "a pause length, not a recency window: it sets how long a substantive reply holds " +
+      "wait-for-reply follow-up nudges, and the reply cutoff it feeds is derived from the " +
+      "run's own recorded pause stamp (the pause end minus this length) with the opener " +
+      "excluded by its trigger id, so no fixed lookback over email_log depends on the " +
+      "purge keeping 120h of rows"
+  },
+  {
+    file: "supabase/functions/_shared/follow_up_cadence.ts",
     constant: "NURTURE_MIN_INTERVAL_DAYS",
     literal: 7,
     hours: 7 * 24,

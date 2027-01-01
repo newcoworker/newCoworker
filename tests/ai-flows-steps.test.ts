@@ -4040,7 +4040,13 @@ describe("followUpCadenceStep: a nurture pause uses the nurture default for the 
     const start = src.indexOf("async function followUpCadenceStep(");
     const body = src.slice(start, src.indexOf("\nasync function ", start + 10));
     expect(body).toContain("nurturePauseDays(cadence, pauseOnResponseDays(");
-    expect(body).toContain("responsePauseStartedAtMs(recordedPauseUntilMs, pauseDays)");
+    // Round 3 of #2600 folded the cutoff into cadenceRecordedPause so a
+    // wait-sequence hold counts as a recorded pause too; the pauseDays
+    // computed above still feed it, and its replyCutoffMs is the pause
+    // start (end minus the pause length), pinned behaviorally in
+    // tests/follow-up-cadence.test.ts.
+    expect(body).toContain("cadenceRecordedPause(scope.vars, pauseDays)");
+    expect(body).toContain("Math.max(prior.anchorMs, recordedPause.replyCutoffMs)");
   });
 });
 
@@ -4071,8 +4077,13 @@ describe("followUpCadenceStep: the reply cutoff is the pause start, not the paus
     const src = await fs.readFile("supabase/functions/ai-flow-worker/index.ts", "utf8");
     const start = src.indexOf("async function followUpCadenceStep(");
     const body = src.slice(start, src.indexOf("\nasync function ", start + 10));
-    expect(body).toContain("responsePauseStartedAtMs(recordedPauseUntilMs, pauseDays)");
-    expect(body).toContain("Math.max(prior.anchorMs, pauseStartedAtMs)");
+    // Round 3 of #2600 folded the cutoff into cadenceRecordedPause so a
+    // wait-sequence hold counts as a recorded pause too. Its
+    // replyCutoffMs is the later pause start (each pause end minus its
+    // own length), pinned behaviorally in tests/follow-up-cadence.test.ts;
+    // the worker must pass that start, never the pause end.
+    expect(body).toContain("cadenceRecordedPause(scope.vars, pauseDays)");
+    expect(body).toContain("Math.max(prior.anchorMs, recordedPause.replyCutoffMs)");
     expect(body).not.toContain("Math.max(prior.anchorMs, recordedPauseUntilMs)");
   });
 });

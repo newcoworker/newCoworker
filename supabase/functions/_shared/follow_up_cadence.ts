@@ -24,7 +24,8 @@ import { smsQuietDecision } from "./ai_flows/quiet_hours.ts";
 import { FLOW_TIMEZONE_LAST_RESORT } from "./flow_timezone_fallback.ts";
 import { emailIlikePattern } from "./contact_key.ts";
 import { edgeIsVpsReadMode, edgeReadMovedRows } from "./residency.ts";
-import { inboundSmsBody } from "./telnyx_sms_compliance.ts";
+import { inboundSmsBody, isStopKeyword } from "./telnyx_sms_compliance.ts";
+import { isTapbackText } from "./sms_tapback.ts";
 import { isPlausibleEmail } from "./email_shape.ts";
 
 export const FIRST_WEEK_DELAYS = [180, 1440, 2880, 4320, 5760, 7200, 8640, 10080] as const;
@@ -331,6 +332,135 @@ export function responsePauseUntilMs(nowMs: number, days: number): number {
 }
 
 /**
+ * Wait-for-reply sequence pause (Item E round 2), deliberately a DISTINCT
+ * var from RESPONSE_PAUSE_VAR. An explicit pauseOnResponse parks the whole
+ * run (earliest_claim_at pushed to the pause end) exactly as before. The
+ * default wait-sequence pause must not: the reply resumes the run at once
+ * and every non-lead-facing authored step (branch, classify, extract,
+ * notify_owner, notify_team, update_contact, upsert_customer, goal, tags,
+ * wait_for_reply) keeps running immediately, so an HQ Demo/Webchat reply
+ * alert or a KYP closing update_contact/goal never waits out the pause.
+ * Only a lead-facing send reached before the pause end is held: the worker
+ * reparks the run right before that step until this instant and resumes
+ * there, re-checking the step gates. Value is the UTC millis the hold
+ * ends; 0 or absent means no hold. A later substantive reply overwrites
+ * it with a later end, so a reply during the hold extends it.
+ */
+export const WAIT_SEQUENCE_PAUSE_VAR = "__fu_wait_sequence_paused_until";
+
+/**
+ * The lead whose reply stamped the wait-sequence pause: an E.164 phone on
+ * the SMS path, a lowercased email on the email path. The worker counts a
+ * send to this identity as lead-facing even when the run never extracted
+ * lead_phone / lead_email, so a nudge addressed straight to the replier
+ * cannot slip the hold for lack of an extracted var.
+ */
+export const WAIT_SEQUENCE_PAUSE_LEAD_VAR = "__fu_wait_sequence_pause_lead";
+
+/**
+ * Marker the worker sets when it reparks a run right before a held
+ * lead-facing step, value the UTC millis it parked until. The inbound
+ * extension reads it (with the claim instant) to tell a run held before a
+ * lead send, whose earliest_claim_at must move with an extended pause,
+ * from a run merely queued between nudges or parked on a later wait,
+ * whose claim must not move or its non-lead steps would wait too. The
+ * worker clears it on every claim, so it only ever describes the current
+ * repark.
+ */
+export const WAIT_SEQUENCE_HOLD_VAR = "__fu_wait_sequence_held_until";
+
+/** UTC millis the wait-sequence hold ends, 0 when no hold is recorded. */
+export function readWaitSequencePauseMs(vars: Record<string, unknown>): number {
+  return readNonNeg(vars, WAIT_SEQUENCE_PAUSE_VAR);
+}
+
+/** Days a substantive reply pauses a wait-for-reply follow-up sequence. */
+export const WAIT_SEQUENCE_PAUSE_DAYS = 5;
+
+/**
+ * Is this inbound text a substantive reply, the kind that pauses a
+ * wait-for-reply sequence? Reactions, opt-out keywords (the sequence ends
+ * on those instead), and letter-free answers ("1", an emoji) are not: a
+ * digit answer belongs to the authored branch logic right away. An
+ * unknown body (a caller that cannot pass one) counts as substantive, so
+ * the pause is never skipped for lack of plumbing.
+ */
+export function isSubstantiveReplyText(bodyText?: string | null): boolean {
+  if (bodyText === undefined || bodyText === null) return true;
+  const text = bodyText.trim();
+  if (!text) return false;
+  if (isTapbackText(text)) return false;
+  if (isStopKeyword(text.toUpperCase())) return false;
+  return /\p{L}/u.test(text);
+}
+
+/**
+ * The pause a cadence step must honor, from whichever stamp the run
+ * carries: an explicit pauseOnResponse / nurture pause
+ * (RESPONSE_PAUSE_VAR) or a wait-sequence hold
+ * (WAIT_SEQUENCE_PAUSE_VAR), the later end winning. The reply cutoff is
+ * the later pause start, so the reply that opened either pause stays
+ * excluded from the human-replied check (its recorded trigger id is the
+ * other exclusion) and a held cadence resumes after the hold instead of
+ * ending the series as human_replied. A reply during the hold is after
+ * the cutoff, so it still counts and can extend the pause.
+ */
+export function cadenceRecordedPause(
+  vars: Record<string, unknown>,
+  pauseDays: number | null
+): { pausedUntilMs: number; replyCutoffMs: number } {
+  const explicitUntilMs = readResponsePauseMs(vars);
+  const waitUntilMs = readWaitSequencePauseMs(vars);
+  return {
+    pausedUntilMs: Math.max(explicitUntilMs, waitUntilMs),
+    replyCutoffMs: Math.max(
+      responsePauseStartedAtMs(explicitUntilMs, pauseDays),
+      waitUntilMs > 0 ? waitUntilMs - WAIT_SEQUENCE_PAUSE_DAYS * RESPONSE_PAUSE_DAY_MS : 0
+    )
+  };
+}
+
+/**
+ * Step types a wait-sequence pause can hold, when the step actually
+ * reaches the lead: the authored sends and AI calls to the lead. Every
+ * other step type runs immediately, wait_for_reply included (a later wait
+ * parks on the lead's next reply as authored; the hold applies to the
+ * first lead-facing send after it). outbound_call / voice_transfer /
+ * ring_handoff are voice-flow steps, never batch-run steps, so they do
+ * not appear here; place_ai_call is the batch AI call to the lead.
+ */
+export const WAIT_SEQUENCE_HOLD_STEP_TYPES: ReadonlySet<string> = new Set([
+  "send_sms",
+  "send_whatsapp",
+  "send_email",
+  "reply_to_comment",
+  "share_document",
+  "place_ai_call",
+  "warm_call",
+  "follow_up_cadence"
+]);
+
+/**
+ * The wait-sequence hold decision for one step about to run: the UTC
+ * millis to repark until, or null when the step runs now. A step holds
+ * only when every leg agrees: a pause is still running, the step type is
+ * a lead-facing send type, its own `when` gate is met (a send skipped by
+ * its gate holds nothing, so the steps after it still run), and the
+ * resolved recipient is the lead (a teammate / owner send is internal).
+ * At or after the pause end nothing holds, so the held step sends on the
+ * resume claim and its gates are re-checked then, not frozen at repark.
+ */
+export function waitSequenceLeadHoldUntilMs(
+  vars: Record<string, unknown>,
+  step: { nowMs: number; stepType: string; whenMet: boolean; leadFacing: boolean }
+): number | null {
+  if (!step.whenMet || !step.leadFacing) return null;
+  if (!WAIT_SEQUENCE_HOLD_STEP_TYPES.has(step.stepType)) return null;
+  const untilMs = readWaitSequencePauseMs(vars);
+  return untilMs > step.nowMs ? untilMs : null;
+}
+
+/**
  * Where the worker backstop stamps a reply pause from. Nurture measures
  * the pause from the reply itself: a late wake (nurture interval longer
  * than the pause) must not stretch it, so a wake past the pause goes
@@ -511,6 +641,129 @@ export async function followUpHumanReplied(
   // Only the newer reply counts; on a tie the SMS wins.
   if (sms && emailReply) return sms.createdAtMs >= emailReply.createdAtMs ? sms : emailReply;
   return sms ?? emailReply;
+}
+
+/** A wait-sequence hold re-derived from the lead's latest substantive reply. */
+export type WaitSequenceReplyHold = {
+  /** UTC millis the hold ends: the reply plus the pause days. */
+  untilMs: number;
+  channel: "sms" | "email";
+  /** The inbound row that opened the hold, recorded as the pause trigger. */
+  id: string;
+  replyAtMs: number;
+  /** The identity that replied: an E.164 phone or a lowercased email. */
+  leadIdentity: string;
+};
+
+/**
+ * The worker backstop for a lost wait-sequence stamp (round 3). The
+ * inbound stamp is a revision-gated write on a parked run: a wait reply
+ * requeues the run and the worker can claim it before the stamp lands,
+ * and a reply that arrives while the run is executing is never seen by
+ * the parked-run lookup at all. Either way the stamped var is missing or
+ * stale, so right before a lead-facing send the worker re-reads the
+ * lead's latest substantive reply and holds when it is inside the pause
+ * window. Only replies after `sinceMs` count (the caller passes the run
+ * creation instant, so the reply that triggered the run never holds its
+ * opening send) and only inside the window, so an expired hold never
+ * re-holds. Digit and tapback replies after a substantive one do not
+ * clear it: the scan walks newest first to the newest substantive reply
+ * on each channel and the later channel wins, SMS on a tie. Email reads
+ * follow the residency split, and a read failure throws so the run
+ * retries instead of sending the canned nudge past a reply it could not
+ * see.
+ */
+export async function followUpWaitSequenceReplyHold(
+  supabase: AnyClient,
+  businessId: string,
+  dial: string | null,
+  email: string,
+  sinceMs: number,
+  nowMs: number
+): Promise<WaitSequenceReplyHold | null> {
+  const cutoffMs = Math.max(
+    sinceMs,
+    nowMs - WAIT_SEQUENCE_PAUSE_DAYS * RESPONSE_PAUSE_DAY_MS
+  );
+  const sinceIso = new Date(cutoffMs).toISOString();
+  let sms: WaitSequenceReplyHold | null = null;
+  if (dial) {
+    const { data, error } = await supabase
+      .from("sms_inbound_jobs")
+      .select("id,created_at,payload")
+      .eq("business_id", businessId)
+      .eq("customer_e164", dial)
+      .gt("created_at", sinceIso)
+      .order("created_at", { ascending: false })
+      .limit(25);
+    if (error) throw new Error(`wait-sequence reply lookup: ${error.message}`);
+    for (const row of (data ?? []) as Array<{
+      id?: unknown;
+      created_at?: unknown;
+      payload?: unknown;
+    }>) {
+      const replyAtMs = replyCreatedAtMs(row.created_at);
+      if (typeof row.id !== "string" || !row.id || replyAtMs <= cutoffMs) continue;
+      const envelope = row.payload as { data?: { payload?: Record<string, unknown> } } | null;
+      const inner =
+        envelope?.data?.payload ?? (row.payload as Record<string, unknown> | undefined);
+      if (!inner || !isSubstantiveReplyText(inboundSmsBody(inner))) continue;
+      sms = {
+        untilMs: replyAtMs + WAIT_SEQUENCE_PAUSE_DAYS * RESPONSE_PAUSE_DAY_MS,
+        channel: "sms",
+        id: row.id,
+        replyAtMs,
+        leadIdentity: dial
+      };
+      break;
+    }
+  }
+  let emailHold: WaitSequenceReplyHold | null = null;
+  if (email) {
+    let rows: Array<{ id?: unknown; created_at?: unknown; body_preview?: unknown }>;
+    if (await edgeIsVpsReadMode(supabase, businessId)) {
+      rows = await edgeReadMovedRows(supabase, businessId, {
+        table: "email_log",
+        columns: ["id", "created_at", "body_preview"],
+        filters: [
+          { column: "business_id", op: "eq", value: businessId },
+          { column: "direction", op: "eq", value: "inbound" },
+          { column: "from_email", op: "ilike", value: emailIlikePattern(email) },
+          { column: "created_at", op: "gt", value: sinceIso }
+        ],
+        order: [{ column: "created_at", ascending: false }],
+        limit: 25
+      });
+    } else {
+      const { data, error } = await supabase
+        .from("email_log")
+        .select("id,created_at,body_preview")
+        .eq("business_id", businessId)
+        .eq("direction", "inbound")
+        .ilike("from_email", emailIlikePattern(email))
+        .gt("created_at", sinceIso)
+        .order("created_at", { ascending: false })
+        .limit(25);
+      if (error) throw new Error(`wait-sequence email reply lookup: ${error.message}`);
+      rows = (data ?? []) as typeof rows;
+    }
+    for (const row of rows) {
+      const replyAtMs = replyCreatedAtMs(row.created_at);
+      if (typeof row.id !== "string" || !row.id || replyAtMs <= cutoffMs) continue;
+      const body = typeof row.body_preview === "string" ? row.body_preview : "";
+      if (!isSubstantiveReplyText(topReplyText(body))) continue;
+      emailHold = {
+        untilMs: replyAtMs + WAIT_SEQUENCE_PAUSE_DAYS * RESPONSE_PAUSE_DAY_MS,
+        channel: "email",
+        id: row.id,
+        replyAtMs,
+        leadIdentity: email.trim().toLowerCase()
+      };
+      break;
+    }
+  }
+  if (sms && emailHold) return sms.replyAtMs >= emailHold.replyAtMs ? sms : emailHold;
+  return sms ?? emailHold;
 }
 
 /**

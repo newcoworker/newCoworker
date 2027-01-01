@@ -7371,7 +7371,8 @@ serve(async (req: Request) => {
               from,
               [],
               Date.now(),
-              persistedSafeJobId
+              persistedSafeJobId,
+              rawBody
             );
           }
           // A natural-language stop still has to be stored. This return used
@@ -8340,7 +8341,11 @@ serve(async (req: Request) => {
     // never compete) and before the enqueue below, so a run this very reply
     // starts is never eaten by its own trigger. Pause on response parks the
     // same sender's runs of pause flows for their pause days instead of
-    // canceling them, same exemptions. Best-effort, both.
+    // canceling them. A wait-for-reply follow-up sequence holds its
+    // canned nudges for 5 days on a substantive reply, including the run
+    // this reply just resumed (Item E), while its non-lead steps (branch,
+    // notify_owner, update_contact, goal) run at once; the coworker reply
+    // below is unaffected. Best-effort, both.
     if (from) {
       await stopRunsOnResponse(supabase, businessId, from, resumedWaitRunIds);
       await pauseRunsOnResponse(
@@ -8349,7 +8354,8 @@ serve(async (req: Request) => {
         from,
         resumedWaitRunIds,
         Date.now(),
-        persistedJobId
+        persistedJobId,
+        inboundSmsBody(payload)
       );
     }
 
