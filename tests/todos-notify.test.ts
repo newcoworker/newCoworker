@@ -4,7 +4,7 @@
  * in tests/todos-core.test.ts (buildTodoAssignmentSms); here we assert the
  * assembled message reaches the roster phone.
  */
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@/lib/logger", () => ({
   logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() }
@@ -67,6 +67,20 @@ describe("isNewAssignment", () => {
 });
 
 describe("notifyTodoAssignment", () => {
+  // The due-date phrase omits the year only when the due date falls in the
+  // current year (formatTodoDueAt), and notifyTodoAssignment reads the real
+  // clock for "current". Pin Date to 2026, the fixture due date's year, so
+  // the same-year wording below holds in any calendar year the suite runs.
+  // Only Date is faked, so the async sends still resolve normally.
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-08-01T00:00:00.000Z"));
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   it("texts the assignee's roster phone with the title and business-local due date", async () => {
     // Every dependency injected, exercising the deps side of each default.
     const sendSms = vi.fn().mockResolvedValue(undefined);
@@ -85,6 +99,24 @@ describe("notifyTodoAssignment", () => {
       BIZ,
       "+15550009999",
       'New Coworker: you were assigned a to-do: "Send the packet". Due Tue, Aug 25, 2:00 PM.'
+    );
+  });
+
+  it("spells out the year when the due date is not in the current year", async () => {
+    // Same 2026 fixture, clock moved into 2027 (midday UTC so Phoenix is
+    // already on Jan 1): the year must appear, or "Aug 25" would read as
+    // the coming August instead of the past one.
+    vi.setSystemTime(new Date("2027-01-01T12:00:00.000Z"));
+    const sendSms = vi.fn().mockResolvedValue(undefined);
+    const outcome = await notifyTodoAssignment(BIZ, TODO, {
+      client: {} as never,
+      sendSms
+    });
+    expect(outcome).toBe("sent");
+    expect(sendSms).toHaveBeenCalledWith(
+      BIZ,
+      "+15550009999",
+      'New Coworker: you were assigned a to-do: "Send the packet". Due Tue, Aug 25, 2026, 2:00 PM.'
     );
   });
 
