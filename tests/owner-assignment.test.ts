@@ -735,7 +735,7 @@ describe("telnyx-sms-inbound assignment intercept wiring", () => {
     );
     const interceptAt = src.indexOf("tryOwnerAssignment");
     const relayAt = src.indexOf("const tryOwnerReplyRelay");
-    const gateAt = src.indexOf("reply: staffReplyEnabled");
+    const gateAt = src.search(/reply:\s*staffReplyEnabled/);
     expect(interceptAt).toBeGreaterThan(0);
     expect(relayAt).toBeGreaterThan(0);
     expect(gateAt).toBeGreaterThan(0);
