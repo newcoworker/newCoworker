@@ -1615,6 +1615,100 @@ describe("buildClassifyPrompt / parseClassifyChoice", () => {
         )
       ).toBe("automated_bulk");
     }
+    // Round 4 (Jan 1 2027 Bugbot): paid wording counts only when it is
+    // affirmative, unconditional, and about this invoice. Negated, future,
+    // conditional, deadline, and other-invoice wording stays billing.
+    for (const unpaid of [
+      "Please ensure this invoice is paid on time.",
+      "This invoice must be paid on or before Friday.",
+      "Payment is due on receipt; this invoice is paid on receipt terms.",
+      "This invoice is paid by Friday.",
+      "Prior invoices were paid.",
+      "Your invoices were paid last month.",
+      "Payment of 480.00 USD was not received.",
+      "Payment of 480.00 USD must still be received.",
+      "Your payment will be received shortly.",
+      "This invoice is not marked as paid.",
+      "This invoice will be marked as paid once payment clears.",
+      "This invoice is yet to be marked as paid.",
+      "This invoice is not paid in full.",
+      "This invoice was never marked as paid.",
+      "No payment received yet.",
+      "Unless this invoice was paid, please pay now.",
+      "When this invoice is paid, we will close it.",
+      "Once payment is received, we will close it.",
+      "Provided this invoice was paid, please disregard.",
+      "In case this invoice was paid, please disregard.",
+      "Should it be paid already, please disregard."
+    ]) {
+      expect(
+        choiceAfterInboxClassifyGuard(
+          "automated_important",
+          inbox,
+          `Invoice 4021\nAmount due 480.00 USD, due date Friday. ${unpaid}`
+        )
+      ).toBe("billing");
+    }
+    // A conditional clause strip removes only that clause, so later paid
+    // proof on the same line still counts, as do dated paid statements.
+    for (const paid of [
+      "If you have questions about this invoice, it is paid in full.",
+      "If you need help, here is your receipt.",
+      "Invoice 4021 paid on Dec 1.",
+      "Invoice 4021 was paid by Friday.",
+      "These charges were paid."
+    ]) {
+      expect(
+        choiceAfterInboxClassifyGuard(
+          "automated_important",
+          inbox,
+          `Invoice 4021\n${paid} Amount due 480.00 USD, due date Friday.`
+        )
+      ).toBe("automated_important");
+    }
+    // Zero counts only as the due amount value, never a zero elsewhere.
+    for (const text of [
+      "Invoice 4021\nAmount due in 0 days is 480.00 USD, due date Friday.",
+      "Invoice 4021\nAmount due 480.00 USD with 0 late fee, due date Friday."
+    ]) {
+      expect(choiceAfterInboxClassifyGuard("automated_important", inbox, text)).toBe(
+        "billing"
+      );
+    }
+    for (const zero of ["Amount due = $0", "Amount due of 0.00 USD", "Amount due is: $0"]) {
+      expect(
+        choiceAfterInboxClassifyGuard(
+          "automated_important",
+          inbox,
+          `Invoice 4021\n${zero}. Due date Friday.`
+        )
+      ).toBe("automated_important");
+    }
+    // Sale wording is marketing as a noun phrase, but sales as a team,
+    // rep, department, tax, or point of sale never blocks the rescue.
+    for (const marketing of ["holiday sale", "flash sale", "sale of the year"]) {
+      expect(
+        choiceAfterInboxClassifyGuard(
+          "automated_bulk",
+          inbox,
+          `Surcharge starting Dec 1\nStarting December 1, a 3% surcharge applies. No action is needed. See our ${marketing}.`
+        )
+      ).toBe("automated_bulk");
+    }
+    for (const notMarketing of [
+      "sales rep",
+      "sales department",
+      "sales tax",
+      "point of sale"
+    ]) {
+      expect(
+        choiceAfterInboxClassifyGuard(
+          "automated_bulk",
+          inbox,
+          `Surcharge starting Dec 1\nStarting December 1, a 3% surcharge applies. No action is needed. Questions about ${notMarketing} charges are welcome.`
+        )
+      ).toBe("automated_notice");
+    }
   });
 
   it("falls back to unclear on hallucinated values, missing keys, and junk", () => {
