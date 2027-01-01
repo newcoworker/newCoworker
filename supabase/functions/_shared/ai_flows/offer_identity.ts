@@ -111,7 +111,27 @@ export type OfferCandidate = {
   leadLabel: string;
   /** Lead phone, used only to tell two identically-named leads apart. */
   leadPhone?: string;
+  /**
+   * This pending step asks "did you speak" rather than offering a claim
+   * (routing.spoke_check, stamped by the worker at park time). A "1" for
+   * it is a spoke yes and a "2" is a spoke no, so every ask-back about it
+   * must use spoke wording, never claim wording (see spoke_check.ts).
+   */
+  spokeCheck?: boolean;
 };
+
+/** What a set of pending candidates is asking, for ask-back wording. */
+export type OfferReplyKind = "claim" | "spoke_check" | "mixed";
+
+/**
+ * Classify pending candidates: all spoke checks, no spoke checks, or a
+ * mix. An empty set reads as "claim", the historical default wording.
+ */
+export function offerReplyKind(candidates: readonly OfferCandidate[]): OfferReplyKind {
+  const spoke = candidates.filter((c) => c.spokeCheck === true).length;
+  if (spoke === 0) return "claim";
+  return spoke === candidates.length ? "spoke_check" : "mixed";
+}
 
 export type OfferNameMatch =
   | { kind: "one"; runId: string; label: string }
@@ -240,8 +260,25 @@ export function joinLabels(labels: readonly string[]): string {
  * Texted back when a reply could mean more than one of the teammate's leads.
  * Nothing is claimed: assigning the wrong seller to the wrong agent is the
  * failure this whole change exists to prevent, so we ask instead of guess.
+ * Spoke checks ask in spoke wording: a "1, <name>" there is a yes, a
+ * "2, <name>" is a no, and neither is a claim.
  */
-export function ambiguousClaimText(labels: readonly string[]): string {
+export function ambiguousClaimText(
+  labels: readonly string[],
+  kind: OfferReplyKind = "claim"
+): string {
+  if (kind === "spoke_check") {
+    return (
+      `Which one? ${joinLabels(labels)}. ` +
+      'Reply "1, <name>" with a bit more of the name for yes, "2, <name>" for no.'
+    );
+  }
+  if (kind === "mixed") {
+    return (
+      `Which one? ${joinLabels(labels)}. ` +
+      'Reply "1, <name>" with a bit more of the name, or "2, <name>" to pass or say no.'
+    );
+  }
   return (
     `Which one? ${joinLabels(labels)}. ` +
     'Reply "1, <name>" with a bit more of the name and it is yours.'
@@ -249,11 +286,26 @@ export function ambiguousClaimText(labels: readonly string[]): string {
 }
 
 /**
- * Texted back when a BARE "1" arrives while several leads are pending. Same
- * reasoning as above: with more than one live offer, a lone digit does not
- * say which lead, and the old behavior silently picked one.
+ * Texted back when a BARE digit arrives while several leads are pending.
+ * Same reasoning as above: with more than one live offer, a lone digit does
+ * not say which lead, and the old behavior silently picked one.
  */
-export function bareDigitAmbiguityText(labels: readonly string[]): string {
+export function bareDigitAmbiguityText(
+  labels: readonly string[],
+  kind: OfferReplyKind = "claim"
+): string {
+  if (kind === "spoke_check") {
+    return (
+      `You have ${labels.length} leads waiting on a spoke check: ${joinLabels(labels)}. ` +
+      'Reply "1, <name>" for yes, "2, <name>" for no.'
+    );
+  }
+  if (kind === "mixed") {
+    return (
+      `You have ${labels.length} leads waiting: ${joinLabels(labels)}. ` +
+      'Reply "1, <name>" to say which one you mean, "2, <name>" to pass or say no.'
+    );
+  }
   return (
     `You have ${labels.length} unclaimed leads: ${joinLabels(labels)}. ` +
     'Reply "1, <name>" to say which one you are taking.'
@@ -261,11 +313,13 @@ export function bareDigitAmbiguityText(labels: readonly string[]): string {
 }
 
 /**
- * Confirmation after a claim that involved more than one candidate. Sent only
- * in that case: a teammate with a single offer already knows what they took,
- * and acking every claim fleet-wide would be a new text per lead per tenant.
+ * Confirmation after a reply that involved more than one candidate. Sent
+ * only in that case: a teammate with a single offer already knows what they
+ * took, and acking every claim fleet-wide would be a new text per lead per
+ * tenant. A spoke yes confirms the conversation, not ownership.
  */
-export function claimAckText(label: string): string {
+export function claimAckText(label: string, kind: OfferReplyKind = "claim"): string {
+  if (kind === "spoke_check") return `Got it, you spoke with ${label}.`;
   return `Got it, ${label} is yours.`;
 }
 
@@ -281,11 +335,14 @@ export function claimAckText(label: string): string {
 export function unmatchedClaimText(
   query: string,
   labels: readonly string[],
-  claimedElsewhere?: { label: string; claimedName: string }
+  claimedElsewhere?: { label: string; claimedName: string },
+  kind: OfferReplyKind = "claim"
 ): string {
   const taken = claimedElsewhere
     ? `${claimedElsewhere.label} was already claimed by ${claimedElsewhere.claimedName || "another teammate"}. `
-    : `I could not find "${query}" in your unclaimed leads. `;
+    : kind === "claim"
+      ? `I could not find "${query}" in your unclaimed leads. `
+      : `I could not find "${query}" in your waiting leads. `;
   if (labels.length === 0) {
     return `${taken}You have nothing else waiting right now.`;
   }
@@ -293,7 +350,27 @@ export function unmatchedClaimText(
   // With one lead left there is no "which one" to answer, so name it in the
   // instruction and make the reply a copy-paste.
   if (labels.length === 1) {
+    if (kind === "spoke_check") {
+      const short = leadShortLabel(labels[0]);
+      return `${taken}${still} ${labels[0]}. Reply "1, ${short}" for yes, "2, ${short}" for no.`;
+    }
+    if (kind === "mixed") {
+      const short = leadShortLabel(labels[0]);
+      return `${taken}${still} ${labels[0]}. Reply "1, ${short}" to answer for that lead.`;
+    }
     return `${taken}${still} ${labels[0]}. Reply "1, ${leadShortLabel(labels[0])}" to take it.`;
+  }
+  if (kind === "spoke_check") {
+    return (
+      `${taken}${still} ${labels.length} leads waiting on a spoke check: ` +
+      `${joinLabels(labels)}. Reply "1, <name>" for yes, "2, <name>" for no.`
+    );
+  }
+  if (kind === "mixed") {
+    return (
+      `${taken}${still} ${labels.length} leads waiting: ${joinLabels(labels)}. ` +
+      `Reply "1, <name>" to say which one you mean, "2, <name>" to pass or say no.`
+    );
   }
   return (
     `${taken}${still} ${labels.length} unclaimed leads: ${joinLabels(labels)}. ` +

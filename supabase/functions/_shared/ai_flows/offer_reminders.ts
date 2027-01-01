@@ -75,8 +75,8 @@ export type ReminderTextArgs = {
   /**
    * What the reminder is asking. "claim" (the default) is the unclaimed-lead
    * nudge. "spoke_check" repeats the spoke question instead and never
-   * invites a claim: a claim only means ownership, and inviting the named
-   * claim form here is what got read as a spoke confirmation (Dec 25 2026).
+   * invites a claim: a claim only means ownership, and inviting a claim
+   * reply to a spoke question is what caused Dec 25 2026.
    * The claimHint is ignored for a spoke check.
    */
   kind?: "claim" | "spoke_check";
@@ -100,9 +100,9 @@ export function reminderText(args: ReminderTextArgs): string {
   const header = leadHeader(args.leadLabel, args.leadPhone);
   const detailBlock = args.details?.trim() ? `${args.details.trim()}\n` : "";
   const handover = args.ownerLabel || "the owner";
-  // A spoke check asks its question again, bare digits only. Naming the
-  // lead in the reply ("1, <name>") is the claim form, and a claim only
-  // means ownership, never that they spoke.
+  // A spoke check asks its question again. A bare digit answers it with
+  // one lead pending; with several pending the webhook asks for the name
+  // in spoke wording ("1, <name>" for yes, "2, <name>" for no).
   const spokeCheck = args.kind === "spoke_check";
   const ask = spokeCheck
     ? "Did you speak with them yet? Reply 1 for yes, 2 for no."

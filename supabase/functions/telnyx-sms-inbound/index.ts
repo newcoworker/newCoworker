@@ -104,8 +104,10 @@ import {
   leadLabelFromVars,
   leadPhoneFromVars,
   matchOfferByLeadName,
+  offerReplyKind,
   unmatchedClaimText,
-  type OfferCandidate
+  type OfferCandidate,
+  type OfferReplyKind
 } from "../_shared/ai_flows/offer_identity.ts";
 import { ownerDirectAlreadyStoppedText } from "../_shared/ai_flows/owner_direct.ts";
 import {
@@ -794,7 +796,10 @@ async function findLiveOfferRunsFor(
         candidate: {
           runId: run.id,
           leadLabel: leadLabelFromVars(vars),
-          leadPhone: leadPhoneFromVars(vars)
+          leadPhone: leadPhoneFromVars(vars),
+          // What this parked step asks, stamped by the worker: a spoke
+          // check's ask-backs use spoke wording, never claim wording.
+          spokeCheck: parseRouting(run.context?.routing).spoke_check === true
         }
       });
     }
@@ -1236,6 +1241,14 @@ type LiveClaimArgs = {
    * single-offer claim, which needs no recap.
    */
   ackLeadLabel?: string;
+  /** What the acked reply meant: a spoke yes acks differently from a claim. */
+  ackKind?: OfferReplyKind;
+  /**
+   * Pass reason to stamp, when it differs from the comma'd text: a named
+   * pass ("2, Jane") carries the lead's name in the timeframe slot, and
+   * the name is not a reason.
+   */
+  passReason?: string;
   /**
    * Reversed "<name>, <digit>" replies: candidate ids the whole-word live
    * match identified. The pass path may only pass one of these runs, never
@@ -1283,8 +1296,8 @@ async function tryAgentClaimWithTimeframe(args: LiveClaimArgs): Promise<Response
   prevRouting.last_event = "claim";
   prevRouting.reply_from = from;
   prevRouting.claim_timeframe = timeframe;
-  // Named claim form ("1, <name>") vs a bare answer: on a spoke-check step
-  // the named form sets ownership only, never a spoke confirmation.
+  // Named reply ("1, <name>") vs a bare answer: the name only picks which
+  // lead, it never changes what the reply means (see spoke_check.ts).
   if (args.resolvedOffer) prevRouting.claim_named = true;
   else delete prevRouting.claim_named;
   // Broadcast: stamp the claimer into routing.offered/offered_name so the
@@ -1374,7 +1387,7 @@ async function tryAgentClaimWithTimeframe(args: LiveClaimArgs): Promise<Response
       args.ackTo ||
       args.smsFromE164;
     if (args.telnyxApiKey && ackProfile && from) {
-      const text = claimAckText(args.ackLeadLabel);
+      const text = claimAckText(args.ackLeadLabel, args.ackKind);
       const send = await sendQuotaReservedSms(supabase, businessId, {
         apiKey: args.telnyxApiKey,
         messagingProfileId: ackProfile,
@@ -1423,11 +1436,13 @@ async function tryAgentPassWithReason(args: LiveClaimArgs): Promise<Response | n
 
   // A reversed reply named its lead: pass only a run the whole-word match
   // identified (newest among those), never a different newest live offer.
-  const found = args.matchedRunIds
-    ? (await findLiveOfferRunsFor(supabase, businessId, from)).find((o) =>
-        args.matchedRunIds?.includes(o.run.id)
-      ) ?? null
-    : await findLiveOfferRunFor(supabase, businessId, from);
+  const found =
+    args.resolvedOffer ??
+    (args.matchedRunIds
+      ? (await findLiveOfferRunsFor(supabase, businessId, from)).find((o) =>
+          args.matchedRunIds?.includes(o.run.id)
+        ) ?? null
+      : await findLiveOfferRunFor(supabase, businessId, from));
   if (!found) return null;
   const offer = found.run;
 
@@ -1443,7 +1458,7 @@ async function tryAgentPassWithReason(args: LiveClaimArgs): Promise<Response | n
   }
   prevRouting.last_event = "reject";
   prevRouting.reply_from = from;
-  prevRouting.pass_reason = timeframe;
+  prevRouting.pass_reason = args.passReason ?? timeframe;
   // Broadcast run (offered_all present, regardless of which lookup shape
   // matched): retire just this passer; the offer stays live for the rest
   // (the worker re-parks with the remaining shared deadline, or falls back
@@ -5008,12 +5023,20 @@ serve(async (req: Request) => {
         // is stamped and the newest offer is claimed.
         let resolvedOffer: { run: LiveOfferRun; broadcast: boolean } | undefined;
         let ackLeadLabel: string | undefined;
+        let ackKind: OfferReplyKind | undefined;
         let effectiveTimeframe = claimTf.timeframe;
+        // A named pass ("2, Jane") resolves to exactly that lead, the same
+        // lead picker as a named claim: on a spoke check it is a no for
+        // Jane only, never a pass on whichever run was touched most
+        // recently with "Jane" stamped as the reason.
+        let resolvedPassOffer: { run: LiveOfferRun; broadcast: boolean } | undefined;
+        let effectivePassReason = claimTf.timeframe;
         // Set when the sender NAMED a lead none of their claimable ones answer
         // to, and the text is not an ETA either. Nothing may be claimed on
         // that: see the ask-back below the late-claim attempt.
         let namedNoMatch = false;
         let namedNoMatchLabels: string[] = [];
+        let namedNoMatchKind: OfferReplyKind = "claim";
         if (claimTf.digit === "1") {
           const liveOffers = await findLiveOfferRunsFor(supabase, businessId, from);
           // Alerts join the name match too. The ask-back that produced this
@@ -5069,7 +5092,7 @@ serve(async (req: Request) => {
                 telnyxApiKey,
                 messagingProfileId,
                 smsFromE164,
-                text: ambiguousClaimText(match.labels)
+                text: ambiguousClaimText(match.labels, offerReplyKind(combined))
               });
             }
             if (match.kind === "one" && match.runId.startsWith(ALERT_CANDIDATE_PREFIX)) {
@@ -5124,6 +5147,7 @@ serve(async (req: Request) => {
             ) {
               namedNoMatch = true;
               namedNoMatchLabels = askBackLabels(combined);
+              namedNoMatchKind = offerReplyKind(combined);
             }
             if (match.kind === "one") {
               const picked = liveOffers.find((o) => o.run.id === match.runId);
@@ -5136,13 +5160,50 @@ serve(async (req: Request) => {
                 // Confirm only when there was something to disambiguate. With
                 // a single live offer the sender already knows what they took,
                 // and acking every named claim would add a text per lead.
-                if (combined.length > 1) ackLeadLabel = match.label;
+                if (combined.length > 1) {
+                  ackLeadLabel = match.label;
+                  ackKind = picked.candidate.spokeCheck ? "spoke_check" : "claim";
+                }
               }
             }
           } else if (nameFirstMatchedRunIds !== null) {
             // The reversed reply matched a candidate that is already gone;
             // same named no-match as above, with nothing left to list.
             namedNoMatch = true;
+          }
+        }
+        if (claimTf.digit === "2") {
+          // Does the comma'd text name one of this teammate's live offers?
+          // "2, Jane" is a no (spoke check) or a pass (claim offer) for
+          // Jane only. No match leaves everything exactly as it was: the
+          // text is a pass reason ("2, out of town") on the newest offer.
+          // Alerts and bookings have nothing to pass, so only offers join.
+          const liveOffers = await findLiveOfferRunsFor(supabase, businessId, from);
+          const candidates = collapseOfferCandidates(liveOffers.map((o) => o.candidate));
+          const match = nameFirstMatchedRunIds
+            ? resolvedNameFirstMatch(candidates, nameFirstMatchedRunIds)
+            : matchOfferByLeadName(candidates, claimTf.timeframe);
+          if (match.kind === "ambiguous") {
+            return await consumeAmbiguousOfferReply({
+              supabase,
+              businessId,
+              from,
+              ackTo: to,
+              eventId,
+              envelope,
+              telnyxApiKey,
+              messagingProfileId,
+              smsFromE164,
+              text: ambiguousClaimText(match.labels, offerReplyKind(candidates))
+            });
+          }
+          if (match.kind === "one") {
+            const picked = liveOffers.find((o) => o.run.id === match.runId);
+            if (picked) {
+              resolvedPassOffer = { run: picked.run, broadcast: picked.broadcast };
+              // The text was a name, not a reason.
+              effectivePassReason = "";
+            }
           }
         }
         // Skipped entirely on an unmatched name: tryAgentClaimWithTimeframe
@@ -5163,7 +5224,8 @@ serve(async (req: Request) => {
               digit: claimTf.digit,
               timeframe: effectiveTimeframe,
               ...(resolvedOffer ? { resolvedOffer } : {}),
-              ...(ackLeadLabel ? { ackLeadLabel } : {})
+              ...(ackLeadLabel ? { ackLeadLabel } : {}),
+              ...(ackKind ? { ackKind } : {})
             });
         if (liveHandled) return liveHandled;
 
@@ -5179,6 +5241,8 @@ serve(async (req: Request) => {
           smsFromE164,
           digit: claimTf.digit,
           timeframe: claimTf.timeframe,
+          passReason: effectivePassReason,
+          ...(resolvedPassOffer ? { resolvedOffer: resolvedPassOffer } : {}),
           matchedRunIds: nameFirstMatchedRunIds
         });
         if (passHandled) return passHandled;
@@ -5233,7 +5297,7 @@ serve(async (req: Request) => {
             telnyxApiKey,
             messagingProfileId,
             smsFromE164,
-            text: unmatchedClaimText(claimTf.timeframe, namedNoMatchLabels),
+            text: unmatchedClaimText(claimTf.timeframe, namedNoMatchLabels, undefined, namedNoMatchKind),
             decision: OFFER_REPLY_DECISION.claim_name_unmatched,
             keySuffix: "offer-reply-unmatched"
           });
@@ -5371,9 +5435,12 @@ serve(async (req: Request) => {
         // A lone "1" while several leads are pending does not say WHICH lead.
         // It used to take whichever run was touched most recently, which is
         // not even reliably the newest offer, and nothing was texted back, so
-        // the wrong lead could be claimed silently. Ask instead. A pass is
-        // exempt: "2" retires the sender from an offer rather than assigning
-        // anyone, so picking the newest cannot mis-assign a lead.
+        // the wrong lead could be claimed silently. Ask instead, in the
+        // wording of what is pending: spoke checks ask "1, <name>" for yes,
+        // "2, <name>" for no, never claim wording. A pass on claim offers
+        // stays exempt below: "2" retires the sender from an offer rather
+        // than assigning anyone, so picking the newest cannot mis-assign a
+        // lead. A spoke-check "2" is a lead-specific no, so it asks too.
         //
         // Offers and alerts are counted TOGETHER, because from the phone they
         // are indistinguishable: two texts, both about a lead, both answered
@@ -5416,6 +5483,7 @@ serve(async (req: Request) => {
             approvalPromptAtMs: approvalPromptMs
           });
           if (uniqueLeads.length > 1 && !surfacesYield) {
+            const replyKind = offerReplyKind(uniqueLeads);
             return await consumeAmbiguousOfferReply({
               supabase,
               businessId,
@@ -5426,7 +5494,7 @@ serve(async (req: Request) => {
               telnyxApiKey,
               messagingProfileId,
               smsFromE164,
-              text: bareDigitAmbiguityText(askBackLabels(uniqueLeads))
+              text: bareDigitAmbiguityText(askBackLabels(uniqueLeads), replyKind)
             });
           }
           const onlyLead = uniqueLeads[0];
@@ -5470,6 +5538,32 @@ serve(async (req: Request) => {
                 candidate: picked
               });
             }
+          }
+        }
+        // A bare "2" with several pending leads where at least one is a
+        // spoke check does not say WHICH lead the no is for, and a spoke
+        // no escalates that specific lead. Ask in spoke (or mixed)
+        // wording instead of passing the newest. All-claim pending keeps
+        // the pass exemption documented above.
+        let barePassAmbiguity = false;
+        if (barePass && offer) {
+          const liveOffers = await findLiveOfferRunsFor(supabase, businessId, from);
+          const uniqueLeads = collapseOfferCandidates(liveOffers.map((o) => o.candidate));
+          const replyKind = offerReplyKind(uniqueLeads);
+          barePassAmbiguity = uniqueLeads.length > 1 && replyKind !== "claim";
+          if (barePassAmbiguity) {
+            return await consumeAmbiguousOfferReply({
+              supabase,
+              businessId,
+              from,
+              ackTo: to,
+              eventId,
+              envelope,
+              telnyxApiKey,
+              messagingProfileId,
+              smsFromE164,
+              text: bareDigitAmbiguityText(askBackLabels(uniqueLeads), replyKind)
+            });
           }
         }
         // A live countdown yields only when its offer text is present and
@@ -5538,7 +5632,7 @@ serve(async (req: Request) => {
           prevRouting.last_event = claimed ? "claim" : "reject";
           prevRouting.reply_from = from;
           // A bare digit answers the question asked (on a spoke check, a
-          // bare "1" confirms spoke); it is never a named claim.
+          // bare "1" confirms spoke); it never named a lead.
           delete prevRouting.claim_named;
           if (isBroadcast && claimed) {
             // Stamp the claimer into offered/offered_name so the worker's

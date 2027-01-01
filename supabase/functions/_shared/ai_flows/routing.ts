@@ -174,16 +174,26 @@ export type OfferRouting = {
    */
   claim_timeframe?: string;
   /**
-   * The claim reply NAMED the lead ("1, <name>"), the claim form, as
-   * opposed to a bare "1" answering the question the offer asked. Set:
-   * webhook, only when it resolved a typed lead name (live or late claim);
-   * cleared by the webhook on a bare-digit claim and by the worker once
-   * the claim finalizes. Read by the worker on a spoke-check step, where a
-   * named claim sets ownership only and must never count as confirming
-   * they spoke (see spoke_check.ts). Absent means the reply was not a
-   * named claim.
+   * The claim reply NAMED the lead ("1, <name>") to pick which one, as
+   * opposed to a bare "1". Set: webhook, only when it resolved a typed
+   * lead name (live or late claim); cleared by the webhook on a bare-digit
+   * claim and by the worker once the claim finalizes. The name never
+   * changes what the reply means (see spoke_check.ts): on a spoke check
+   * "1, <name>" is the same spoke yes as a bare "1", on a claim offer the
+   * same ownership claim. Absent means the reply was not a named claim.
    */
   claim_named?: boolean;
+  /**
+   * The parked step asks "did you speak" (a spoke check), not "claim this
+   * lead". Set: worker, from the step templates every time route_to_team
+   * runs, so it is persisted with the park; cleared by the worker when the
+   * claim or unclaim finalizes. Read by the webhook, which has no flow
+   * definition, to word the ambiguity prompt in spoke wording and to know
+   * a bare "2" needs a name when several spoke checks are pending.
+   * Absent or false means a claim offer (including runs parked before
+   * this stamp existed).
+   */
+  spoke_check?: boolean;
   /**
    * Reason the passer stated ("2, out of town" → "out of town"). Set: webhook
    * on a comma'd pass. Cleared: worker after folding it into pass_reasons
@@ -385,6 +395,7 @@ export function parseRouting(raw: unknown): OfferRouting {
   }
   if ("late_claim" in out && typeof out.late_claim !== "boolean") delete out.late_claim;
   if ("claim_named" in out && typeof out.claim_named !== "boolean") delete out.claim_named;
+  if ("spoke_check" in out && typeof out.spoke_check !== "boolean") delete out.spoke_check;
   if ("late_claimed" in out && typeof out.late_claimed !== "boolean") delete out.late_claimed;
   if ("auto_assigned" in out && typeof out.auto_assigned !== "boolean") {
     delete out.auto_assigned;
