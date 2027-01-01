@@ -755,6 +755,15 @@ export type GeminiBridgeOptions = {
    */
   callerIdentity?: CallerIdentity;
   /**
+   * Person names this session actually knows (owner, active roster,
+   * transfer targets, caller), for the invented-out guard: only a known
+   * person presented as helping, or an explicit connect to someone
+   * else, counts as a reroute that silences a pronoun or generic
+   * connect. Capitalized words alone (weekdays, the business name) do
+   * not. See transfer-availability-guard.ts.
+   */
+  knownPersonNames?: string[];
+  /**
    * Optional diagnostics sink. When set, the bridge emits a structured
    * timeline of Gemini Live lifecycle events (session start, setup complete,
    * greeting sent, error, close, teardown) including the close code/reason and
@@ -1436,7 +1445,14 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
    * through. See transfer-availability-guard.ts.
    */
   const transferAvailabilityGuard: TransferAvailabilityGuard =
-    createTransferAvailabilityGuard();
+    createTransferAvailabilityGuard({
+      knownNames: [
+        ...(opts.knownPersonNames ?? []),
+        opts.transfer?.humanName,
+        opts.intake?.transferAgentName,
+        opts.callerIdentity?.name
+      ].filter((name): name is string => Boolean(name?.trim()))
+    });
   let falseOutCuesSent = 0;
   /** Starts calendar_find_slots or a successful book actually returned. */
   const verifiedAvailability: string[] = [];
@@ -1602,7 +1618,7 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
         session.sendRealtimeInput({
           text: falseOutSuppressedCue({
             transferEnabled: Boolean(opts.transfer && (!opts.intake || opts.intake.allowTransfer)),
-            transferAlreadyDone: transferAttemptCount > 0
+            transferInProgress: transferInFlight
           })
         });
       } catch (err) {

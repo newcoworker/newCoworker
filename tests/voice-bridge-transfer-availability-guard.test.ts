@@ -132,8 +132,7 @@ describe("detectFalseOutBeforeTransfer", () => {
   it("round 2: pronoun target after another person or team is a reroute", () => {
     for (const text of [
       "Amy is out today, Gabby can help, connecting you with her.",
-      "Amy is out today, someone from the team can help, connecting you with her.",
-      "Amy is out today, connecting you with the team, then with her.",
+      "Amy is out today, connecting you with the team, connecting you with her.",
       "She is out today, Gabby can help, connecting you with her."
     ]) {
       expect(detectFalseOutBeforeTransfer(text), text).toBeNull();
@@ -167,6 +166,160 @@ describe("detectFalseOutBeforeTransfer", () => {
     expect(
       detectFalseOutBeforeTransfer("They are not out, connecting you with them.")
     ).toBeNull();
+  });
+
+  it("round 3 item 1: generic connect respects a named reroute", () => {
+    expect(
+      detectFalseOutBeforeTransfer(
+        "Amy is out today, but Gabby can help. Connecting you now."
+      )
+    ).toBeNull();
+    expect(
+      detectFalseOutBeforeTransfer("Amy is out today. Connecting you now.")
+    ).not.toBeNull();
+    expect(
+      detectFalseOutBeforeTransfer(
+        "Amy is out today, but Gabby is here to help. Connecting you now.",
+        { knownNames: ["Amy Laidlaw", "Gabby"] }
+      )
+    ).toBeNull();
+  });
+
+  it("round 3 item 2: refusals, modals, offers and questions never fire", () => {
+    for (const text of [
+      "Amy is out today, so I can't connect you with Amy.",
+      "Amy is out today, so I cannot connect you with Amy.",
+      "Amy is out until Friday, would you like me to connect you with her?",
+      "Amy is out today, can I connect you with her instead?",
+      "Amy is out today, I could connect you with Amy if you want.",
+      "Amy is out today, I can connect you with Amy.",
+      "Amy is out today, I'm unable to connect you with Amy.",
+      "Amy is out today, shall I transfer you to Amy?",
+      "Amy is out today, would you like me to put you through to her?",
+      "Amy is out today, do you want me to get Amy on the line?",
+      "Amy is out today, I won't connect you now.",
+      "Amy is out today, connecting you with Amy is not possible."
+    ]) {
+      expect(detectFalseOutBeforeTransfer(text), text).toBeNull();
+    }
+    // Affirmative present or immediate connects still fire.
+    for (const text of [
+      "Amy is out today, I'm connecting you with Amy.",
+      "Amy is out today, let me connect you with Amy.",
+      "Amy is out today, I'll connect you with Amy.",
+      "Amy is out today, I will transfer you to Amy."
+    ]) {
+      expect(detectFalseOutBeforeTransfer(text), text).not.toBeNull();
+    }
+  });
+
+  it("round 3 item 3: capitalized non-names do not hide a pronoun transfer", () => {
+    for (const text of [
+      "Thanks for calling Acme Realty on Monday. Amy is out, connecting you with her.",
+      "Hi John, thanks for calling. Amy is out, connecting you with her.",
+      "Good Morning, Amy is out right now, connecting you with her."
+    ]) {
+      expect(detectFalseOutBeforeTransfer(text), text).not.toBeNull();
+    }
+    // A known other person named in the turn is a reroute; the caller
+    // being a known name does not by itself reroute a pronoun to them
+    // when they are only greeted, but a known teammate who is presented
+    // as helping does.
+    expect(
+      detectFalseOutBeforeTransfer(
+        "Amy is out today, Gabby is available, connecting you with her.",
+        { knownNames: ["Amy", "Gabby"] }
+      )
+    ).toBeNull();
+    expect(
+      detectFalseOutBeforeTransfer(
+        "Amy is out today, connecting you with Gabby, connecting you with her."
+      )
+    ).toBeNull();
+  });
+
+
+  it("round 3: non-reroute known names and helpers still fire", () => {
+    // Known names that are empty, the claim person, or never presented
+    // as helping do not reroute; neither does the claim person or a
+    // non-person presented as the helper.
+    expect(
+      detectFalseOutBeforeTransfer("Amy is out, connecting you with her.", {
+        knownNames: ["", "Amy", "Gabby"]
+      })
+    ).not.toBeNull();
+    expect(
+      detectFalseOutBeforeTransfer(
+        "Amy is out, Amy can help, connecting you with her."
+      )
+    ).not.toBeNull();
+    expect(
+      detectFalseOutBeforeTransfer(
+        "Amy is out, Someone can help, connecting you with her."
+      )
+    ).not.toBeNull();
+  });
+
+  it("round 3 item 4: a generic team offer does not suppress the Dec 21 shape", () => {
+    expect(
+      detectFalseOutBeforeTransfer(
+        "Amy is out right now, but I'm happy to help you or get someone from the team to connect. I'm connecting you with her."
+      )
+    ).not.toBeNull();
+    expect(
+      detectFalseOutBeforeTransfer(
+        "Amy is out today, someone from the team can help, connecting you with her."
+      )
+    ).not.toBeNull();
+    // An explicit connect to the team is still a reroute.
+    expect(
+      detectFalseOutBeforeTransfer(
+        "Amy is out today, connecting you with the team, connecting you with her."
+      )
+    ).toBeNull();
+  });
+
+  it("round 3 item 5: they're claims match", () => {
+    expect(
+      detectFalseOutBeforeTransfer("They're out, connecting you with them.")
+    ).not.toBeNull();
+    expect(
+      detectFalseOutBeforeTransfer("They're not available, connecting you with them.")
+    ).not.toBeNull();
+    expect(
+      detectFalseOutBeforeTransfer("They're not out, connecting you with them.")
+    ).toBeNull();
+    expect(
+      detectFalseOutBeforeTransfer("They're available, connecting you with them.")
+    ).toBeNull();
+  });
+
+  it("round 3 item 6: titled targets and claims compare by name", () => {
+    for (const text of [
+      "Amy is out, connecting you now with Dr. Amy.",
+      "Amy is out, connecting you with Mr Amy.",
+      "Amy is out, connecting you with Mrs. Amy.",
+      "Amy is out, connecting you with Ms Amy.",
+      "Amy is out, connecting you with Miss Amy.",
+      "Dr. Amy is out, connecting you with Amy.",
+      "Dr Amy is out, connecting you with Amy."
+    ]) {
+      expect(detectFalseOutBeforeTransfer(text), text).not.toBeNull();
+    }
+    expect(
+      detectFalseOutBeforeTransfer("Amy is out, connecting you with Dr. Gabby.")
+    ).toBeNull();
+  });
+
+  it("round 3: guard carries known names from construction", () => {
+    const guard = createTransferAvailabilityGuard({ knownNames: ["Amy", "Gabby"] });
+    expect(
+      guard.noteAssistantText("Amy is out, Gabby is available, connecting you with her.")
+    ).toBeNull();
+    const plain = createTransferAvailabilityGuard();
+    expect(
+      plain.noteAssistantText("Thanks for calling Acme Realty. Amy is out, connecting you with her.")
+    ).not.toBeNull();
   });
 });
 
@@ -229,18 +382,18 @@ describe("transfer availability prompt line", () => {
   it("round 2: cue orders transfer only when enabled and not already done", () => {
     const enabled = falseOutSuppressedCue({
       transferEnabled: true,
-      transferAlreadyDone: false
+      transferInProgress: false
     });
     expect(enabled).toContain("call transfer_to_owner");
     const alreadyDone = falseOutSuppressedCue({
       transferEnabled: true,
-      transferAlreadyDone: true
+      transferInProgress: true
     });
     expect(alreadyDone).not.toContain("call transfer_to_owner");
     expect(alreadyDone).toContain("connecting the caller with them now");
     const disabled = falseOutSuppressedCue({
       transferEnabled: false,
-      transferAlreadyDone: false
+      transferInProgress: false
     });
     expect(disabled).not.toContain("transfer_to_owner");
     expect(disabled).not.toContain("connecting the caller");
@@ -256,7 +409,7 @@ describe("bridge wiring", () => {
       join(__dirname, "..", "vps", "voice-bridge", "src", "gemini-telnyx-bridge.ts"),
       "utf8"
     );
-    expect(bridge).toContain("createTransferAvailabilityGuard()");
+    expect(bridge).toContain("createTransferAvailabilityGuard({");
     expect(bridge).toContain("transferAvailabilityGuard.noteAssistantText(");
     expect(bridge).toContain("transferAvailabilityGuard.endAssistantTurn()");
     const checkAt = bridge.indexOf("transferAvailabilityGuard.noteAssistantText(");
@@ -267,6 +420,14 @@ describe("bridge wiring", () => {
     expect(bridge).toContain("voice_bridge_false_out_suppressed");
     expect(bridge).toContain("translatorActive");
     expect(bridge).toContain("falseOutSuppressedCue({");
-    expect(bridge).toContain("transferAlreadyDone: transferAttemptCount > 0");
+    expect(bridge).toContain("transferInProgress: transferInFlight");
+    expect(bridge).not.toContain("transferAlreadyDone: transferAttemptCount > 0");
+    expect(bridge).toContain("knownNames");
+    const index = readFileSync(
+      join(__dirname, "..", "vps", "voice-bridge", "src", "index.ts"),
+      "utf8"
+    );
+    expect(index).toContain("knownPersonNames");
+    expect(index).toContain("ai_flow_team_members");
   });
 });

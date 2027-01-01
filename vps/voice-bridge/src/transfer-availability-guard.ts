@@ -26,9 +26,18 @@
  *   - A plain availability statement with no connecting line ("Amy is out
  *     today, she will call you back tomorrow") is untouched, so a real
  *     availability or time-off record can still be spoken.
- *   - A reroute ("Amy is out today, let me connect you with Gabby", or
- *     "get someone from the team to connect") is untouched: the claim and
- *     the connecting target are different people.
+ *   - A reroute ("Amy is out today, let me connect you with Gabby") is
+ *     untouched: the claim and the connecting target are different
+ *     people. A generic team offer alone ("get someone from the team to
+ *     connect") is not a named reroute, so the Dec 21 shape ending in
+ *     "connecting you with her" still fires; only an explicit connect
+ *     to the team or another named person reroutes a pronoun or a
+ *     generic "connecting you now".
+ *   - Refusals, modals, offers and questions ("I can't connect you
+ *     with Amy", "would you like me to connect you with her?") never
+ *     fire: only an affirmative present or immediate connect counts,
+ *     because clearing live audio on a real time-off statement is the
+ *     expensive error and a miss only leaves the prompt rule in charge.
  *   - Non-person availability ("that time is unavailable") never matches:
  *     the claim subject must be a name, a pronoun, or the owner.
  *
@@ -64,14 +73,16 @@ export const FALSE_OUT_SUPPRESSED_CUE =
 
 /**
  * Correction cue for the session state. Ordering transfer_to_owner is only
- * valid when this session actually has that tool and no transfer has been
- * attempted yet. If one is already under way, keep the connecting line and
- * do not order a duplicate. If transfer is not enabled, use a neutral help
- * line that claims neither availability nor a transfer.
+ * valid when this session actually has that tool and no transfer is in
+ * progress right now. A past attempt that already ended does not count:
+ * the gate decides whether a retry is permitted, so the cue orders the
+ * call again. If one is under way, keep the connecting line and do not
+ * order a duplicate. If transfer is not enabled, use a neutral help line
+ * that claims neither availability nor a transfer.
  */
 export function falseOutSuppressedCue(opts: {
   transferEnabled: boolean;
-  transferAlreadyDone: boolean;
+  transferInProgress: boolean;
 }): string {
   if (!opts.transferEnabled) {
     return (
@@ -80,7 +91,7 @@ export function falseOutSuppressedCue(opts: {
       "then continue helping them."
     );
   }
-  if (opts.transferAlreadyDone) {
+  if (opts.transferInProgress) {
     return (
       "[Coordinator, speak aloud] Do not say that person is out or unavailable: you have no " +
       "availability or time-off record saying so. Say only that you are connecting the caller " +
@@ -97,12 +108,13 @@ export function falseOutSuppressedCue(opts: {
 // it were capitalized, which it is not; "It is unavailable" is excluded
 // because "it" is not a subject here).
 const NAME = "[A-Z][a-z]+(?:\\s+[A-Z][a-z]+)?";
+const TITLE = "(?:Dr|Mr|Mrs|Ms|Miss)\\.?";
 const CLAIM_PREDICATE =
   `(out\\b(?!\\s+(?:there|front|back|side)\\b)|unavailable\\b|not available\\b|away\\b|` +
   `not in\\b|in\\b|here\\b|not here\\b|available\\b|off today\\b|on vacation\\b|on leave\\b)`;
 const CLAIM_RE = new RegExp(
-  `\\b(?:([Ss]he|[Hh]e|[Tt]he owner|${NAME})(?:'s|\\s+is|\\s+isn't|\\s+is not)|` +
-    `([Tt]hey)(?:\\s+are|\\s+aren't|\\s+are not))\\s+${CLAIM_PREDICATE}`,
+  `\\b(?:([Ss]he|[Hh]e|[Tt]he owner|(?:${TITLE}\\s+)?${NAME})(?:'s|\\s+is|\\s+isn't|\\s+is not)|` +
+    `([Tt]hey)(?:'re|\\s+are|\\s+aren't|\\s+are not))\\s+${CLAIM_PREDICATE}`,
   "g"
 );
 
@@ -131,6 +143,15 @@ const NON_PERSON_SUBJECTS = new Set([
 
 type Claim = { subject: string; named: boolean };
 
+/** "Dr. Amy" and "Miss Amy" compare as Amy, never as the title. */
+function stripTitle(name: string): string {
+  return name.replace(/^(?:Dr|Mr|Mrs|Ms|Miss)\.?\s+/i, "");
+}
+
+function firstToken(name: string): string {
+  return stripTitle(name.trim()).split(/\s+/)[0]!.toLowerCase();
+}
+
 function claimsIn(text: string): Claim[] {
   const claims: Claim[] = [];
   for (const match of text.matchAll(CLAIM_RE)) {
@@ -143,19 +164,21 @@ function claimsIn(text: string): Claim[] {
     // "available" depending on which copula branch matched). The absence
     // predicates are claims only unnegated: "Amy is not out" and "she
     // isn't away" say the person is here.
-    const negated = /isn't|is not|aren't|are not/.test(whole);
+    const negated = /(?:n't|\bnot\b)/.test(whole);
     if (predicate === "in" || predicate === "here" || predicate === "available") {
       if (!negated) continue;
     } else if (!predicate.startsWith("not ") && negated) {
       continue;
     }
-    const first = subject.split(/\s+/)[0]!.toLowerCase();
+    const bareSubject = stripTitle(subject);
+    const first = bareSubject.split(/\s+/)[0]!.toLowerCase();
     if (NON_PERSON_SUBJECTS.has(first)) continue;
     // A conditional ("if Amy is out, ...") is not an assertion.
     const before = text.slice(Math.max(0, match.index - 12), match.index);
     if (/\b(?:if|whether)\s+$/i.test(before)) continue;
-    const named = /^[A-Z]/.test(subject) && !/^(?:She|He|They|The owner)$/.test(subject);
-    claims.push({ subject, named });
+    const named =
+      /^[A-Z]/.test(bareSubject) && !/^(?:She|He|They|The owner)$/.test(bareSubject);
+    claims.push({ subject: bareSubject, named });
   }
   return claims;
 }
@@ -169,7 +192,7 @@ type Connect = { kind: "named" | "pronoun" | "generic" | "reroute"; target: stri
 // Keywords carry explicit case variants instead, keeping names capitalized.
 const TARGET =
   `([Tt]he owner|[Hh]er|[Hh]im|[Tt]hem|[Ss]omeone(?:\\s+else)?|[Ss]omebody|` +
-  `[Tt]he team|[Aa]nother\\s+\\w+|[Tt]he right person|${NAME})`;
+  `[Tt]he team|[Aa]nother\\s+\\w+|[Tt]he right person|(?:${TITLE}\\s+)?${NAME})`;
 const CONNECT_RES: RegExp[] = [
   new RegExp(`\\b[Cc]onnect(?:ing)? you now (?:with|to) ${TARGET}`, "g"),
   new RegExp(`\\b[Cc]onnect(?:ing)? you (?:with|to) ${TARGET}`, "g"),
@@ -181,10 +204,47 @@ const CONNECT_RES: RegExp[] = [
   /\b[Cc]onnect(?:ing)? you now\b(?!\s+(?:with|to)\b)/g
 ];
 
+/**
+ * Only an affirmative present or immediate connect counts. A refusal,
+ * modal, offer or question governing the connect verb ("I can't connect
+ * you with Amy", "would you like me to connect you with her?", "I could
+ * connect you with Amy") is a real availability statement, and clearing
+ * its audio would mute the truth and cue a transfer to someone who may
+ * really be out. The governing words sit in the same sentence, either as
+ * an offer phrase anywhere before the verb or as the modal or negation
+ * immediately before it; an earlier "I can help" clause does not govern
+ * a later "connecting you with her".
+ */
+const OFFER_BEFORE_CONNECT =
+  /\b(?:would you (?:like|want|prefer)|do you want|want me to|like me to|can i|could i|shall i|should i|may i|if you (?:like|want|would)|not possible to)\b/i;
+const MODAL_OR_NEGATION_BEFORE_CONNECT =
+  /\b(?:can't|cannot|can not|couldn't|won't|will not|wouldn't|don't|do not|unable|not able|never|can|could|may|might|would|should)(?:\s+(?:to|really|just|now))?\s*$/i;
+
+function isAffirmativeConnect(text: string, match: RegExpMatchArray): boolean {
+  const before = text.slice(0, match.index!);
+  const sentenceStart = Math.max(
+    before.lastIndexOf("."),
+    before.lastIndexOf("!"),
+    before.lastIndexOf("?"),
+    before.lastIndexOf(";")
+  );
+  const governing = before.slice(sentenceStart + 1);
+  if (OFFER_BEFORE_CONNECT.test(governing)) return false;
+  if (MODAL_OR_NEGATION_BEFORE_CONNECT.test(governing)) return false;
+  const after = text.slice(match.index! + match[0].length);
+  // "Connecting you with Amy is not possible" and a bare question form
+  // ("connecting you with her?") are not commitments either.
+  if (/^\s*(?:\?|(?:isn't|is not|won't be|wouldn't be)\s+possible\b)/i.test(after)) {
+    return false;
+  }
+  return true;
+}
+
 function connectsIn(text: string): Connect[] {
   const connects: Connect[] = [];
   for (const re of CONNECT_RES) {
     for (const match of text.matchAll(re)) {
+      if (!isAffirmativeConnect(text, match)) continue;
       // Connecting to a voicemail box is not connecting to the person:
       // "Amy is out, connecting you with her voicemail" is consistent.
       const after = text.slice(match.index + match[0].length, match.index + match[0].length + 16);
@@ -213,47 +273,58 @@ function connectsIn(text: string): Connect[] {
   return connects;
 }
 
-const NAME_RE = new RegExp(`\\b${NAME}\\b`, "g");
-const NON_NAME_WORDS = new Set([
-  ...NON_PERSON_SUBJECTS,
-  "connecting",
-  "connect",
-  "transferring",
-  "transfer",
-  "putting",
-  "get",
-  "let",
-  "one",
-  "moment",
-  "thanks",
-  "thank",
-  "sure",
-  "absolutely",
-  "happy",
-  "right",
-  "she",
-  "he",
-  "they",
-  "her",
-  "him",
-  "them",
-  "the"
-]);
+// A capitalized name presented as the helper is a reroute even when the
+// bridge does not know that name: "Gabby can help" names who the pronoun
+// or generic connect means. Any other capitalized word (a weekday, the
+// business name, a greeted caller) proves nothing and no longer counts.
+const HELPER_PRESENTATION_RE = new RegExp(
+  `\\b(${NAME})\\s+(?:can help|can connect|will help|is available|is here)\\b`,
+  "g"
+);
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
 
 /**
- * Another person or the team was named in this turn, so a pronoun target
- * can be a real reroute to them ("Amy is out, Gabby can help, connecting
- * you with her"). Capitalized name-shaped words other than the claim
- * subject count, as do explicit team words. When in doubt this returns
- * true and the guard stays silent: a miss beats clearing live audio.
+ * Another person was named as the reroute in this turn, so a pronoun or
+ * generic connect can mean them ("Amy is out, Gabby can help, connecting
+ * you with her"). Evidence, in order: an explicit connect to someone
+ * else or a different named person; a person the bridge actually knows
+ * (owner, roster, transfer targets, caller) presented as helping; or a
+ * capitalized name presented as the helper. A generic team offer is not
+ * evidence: the Dec 21 filler offered someone from the team and still
+ * connected the caller to Amy, so "her" after a team offer still means
+ * the only named person. When in doubt this returns true and the guard
+ * stays silent: a miss beats clearing live audio.
  */
-function otherPersonOrTeamNamed(text: string, claimFirst: string): boolean {
-  if (/\b(?:team|teammate|someone else|somebody else|another\s+(?:agent|person|teammate|member))\b/i.test(text)) {
-    return true;
+function otherPersonNamed(
+  text: string,
+  claimFirst: string,
+  knownNames: readonly string[],
+  connects: Connect[]
+): boolean {
+  for (const connect of connects) {
+    if (connect.kind === "reroute") return true;
+    if (connect.kind === "named" && firstToken(connect.target) !== claimFirst) {
+      return true;
+    }
   }
-  for (const match of text.matchAll(NAME_RE)) {
-    const first = match[0].split(/\s+/)[0]!.toLowerCase();
-    if (first === claimFirst || NON_NAME_WORDS.has(first)) continue;
+  for (const known of knownNames) {
+    const bare = stripTitle(known.trim());
+    if (bare.length === 0) continue;
+    if (firstToken(bare) === claimFirst) continue;
+    for (const form of [bare, bare.split(/\s+/)[0]!]) {
+      const presented = new RegExp(
+        `\\b${escapeRegExp(form)}\\s+(?:can|will|is|said)\\b`,
+        "i"
+      );
+      if (presented.test(text)) return true;
+    }
+  }
+  for (const match of text.matchAll(HELPER_PRESENTATION_RE)) {
+    const first = firstToken(match[1]!);
+    if (first === claimFirst || NON_PERSON_SUBJECTS.has(first)) continue;
     return true;
   }
   return false;
@@ -264,28 +335,32 @@ function otherPersonOrTeamNamed(text: string, claimFirst: string): boolean {
  * module header for what is preserved and why.
  */
 export function detectFalseOutBeforeTransfer(
-  text: string
+  text: string,
+  opts?: { knownNames?: readonly string[] }
 ): { subject: string } | null {
   const claims = claimsIn(text);
   if (claims.length === 0) return null;
   const connects = connectsIn(text);
   for (const claim of claims) {
-    const claimFirst = claim.subject.split(/\s+/)[0]!.toLowerCase();
+    const claimFirst = firstToken(claim.subject);
     for (const connect of connects) {
       if (connect.kind === "reroute") continue;
-      if (connect.kind === "generic") return { subject: claim.subject };
-      if (connect.kind === "pronoun") {
-        // "Amy is out, connecting you with her" contradicts itself, but
-        // only when nobody else was named: with another person or the
-        // team in the turn, "her" can be a real reroute, so stay silent.
-        if (otherPersonOrTeamNamed(text, claimFirst)) continue;
+      if (connect.kind === "generic" || connect.kind === "pronoun") {
+        // "Amy is out, connecting you with her" and the generic
+        // "connecting you now" contradict themselves, but only when no
+        // other person was named as the reroute: with Gabby presented
+        // as helping, "her" and the generic line can mean Gabby, so
+        // stay silent. A generic team offer alone does not reroute.
+        if (otherPersonNamed(text, claimFirst, opts?.knownNames ?? [], connects)) {
+          continue;
+        }
         return { subject: claim.subject };
       }
       // Named target: only the same person contradicts. A pronoun or
       // owner claim ahead of a named target reads as a reroute ("she is
       // out, get Gabby on the line") and is preserved.
       if (!claim.named) continue;
-      const targetFirst = connect.target.split(/\s+/)[0]!.toLowerCase();
+      const targetFirst = firstToken(connect.target);
       if (targetFirst === claimFirst) return { subject: claim.subject };
     }
   }
@@ -307,7 +382,9 @@ export type TransferAvailabilityGuard = {
   endAssistantTurn: () => void;
 };
 
-export function createTransferAvailabilityGuard(): TransferAvailabilityGuard {
+export function createTransferAvailabilityGuard(guardOpts?: {
+  knownNames?: readonly string[];
+}): TransferAvailabilityGuard {
   let turnText = "";
   let firedThisTurn = false;
   return {
@@ -318,7 +395,9 @@ export function createTransferAvailabilityGuard(): TransferAvailabilityGuard {
       }
       turnText = (turnText + chunk).slice(-TRANSFER_AVAILABILITY_TURN_TAIL_CHARS);
       if (firedThisTurn) return null;
-      const hit = detectFalseOutBeforeTransfer(turnText);
+      const hit = detectFalseOutBeforeTransfer(turnText, {
+        knownNames: guardOpts?.knownNames ?? []
+      });
       if (!hit) return null;
       firedThisTurn = true;
       return { subject: hit.subject, turnText };
