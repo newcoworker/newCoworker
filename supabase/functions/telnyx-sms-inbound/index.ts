@@ -1843,6 +1843,8 @@ type LateClaimArgs = {
    * ask-again text, in pass or spoke wording, owns the reply.
    */
   liveNamedNoMatch?: boolean;
+  /** Wording kind for the live named no-match ask-again text. */
+  namedNoMatchKind?: OfferReplyKind;
 };
 
 /**
@@ -1877,7 +1879,12 @@ async function tryLateClaim(args: LateClaimArgs): Promise<Response | null> {
     digit,
     timeframe
   } = args;
-  const claimTimeframe = (timeframe ?? "").trim();
+  // An answer word ("1, yes") is not an ETA and names nobody: treat it
+  // like a bare "1" so it can never be stamped as the contact ETA on a
+  // late claim (Bugbot, PR #2599 round 5).
+  const claimTimeframe = isOfferAnswerText(timeframe ?? "")
+    ? ""
+    : (timeframe ?? "").trim();
 
   // Sender resolution mirrors the 1/2 ack path: per-tenant settings win, then
   // the DID the message arrived on, then the global from.
@@ -2042,7 +2049,22 @@ async function tryLateClaim(args: LateClaimArgs): Promise<Response | null> {
       telnyxApiKey,
       messagingProfileId,
       smsFromE164,
-      text: unmatchedClaimText(resolved.query, resolved.labels, resolved.claimedElsewhere),
+      // A named pass that found its lead already claimed answers in
+      // pass wording, still naming who took it.
+      text:
+        digit === "2"
+          ? unmatchedPassText(
+              resolved.query,
+              resolved.labels,
+              args.namedNoMatchKind ?? "mixed",
+              resolved.claimedElsewhere
+            )
+          : unmatchedClaimText(
+              resolved.query,
+              resolved.labels,
+              resolved.claimedElsewhere,
+              args.namedNoMatchKind ?? "claim"
+            ),
       decision: OFFER_REPLY_DECISION.claim_name_unmatched,
       keySuffix: "offer-reply-unmatched"
     });
@@ -2338,7 +2360,7 @@ type ExpiredClaimHandlerArgs = {
 async function tryExpiredClaim(args: ExpiredClaimHandlerArgs): Promise<Response | null> {
   if (args.digit !== "1") return null;
   const typed = args.timeframe.trim();
-  if (!typed || looksLikeTimeframe(typed)) return null;
+  if (!typed || looksLikeTimeframe(typed) || isOfferAnswerText(typed)) return null;
   const nowMs = Date.now();
   const loaded = await loadRecentRoutedRuns(args.supabase, args.businessId, nowMs);
   const resolved = matchExpiredClaimReply({
@@ -5302,9 +5324,11 @@ serve(async (req: Request) => {
           messagingProfileId,
           smsFromE164,
           digit: claimTf.digit,
-          timeframe: claimTf.timeframe,
+          // Answer words go in as a bare digit, never as an ETA.
+          timeframe: isOfferAnswerText(claimTf.timeframe) ? "" : claimTf.timeframe,
           matchedRunIds: nameFirstMatchedRunIds,
-          liveNamedNoMatch: namedNoMatch
+          liveNamedNoMatch: namedNoMatch,
+          namedNoMatchKind: namedNoMatch ? namedNoMatchKind : undefined
         });
         if (lateHandled) return lateHandled;
 
@@ -5323,7 +5347,7 @@ serve(async (req: Request) => {
           messagingProfileId,
           smsFromE164,
           digit: claimTf.digit,
-          timeframe: claimTf.timeframe,
+          timeframe: isOfferAnswerText(claimTf.timeframe) ? "" : claimTf.timeframe,
           matchedRunIds: nameFirstMatchedRunIds
         });
         if (expiredHandled) return expiredHandled;

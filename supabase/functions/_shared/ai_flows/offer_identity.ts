@@ -241,7 +241,9 @@ const OFFER_ANSWER_TEXTS = new Set([
   "no", "nope", "nah", "not yet", "not", "yet", "have not", "havent",
   "have not yet", "did not", "didnt", "no answer", "no response",
   "pass", "passing", "spoke", "spoken", "talked", "i spoke", "we spoke",
-  "claim", "claimed", "take it", "mine"
+  "claim", "claimed", "take it", "mine",
+  "yes please", "yes thank you", "no thanks", "no thank you",
+  "ok thanks", "okay thanks", "sure thing", "sounds good"
 ]);
 
 /** True when the comma'd text answers the question instead of naming a lead. */
@@ -318,8 +320,103 @@ function punctuatedNameWords(value: string): string[] {
  * a phone keyboard still count as the full first name. A prefix
  * fragment ("Mary", "Brien") equals neither form.
  */
+function squashNameWord(word: string): string {
+  return word.replace(/['.-]/g, "");
+}
+
 function strictNameWordEqual(a: string, b: string): boolean {
-  return a === b || a.replace(/['-]/g, "") === b.replace(/['-]/g, "");
+  return a === b || squashNameWord(a) === squashNameWord(b);
+}
+
+/**
+ * Strict first-name match across spacing and punctuation forms of a
+ * compound first name (Bugbot, PR #2599 round 5): "Mary Jane",
+ * "Mary-Jane" and "Maryjane" are the same first name in both
+ * directions, and so are "O Brien", "O'Brien" and "OBrien". A single
+ * typed word may join the label's first two words, two typed words may
+ * join into the label's first word or equal its first two words, and
+ * nothing else: a prefix fragment ("Mary", "Brien") and a surname
+ * alone ("Smith") still match nobody, and a longer typed name is a
+ * full-name claim judged by the exact and full-squash rungs, never a
+ * first-name prefix ("Jane Marie Smith" is not "Jane Marie Jones").
+ */
+function strictFirstNameWords(
+  queryWords: readonly string[],
+  labelWords: readonly string[]
+): boolean {
+  if (queryWords.length === 1) {
+    const q = squashNameWord(queryWords[0]);
+    if (q.length < 2) return false;
+    return (
+      q === squashNameWord(labelWords[0]) ||
+      (labelWords.length > 1 &&
+        q === squashNameWord(labelWords[0]) + squashNameWord(labelWords[1]))
+    );
+  }
+  if (queryWords.length === 2) {
+    const joined = squashNameWord(queryWords[0]) + squashNameWord(queryWords[1]);
+    return (
+      joined === squashNameWord(labelWords[0]) ||
+      (labelWords.length > 1 &&
+        squashNameWord(queryWords[0]) === squashNameWord(labelWords[0]) &&
+        squashNameWord(queryWords[1]) === squashNameWord(labelWords[1]))
+    );
+  }
+  return false;
+}
+
+/**
+ * Full name with spacing and punctuation folded away, so the spaced
+ * full form equals the punctuated one ("Mary Jane Smith" is
+ * "Mary-Jane Smith", "O Brien Smith" is "O'Brien Smith").
+ */
+function fullNameSquashEqual(
+  queryWords: readonly string[],
+  labelWords: readonly string[]
+): boolean {
+  return (
+    queryWords.map(squashNameWord).join("") === labelWords.map(squashNameWord).join("")
+  );
+}
+
+/**
+ * Strict name match for a pass or spoke answer: the full name in any
+ * spacing or punctuation form, or the full (compound) first name.
+ * Exported for the reversed "<name>, <digit>" resolver, which applies
+ * the same strictness as the digit-first matcher.
+ */
+export function isStrictNameMatch(query: string, label: string): boolean {
+  const queryWords = punctuatedNameWords(query);
+  const labelWords = punctuatedNameWords(label);
+  if (queryWords.length === 0 || labelWords.length === 0) return false;
+  return (
+    fullNameSquashEqual(queryWords, labelWords) ||
+    strictFirstNameWords(queryWords, labelWords)
+  );
+}
+
+/**
+ * Compound-name match anywhere in the label, for an ordinary claim in
+ * the reversed form: the typed name, spacing and punctuation folded,
+ * equals one label word or two adjacent label words. This is how a
+ * spaced surname ("O Brien, 1" for "Liam O'Brien") resolves the same
+ * way the punctuated surname ("O'Brien, 1") already did.
+ */
+export function isCompoundNameMatch(query: string, label: string): boolean {
+  const queryWords = punctuatedNameWords(query);
+  const labelWords = punctuatedNameWords(label);
+  const joined = queryWords.map(squashNameWord).join("");
+  if (joined.length < 2 || labelWords.length === 0) return false;
+  for (let i = 0; i < labelWords.length; i++) {
+    if (squashNameWord(labelWords[i]) === joined) return true;
+    if (
+      i + 1 < labelWords.length &&
+      squashNameWord(labelWords[i]) + squashNameWord(labelWords[i + 1]) === joined
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function matchNamedOfferReply(
@@ -349,12 +446,27 @@ export function matchNamedOfferReply(
   if (exact.length > 1) {
     return { kind: "ambiguous", labels: displayLabels(exact.map((x) => x.c)) };
   }
+  const strictHit = (x: (typeof scored)[number]): boolean =>
+    fullNameSquashEqual(queryWords, x.words) ||
+    strictFirstNameWords(queryWords, x.words);
+  const looseHit = (x: (typeof scored)[number]): boolean =>
+    strictHit(x) ||
+    x.n.includes(q) ||
+    x.n.split(" ").some((token) => token.startsWith(q));
+  // Mixed pending set (Bugbot, PR #2599 round 5): a surname or prefix
+  // that loosely fits a claim offer may be naming the spoke-check lead
+  // instead, where that same text is too loose to resolve. Claiming
+  // the claim offer on a guess is the wrong-lead failure, so when more
+  // than one pending lead could match loosely, ask which one was meant.
+  if (digit === "1" && offerReplyKind(scored.map((x) => x.c)) === "mixed") {
+    const loose = scored.filter(looseHit);
+    if (loose.length > 1) {
+      return { kind: "ambiguous", labels: displayLabels(loose.map((x) => x.c)) };
+    }
+  }
   const hits = scored.filter((x) => {
     const strict = digit === "2" || x.c.spokeCheck === true;
-    if (strict) {
-      return queryWords.length === 1 && strictNameWordEqual(x.words[0], queryWords[0]);
-    }
-    return x.n.includes(q) || x.n.split(" ").some((token) => token.startsWith(q));
+    return strict ? strictHit(x) : looseHit(x);
   });
   if (hits.length === 1) {
     return { kind: "one", runId: hits[0].c.runId, label: hits[0].c.leadLabel };
@@ -533,9 +645,12 @@ export function ambiguousPassText(
 export function unmatchedPassText(
   query: string,
   labels: readonly string[],
-  kind: OfferReplyKind = "claim"
+  kind: OfferReplyKind = "claim",
+  claimedElsewhere?: { label: string; claimedName: string }
 ): string {
-  const taken = `I could not find "${query}" in your waiting leads. `;
+  const taken = claimedElsewhere
+    ? `${claimedElsewhere.label} was already claimed by ${claimedElsewhere.claimedName || "another teammate"}. `
+    : `I could not find "${query}" in your waiting leads. `;
   if (labels.length === 0) {
     return `${taken}You have nothing else waiting right now.`;
   }

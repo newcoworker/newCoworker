@@ -11,7 +11,9 @@ import { bareApprovalDigit } from "./owner_approval_reply.ts";
 import {
   askBackLabels,
   collapseOfferCandidates,
+  isCompoundNameMatch,
   isOfferAnswerText,
+  isStrictNameMatch,
   matchNamedOfferReply,
   normalizeLeadName,
   type OfferCandidate,
@@ -178,7 +180,27 @@ export function resolveNameFirstOfferReply(
   const query = wholeNameWords(parsed.name);
   if (query.length === 0) return null;
   if (query.length === 1 && query[0].length === 1) return null;
-  const hits = collapseOfferCandidates(candidates).filter((c) => {
+  const collapsed = collapseOfferCandidates(candidates);
+  // Mixed pending set, single typed word (Bugbot, PR #2599 round 5):
+  // a surname that whole-word matches a claim offer may name the
+  // spoke-check lead instead, so ask which one was meant rather than
+  // claiming on the loose match, exactly as the digit-first matcher.
+  if (
+    parsed.digit === "1" &&
+    query.length === 1 &&
+    collapsed.some((c) => c.spokeCheck === true) &&
+    collapsed.some((c) => c.spokeCheck !== true)
+  ) {
+    const loose = collapsed.filter((c) => isCompoundNameMatch(parsed.name, c.leadLabel));
+    if (loose.length > 1) {
+      return {
+        digit: parsed.digit,
+        timeframe: parsed.name,
+        matchedRunIds: loose.map((c) => c.runId)
+      };
+    }
+  }
+  const hits = collapsed.filter((c) => {
     const label = wholeNameWords(c.leadLabel);
     if (label.length === 0) return false;
     if (query.length === 1) {
@@ -190,7 +212,30 @@ export function resolveNameFirstOfferReply(
     }
     return label.length === query.length && label.every((word, i) => word === query[i]);
   });
-  if (hits.length === 0) return null;
+  if (hits.length === 0) {
+    // Spacing and punctuation forms of a compound name (Bugbot, PR
+    // #2599 round 5): "Mary Jane, 2" is "Mary-Jane Smith", "O Brien, 2"
+    // is "O'Brien Smith", and "Mary-Jane, 1" on a spoke check is
+    // "Mary Jane Smith". This runs only when the as-typed whole-word
+    // match found nobody, so a typed form that exactly distinguishes
+    // two pending leads ("Mary-Jane" with both "Mary-Jane Smith" and
+    // "Mary Jane" pending) keeps resolving to the lead it spells. A
+    // pass or spoke answer still needs the strict first-name or
+    // full-name form; an ordinary claim may also name a compound
+    // surname ("O Brien, 1" for "Liam O'Brien").
+    const folded = collapsed.filter((c) => {
+      const strict = parsed.digit === "2" || c.spokeCheck === true;
+      return strict
+        ? isStrictNameMatch(parsed.name, c.leadLabel)
+        : isCompoundNameMatch(parsed.name, c.leadLabel);
+    });
+    if (folded.length === 0) return null;
+    return {
+      digit: parsed.digit,
+      timeframe: parsed.name,
+      matchedRunIds: folded.map((c) => c.runId)
+    };
+  }
   return {
     digit: parsed.digit,
     timeframe: parsed.name,
@@ -448,7 +493,31 @@ const PASS_REASON_WORDS = new Set([
   "asap",
   "time",
   "wrong",
-  "number"
+  "number",
+  "i",
+  "me",
+  "am",
+  "are",
+  "was",
+  "were",
+  "will",
+  "would",
+  "could",
+  "should",
+  "dont",
+  "doesnt",
+  "isnt",
+  "arent",
+  "havent",
+  "hasnt",
+  "lets",
+  "going",
+  "maybe",
+  "really",
+  "just",
+  "very",
+  "too",
+  "sounds"
 ]);
 
 /**
@@ -461,21 +530,40 @@ const PASS_REASON_WORDS = new Set([
  * 4): a blacklist of reason words treated every other short phrase as
  * a name, so "2, not interested", "2, not available", "2, tied up" and
  * "2, swamped" were swallowed as unmatched names and the pass was never
- * recorded. Now the text is a name only when it matches a pending lead
- * by full first name or full name (the strict pass rule), or when it is
- * a single capitalized word in the original text that is not a known
- * reason ("2, Zebra" asks again, "2, zebra" and "2, not interested"
- * pass the newest offer with that reason).
+ * recorded. The text is a name when it matches a pending lead by full
+ * first name or full name (the strict pass rule), or when it is
+ * capitalized name-shaped text in the original reply with no reason
+ * words: one word ("2, Zebra") or a full name ("2, Jane Smyth", a
+ * typo, middle name, or stale lead, Bugbot round 5). An unmatched
+ * full name must ask again in pass or spoke wording, never reject the
+ * newest offer with the name stored as the reason. Lowercase text and
+ * capitalized reasons ("2, Not Interested", "2, Out Of Town") still
+ * pass the newest offer with that reason.
  */
+const PASS_REASON_PHRASES = new Set([
+  "no way",
+  "sounds good",
+  "good luck",
+  "bad timing",
+  "hard pass",
+  "call me",
+  "text me",
+  "see you"
+]);
+
 export function isPlausibleNamedOfferReply(
   text: string,
   candidates: readonly OfferCandidate[] = []
 ): boolean {
   if (isOfferAnswerText(text) || looksLikeTimeframe(text)) return false;
+  if (PASS_REASON_PHRASES.has(normalizeLeadName(text))) return false;
   if (matchNamedOfferReply(candidates, text, "2").kind !== "none") return true;
-  const word = text.trim();
-  if (!/^\p{Lu}[\p{L}\p{M}'\u2019.-]*$/u.test(word)) return false;
-  const tokens = normalizeLeadName(word).split(" ").filter(Boolean);
+  const words = text.trim().replace(/[!?]+$/, "").split(/\s+/);
+  if (words.length > 4) return false;
+  if (!words.every((word) => /^\p{Lu}[\p{L}\p{M}'\u2019.-]*$/u.test(word))) {
+    return false;
+  }
+  const tokens = normalizeLeadName(text).split(" ").filter(Boolean);
   return (
     tokens.join("").length >= 2 && tokens.every((token) => !PASS_REASON_WORDS.has(token))
   );

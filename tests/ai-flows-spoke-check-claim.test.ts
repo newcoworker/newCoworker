@@ -6,7 +6,9 @@ import {
   ambiguousPassText,
   bareDigitAmbiguityText,
   claimAckText,
+  isCompoundNameMatch,
   isOfferAnswerText,
+  isStrictNameMatch,
   matchNamedOfferReply,
   matchOfferByLeadName,
   offerReplyKind,
@@ -454,10 +456,10 @@ describe("round 3 Bugbot: answer words, unmatched pass, pass wording", () => {
 
   it("a plausible name is told apart from a reason, answer, and timeframe", () => {
     expect(isPlausibleNamedOfferReply("Jane")).toBe(true);
-    // Round 4 inversion: multi-word text is a name only when it strictly
-    // matches a pending lead, never by elimination from a blacklist.
-    expect(isPlausibleNamedOfferReply("Jane Smith")).toBe(false);
-    expect(isPlausibleNamedOfferReply("Mary Jane Watson")).toBe(false);
+    // Round 5: a capitalized multi-word name is a name even when it
+    // matches no pending lead (see the round 5 describe below).
+    expect(isPlausibleNamedOfferReply("Jane Smith")).toBe(true);
+    expect(isPlausibleNamedOfferReply("Mary Jane Watson")).toBe(true);
     expect(isPlausibleNamedOfferReply("Zebra")).toBe(true);
     expect(isPlausibleNamedOfferReply("out of town")).toBe(false);
     expect(isPlausibleNamedOfferReply("busy")).toBe(false);
@@ -467,7 +469,7 @@ describe("round 3 Bugbot: answer words, unmatched pass, pass wording", () => {
     expect(isPlausibleNamedOfferReply("tonight")).toBe(false);
     expect(isPlausibleNamedOfferReply("")).toBe(false);
     expect(isPlausibleNamedOfferReply("one two three four")).toBe(false);
-    expect(isPlausibleNamedOfferReply("J Smith")).toBe(false);
+    expect(isPlausibleNamedOfferReply("J Smith")).toBe(true);
   });
 
   it("reversed pass and spoke replies also require the full first name", () => {
@@ -564,10 +566,11 @@ describe("round 4 Bugbot: pass reasons, punctuated names", () => {
     expect(isPlausibleNamedOfferReply("Zebra", pending)).toBe(true);
     expect(isPlausibleNamedOfferReply("Mary-Jane", pending)).toBe(true);
     expect(isPlausibleNamedOfferReply("O'Brien", pending)).toBe(true);
-    // Lowercase or multi-word unknown text reads as a pass reason.
+    // Lowercase unknown text reads as a pass reason; a capitalized
+    // multi-word name asks again (round 5).
     expect(isPlausibleNamedOfferReply("zebra", pending)).toBe(false);
-    expect(isPlausibleNamedOfferReply("Zebra Quinn", pending)).toBe(false);
-    expect(isPlausibleNamedOfferReply("Jane Smith", [])).toBe(false);
+    expect(isPlausibleNamedOfferReply("Zebra Quinn", pending)).toBe(true);
+    expect(isPlausibleNamedOfferReply("Jane Smith", [])).toBe(true);
   });
 
   it("punctuated first names strict-match on pass and spoke replies", () => {
@@ -610,5 +613,216 @@ describe("round 4 Bugbot: pass reasons, punctuated names", () => {
     );
     expect(inbound).toContain("isPlausibleNamedOfferReply(claimTf.timeframe, candidates)");
     expect(inbound).toContain("liveNamedNoMatch: namedNoMatch");
+  });
+});
+
+describe("round 5 Bugbot: unmatched full names, spaced names, mixed loose", () => {
+  const pending = [
+    { runId: "run-jane", leadLabel: "Jane Smith" },
+    { runId: "run-bob", leadLabel: "Bob Example" }
+  ];
+
+  it("1: an unmatched capitalized full name on a 2 asks again, never passes newest", () => {
+    for (const name of [
+      "Jane Smyth",
+      "Jane Marie Smith",
+      "Zebra Quinn",
+      "Mary Jane Watson",
+      "J Smith",
+      "Mary-Jane Watson",
+      "O'Brien Smith"
+    ]) {
+      expect(isPlausibleNamedOfferReply(name, pending), name).toBe(true);
+    }
+    // Capitalized pass reasons and lowercase text still pass with a reason.
+    for (const reason of [
+      "Not Interested",
+      "Not Available",
+      "Tied Up",
+      "Out Of Town",
+      "Family Emergency",
+      "Wrong Number",
+      "jane smyth",
+      "Jane smyth",
+      "Too Far"
+    ]) {
+      expect(isPlausibleNamedOfferReply(reason, pending), reason).toBe(false);
+    }
+    expect(isPlausibleNamedOfferReply("Jane Smith", [])).toBe(true);
+  });
+
+  it("2: spaced and punctuated compound first names strict-match both ways", () => {
+    const cases: Array<[string, string]> = [
+      ["Mary Jane", "Mary-Jane Smith"],
+      ["Mary-Jane", "Mary Jane Smith"],
+      ["Mary Jane Smith", "Mary-Jane Smith"],
+      ["Mary-Jane Smith", "Mary Jane Smith"],
+      ["Mary Jane", "Maryjane Smith"],
+      ["Maryjane", "Mary Jane Smith"],
+      ["O Brien", "O'Brien Smith"],
+      ["O'Brien", "O Brien Smith"],
+      ["OBrien", "O Brien Smith"],
+      ["O Brien", "OBrien Smith"],
+      ["O Brien Smith", "O'Brien Smith"],
+      ["O'Brien Smith", "O Brien Smith"]
+    ];
+    for (const [typed, label] of cases) {
+      const cand = [{ runId: "r", leadLabel: label }];
+      expect(matchNamedOfferReply(cand, typed, "2"), `${typed} vs ${label}`).toMatchObject({
+        kind: "one",
+        runId: "r"
+      });
+      const spoke = [{ runId: "r", leadLabel: label, spokeCheck: true }];
+      expect(matchNamedOfferReply(spoke, typed, "1"), `spoke ${typed}`).toMatchObject({
+        kind: "one",
+        runId: "r"
+      });
+    }
+    // Prefixes and surnames still never strict-match.
+    for (const [typed, label] of [
+      ["Mary", "Mary-Jane Smith"],
+      ["Jane", "Mary-Jane Smith"],
+      ["Brien", "O'Brien Smith"],
+      ["Brien", "O Brien Smith"],
+      ["Smith", "Mary-Jane Smith"],
+      ["Jane Marie Smith", "Jane Marie Jones"]
+    ] as Array<[string, string]>) {
+      expect(
+        matchNamedOfferReply([{ runId: "r", leadLabel: label }], typed, "2").kind,
+        `${typed} vs ${label}`
+      ).toBe("none");
+    }
+    // Reversed form too.
+    expect(
+      resolveNameFirstOfferReply({ digit: "2", name: "Mary Jane" }, [
+        { runId: "r", leadLabel: "Mary-Jane Smith" }
+      ])
+    ).toMatchObject({ matchedRunIds: ["r"] });
+    expect(
+      resolveNameFirstOfferReply({ digit: "2", name: "O Brien" }, [
+        { runId: "r", leadLabel: "O'Brien Smith" }
+      ])
+    ).toMatchObject({ matchedRunIds: ["r"] });
+    expect(
+      resolveNameFirstOfferReply({ digit: "1", name: "Mary-Jane" }, [
+        { runId: "r", leadLabel: "Mary Jane Smith", spokeCheck: true }
+      ])
+    ).toMatchObject({ matchedRunIds: ["r"] });
+  });
+
+  it("3: mixed pending set asks when a loose name could mean a spoke lead", () => {
+    const mixed = [
+      { runId: "claim", leadLabel: "Jane Smith" },
+      { runId: "spoke", leadLabel: "John Smith", spokeCheck: true }
+    ];
+    const surname = matchNamedOfferReply(mixed, "Smith", "1");
+    expect(surname.kind).toBe("ambiguous");
+    if (surname.kind === "ambiguous") {
+      expect(surname.labels).toEqual(["Jane Smith", "John Smith"]);
+    }
+    const prefixMixed = [
+      { runId: "claim", leadLabel: "Daniel Villanueva" },
+      { runId: "spoke", leadLabel: "Dana Jones", spokeCheck: true }
+    ];
+    expect(matchNamedOfferReply(prefixMixed, "Dan", "1").kind).toBe("ambiguous");
+    // A loose name that only fits the claim offer still claims it.
+    expect(matchNamedOfferReply(mixed, "Jane", "1")).toMatchObject({
+      kind: "one",
+      runId: "claim"
+    });
+    expect(
+      matchNamedOfferReply(
+        [
+          { runId: "claim", leadLabel: "Jane Smith" },
+          { runId: "spoke", leadLabel: "John Doe", spokeCheck: true }
+        ],
+        "Smith",
+        "1"
+      )
+    ).toMatchObject({ kind: "one", runId: "claim" });
+    // Exact full name still wins in a mixed set.
+    expect(matchNamedOfferReply(mixed, "Jane Smith", "1")).toMatchObject({
+      kind: "one",
+      runId: "claim"
+    });
+  });
+
+  it("5: unmatched pass text can say who claimed the named lead", () => {
+    const text = unmatchedPassText("Jane Smith", ["Bob Example"], "mixed", {
+      label: "Jane Smith",
+      claimedName: "Dave Lane"
+    });
+    expect(text).toContain("Jane Smith was already claimed by Dave Lane.");
+    expect(text).not.toContain("could not find");
+    expect(text).toContain('"2, Bob"');
+  });
+});
+
+describe("round 5 helpers: compound match edges", () => {
+  it("strict and compound helpers reject empties and fragments", () => {
+    expect(isStrictNameMatch("", "Jane Smith")).toBe(false);
+    expect(isStrictNameMatch("Jane", "")).toBe(false);
+    expect(isStrictNameMatch("J", "J Smith")).toBe(false);
+    expect(isCompoundNameMatch("O", "Liam O'Brien")).toBe(false);
+    expect(isCompoundNameMatch("O Brien", "")).toBe(false);
+    expect(isCompoundNameMatch("O Brien", "Liam O'Brien")).toBe(true);
+    expect(isCompoundNameMatch("Zebra", "Jane Smith")).toBe(false);
+    expect(isCompoundNameMatch("Maryjane", "Mary Jane Smith")).toBe(true);
+    expect(isPlausibleNamedOfferReply("One Two Three Four Five")).toBe(false);
+    // Reversed ordinary claim may name a compound surname spaced out.
+    expect(
+      resolveNameFirstOfferReply({ digit: "1", name: "O Brien" }, [
+        { runId: "r", leadLabel: "Liam O'Brien" }
+      ])
+    ).toMatchObject({ matchedRunIds: ["r"] });
+    expect(
+      resolveNameFirstOfferReply({ digit: "2", name: "O Brien" }, [
+        { runId: "r", leadLabel: "Liam O'Brien" }
+      ])
+    ).toBeNull();
+    const taken = unmatchedPassText("Jane Smith", [], "claim", {
+      label: "Jane Smith",
+      claimedName: ""
+    });
+    expect(taken).toContain("already claimed by another teammate");
+    expect(taken).toContain("nothing else waiting");
+  });
+
+  it("the webhook clears answer words before late and expired claims", () => {
+    const inbound = readFileSync(
+      join(__dirname, "..", "supabase/functions/telnyx-sms-inbound/index.ts"),
+      "utf8"
+    );
+    expect(inbound).toContain(
+      "timeframe: isOfferAnswerText(claimTf.timeframe) ? \"\" : claimTf.timeframe"
+    );
+    expect(inbound).toContain("unmatchedPassText(");
+    expect(inbound).toContain("resolved.claimedElsewhere");
+  });
+});
+
+describe("round 5 hardening: reversed mixed, answer phrases, reason phrases", () => {
+  it("reversed surname in a mixed set asks which lead was meant", () => {
+    const mixed = [
+      { runId: "claim", leadLabel: "Jane Smith" },
+      { runId: "spoke", leadLabel: "John Smith", spokeCheck: true }
+    ];
+    expect(resolveNameFirstOfferReply({ digit: "1", name: "Smith" }, mixed)).toMatchObject({
+      matchedRunIds: ["claim", "spoke"]
+    });
+    expect(
+      resolveNameFirstOfferReply({ digit: "1", name: "Jane" }, mixed)
+    ).toMatchObject({ matchedRunIds: ["claim"] });
+  });
+
+  it("answer phrases and capitalized reason phrases are not names or ETAs", () => {
+    for (const phrase of ["yes please", "no thanks", "sure thing", "sounds good"]) {
+      expect(isOfferAnswerText(phrase), phrase).toBe(true);
+    }
+    for (const reason of ["No Way", "Sounds Good", "Bad Timing", "Hard Pass", "Call Me"]) {
+      expect(isPlausibleNamedOfferReply(reason), reason).toBe(false);
+    }
+    expect(isPlausibleNamedOfferReply("Jane Smyth!")).toBe(true);
+    expect(isPlausibleNamedOfferReply("Jane Smyth?")).toBe(true);
   });
 });

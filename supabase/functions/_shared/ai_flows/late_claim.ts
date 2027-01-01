@@ -507,7 +507,12 @@ export function matchLateClaimReply(args: {
     ? args.candidates.filter((row) => matchedIds.includes(row.id))
     : args.candidates;
   const surfaceClocks = args.otherSurfacePromptAtMs;
-  const typed = timeframe.trim();
+  // An answer word ("1, yes") names nobody and is not an ETA: it
+  // behaves exactly like a bare "1" here, including the bare-digit
+  // ambiguity ask when several lapsed leads or another surface are
+  // pending, instead of late-claiming the newest lapsed lead and
+  // stamping "yes" as the contact ETA (Bugbot, PR #2599 round 5).
+  const typed = isOfferAnswerText(timeframe) ? "" : timeframe.trim();
 
   if (typed) {
     const eligible = collapseByLead(
@@ -587,8 +592,29 @@ export function matchLateClaimReply(args: {
     // The live strict matcher already judged this name and the webhook
     // owns the ask-again text. Decline rather than consume it here or
     // fall into the precedence ranking below, which would claim the
-    // newest live offer the named form ruled out.
-    if (args.liveNamedNoMatch) return { outcome: "none" };
+    // newest live offer the named form ruled out. One exception: when
+    // the named lead was already claimed by someone else, say who took
+    // it instead of "not found" (Bugbot, PR #2599 round 5), so return
+    // the unmatched outcome carrying claimedElsewhere.
+    if (args.liveNamedNoMatch) {
+      const claimedElsewhere = findClaimedElsewhere({
+        candidates,
+        from,
+        query: typed,
+        nowMs,
+        windowMs
+      });
+      if (!claimedElsewhere) return { outcome: "none" };
+      const labels =
+        digit === "2"
+          ? livePendingLabels(candidates, from)
+          : eligible
+              .filter((m) => m.kind !== "mine" && m.kind !== "owner_ack")
+              .map(
+                (m, i) => offerCandidateOf(m).leadLabel || `lead ${i + 1} (no name on file)`
+              );
+      return { outcome: "unmatched", query: typed, labels, claimedElsewhere };
+    }
     // Named nothing. Two very different replies land here: an ETA ("1, 20
     // min"), which must fall through and be stamped, and a lead name we
     // cannot offer them, which must NOT. Reading the second as an ETA is how
@@ -624,7 +650,7 @@ export function matchLateClaimReply(args: {
     }
   }
 
-  const ranked = rankMatches({ candidates, from, digit, timeframe, nowMs, windowMs });
+  const ranked = rankMatches({ candidates, from, digit, timeframe: typed, nowMs, windowMs });
   // A bare "1" with only late leads does not say which one. Ask, unless
   // there is exactly one grace lead and no other claim surface is pending.
   const surfacesPending =
@@ -968,6 +994,27 @@ function findMatchedClaimedElsewhere(args: {
     label: offerCandidateOf(taken[0]).leadLabel,
     claimedName: routing?.claimed_name ?? ""
   };
+}
+
+/**
+ * Labels of the sender's live pending offers, for the claimed-elsewhere
+ * answer on a named pass ("2, Jane"): the eligible set is empty for a
+ * "2" because only a "1" ever (late-)claims, but the teammate still
+ * has those leads waiting and the ask-again text lists them.
+ */
+function livePendingLabels(
+  candidates: readonly LateClaimCandidate[],
+  from: string
+): string[] {
+  const live = candidates.filter((row) => {
+    if (row.status !== "awaiting_agent" && row.status !== "queued") return false;
+    const routing = routingOfContext(row.context);
+    if (!routing || routing.claimed_by) return false;
+    return routing.offered === from || (routing.offered_all ?? []).includes(from);
+  });
+  return collapseByLead(
+    live.map((row) => ({ kind: "late" as const, row, stepIndex: -1 }))
+  ).map((m, i) => offerCandidateOf(m).leadLabel || `lead ${i + 1} (no name on file)`);
 }
 
 function findClaimedElsewhere(args: {

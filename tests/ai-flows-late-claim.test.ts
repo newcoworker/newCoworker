@@ -1987,3 +1987,140 @@ describe("round 4 Bugbot: late matcher keeps strict spoke matching", () => {
     expect(pass.outcome).toBe("none");
   });
 });
+
+describe("round 5 Bugbot: late answer words and claimed-elsewhere", () => {
+  it("4: '1, yes' with no live offer behaves like a bare 1, never an ETA claim", () => {
+    const a = lapsed({ name: "Aurora Anthony", phone: "+15551230031" });
+    const b = lapsed({ name: "Bob Example", phone: "+15551230032" });
+    // Two lapsed leads: a bare 1 asks which one, so 1, yes must ask too
+    // instead of late-claiming the newest and stamping yes as the ETA.
+    expect(resolve([a, b], { timeframe: "yes" }).outcome).toBe("ambiguous");
+    expect(resolve([a, b], { timeframe: "" }).outcome).toBe("ambiguous");
+    // One lapsed lead plus another pending surface: bare 1 asks, so does yes.
+    expect(
+      resolve([a], { timeframe: "yes", otherPendingSurfaces: true }).outcome
+    ).toBe("ambiguous");
+    // A single lapsed lead alone still matches, like a bare 1.
+    const single = resolve([a], { timeframe: "yes" });
+    expect(single.outcome).toBe("match");
+    if (single.outcome === "match") expect(single.match.namedLabel).toBeUndefined();
+  });
+
+  it("5: live named no-match still reports who claimed the named lead", () => {
+    const taken = row({
+      id: "run-jane-taken",
+      status: "done",
+      routing: {
+        tried: [JASON, DAVE],
+        offered_log: [JASON, DAVE],
+        step_index: 5,
+        claimed_by: DAVE,
+        claimed_name: "Dave Lane"
+      },
+      vars: { lead_name: "Jane Smith", lead_phone: "+15551230033" }
+    });
+    const live = row({
+      id: "run-bob-live",
+      routing: { offered: JASON, step_index: 5 },
+      vars: { lead_name: "Bob Example", lead_phone: "+15551230034" }
+    });
+    const r = matchLateClaimReply({
+      candidates: [live, taken],
+      from: JASON,
+      digit: "1",
+      timeframe: "Jane Smith",
+      nowMs: NOW,
+      windowMs: DAY_MS,
+      liveNamedNoMatch: true
+    });
+    expect(r.outcome).toBe("unmatched");
+    if (r.outcome !== "unmatched") return;
+    expect(r.claimedElsewhere).toEqual({ label: "Jane Smith", claimedName: "Dave Lane" });
+    expect(r.labels).toContain("Bob Example");
+    const unnamedLive = row({
+      id: "run-unnamed-live",
+      routing: { offered: JASON, step_index: 5 }
+    });
+    const unnamedResult = matchLateClaimReply({
+      candidates: [unnamedLive, taken],
+      from: JASON,
+      digit: "1",
+      timeframe: "Jane Smith",
+      nowMs: NOW,
+      windowMs: DAY_MS,
+      liveNamedNoMatch: true
+    });
+    expect(unnamedResult.outcome).toBe("unmatched");
+    if (unnamedResult.outcome === "unmatched") {
+      expect(unnamedResult.labels).toEqual(["lead 1 (no name on file)"]);
+    }
+    // No claimed lead behind the name: still declines so the webhook
+    // ask-again text owns it.
+    const none = matchLateClaimReply({
+      candidates: [live],
+      from: JASON,
+      digit: "1",
+      timeframe: "Zebra Quinn",
+      nowMs: NOW,
+      windowMs: DAY_MS,
+      liveNamedNoMatch: true
+    });
+    expect(none.outcome).toBe("none");
+  });
+});
+
+describe("round 5 claimed-elsewhere on a named pass", () => {
+  it("digit 2 reports the claimer and lists live pending leads", () => {
+    const taken = row({
+      id: "run-jane-taken-pass",
+      status: "done",
+      routing: {
+        tried: [JASON, DAVE],
+        offered_log: [JASON, DAVE],
+        step_index: 5,
+        claimed_by: DAVE,
+        claimed_name: "Dave Lane"
+      },
+      vars: { lead_name: "Jane Smith", lead_phone: "+15551230035" }
+    });
+    const live = row({
+      id: "run-bob-live-pass",
+      routing: { offered: JASON, step_index: 5 },
+      vars: { lead_name: "Bob Example", lead_phone: "+15551230036" }
+    });
+    const broadcast = row({
+      id: "run-cara-live-pass",
+      status: "queued",
+      routing: { offered_all: [JASON, GABBY], step_index: 5 },
+      vars: { lead_name: "Cara Example", lead_phone: "+15551230037" }
+    });
+    const other = row({
+      id: "run-dan-other-pass",
+      routing: { offered: GABBY, step_index: 5 },
+      vars: { lead_name: "Dan Example", lead_phone: "+15551230038" }
+    });
+    const unnamed = row({
+      id: "run-unnamed-live-pass",
+      routing: { offered: JASON, step_index: 5 }
+    });
+    const noRouting = row({ id: "run-no-routing-pass", context: null });
+    const claimedLive = row({
+      id: "run-claimed-live-pass",
+      routing: { offered: JASON, step_index: 5, claimed_by: DAVE, claimed_name: "Dave Lane" },
+      vars: { lead_name: "Eve Example", lead_phone: "+15551230039" }
+    });
+    const r = matchLateClaimReply({
+      candidates: [live, broadcast, other, unnamed, noRouting, claimedLive, taken],
+      from: JASON,
+      digit: "2",
+      timeframe: "Jane Smith",
+      nowMs: NOW,
+      windowMs: DAY_MS,
+      liveNamedNoMatch: true
+    });
+    expect(r.outcome).toBe("unmatched");
+    if (r.outcome !== "unmatched") return;
+    expect(r.claimedElsewhere).toEqual({ label: "Jane Smith", claimedName: "Dave Lane" });
+    expect(r.labels).toEqual(["Bob Example", "Cara Example", "lead 3 (no name on file)"]);
+  });
+});
