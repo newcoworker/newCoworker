@@ -50,6 +50,7 @@ import { ownerSurfaceToolGates } from "./gates";
 import { staffModeEnabled } from "./staff-mode";
 import { buildOwnerSurfaceSystem } from "./system";
 import { ownerTurnSurface, type OwnerTurnSurfaceKey } from "./turn-surfaces";
+import { isStaffLeadHandoffQuestion } from "../../../supabase/functions/_shared/staff_lead_question";
 import type { SurfaceSpeaker } from "./speaker";
 
 /** One replayed line of the conversation, oldest first. */
@@ -204,8 +205,22 @@ export async function runOwnerSurfaceTurn(
   // Ask BEFORE spending a single context read. staffModeEnabled fails OPEN
   // by design (a blip must not silence the owner), so this cannot lock a
   // working surface shut on a bad day.
+  //
+  // One SMS exception: a direct owner/team question about a lead or
+  // handoff is answered even with staff replies off (Dec 19: "Which
+  // teammate did you connect the lead to?" met silence). The Deno inbound
+  // gate queues exactly that class and nothing else, and both sides share
+  // the classifier, so claim replies, Stop, and chatter stay silent here
+  // too. Other surfaces keep their gate unchanged.
   if (!(await isStaffModeEnabled(businessId, surfaceKey))) {
-    return { kind: "silent", reason: "staff_mode_off" };
+    const last = args.history[args.history.length - 1];
+    const leadQuestion =
+      surfaceKey === "sms" &&
+      last?.role === "user" &&
+      isStaffLeadHandoffQuestion(last.content);
+    if (!leadQuestion) {
+      return { kind: "silent", reason: "staff_mode_off" };
+    }
   }
 
   // The last row has to be theirs. A trailing assistant row means the turn

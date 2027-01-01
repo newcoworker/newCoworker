@@ -59,6 +59,7 @@ import {
   smsDestinationMultiplier
 } from "../_shared/sms_destination_rates.ts";
 import { evaluateCustomerChannelGate } from "../_shared/customer_channel_gate.ts";
+import { isStaffLeadHandoffQuestion } from "../_shared/staff_lead_question.ts";
 import {
   evaluateSmsTrigger,
   flowTriggers,
@@ -6962,8 +6963,16 @@ serve(async (req: Request) => {
           headers: { "Content-Type": "application/json" }
         });
       }
+      // Staff replies off silences assistant chatter, not a direct
+      // question about a lead or handoff: the owner asking "Which
+      // teammate did you connect the lead to?" still gets a short factual
+      // answer (Dec 19). Claim replies and Stop were intercepted far
+      // above this gate and the classifier refuses them too, so both
+      // behave exactly as before; non-question chatter stays suppressed.
       return await respondTeamMemberGate(teamMember, teamMemberKind ?? "team", {
-        reply: staffReplyEnabled,
+        reply:
+          staffReplyEnabled ||
+          isStaffLeadHandoffQuestion(inboundSmsBody(payload)),
         forward: staffForwardEnabled
       });
     }

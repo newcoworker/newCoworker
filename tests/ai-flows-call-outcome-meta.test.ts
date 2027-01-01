@@ -17,7 +17,8 @@ describe("callOutcomeCompanionVars", () => {
   it("derives both companions from the step's own outcome var", () => {
     expect(callOutcomeCompanionVars("call_outcome")).toEqual([
       "call_outcome_reason",
-      "call_outcome_label"
+      "call_outcome_label",
+      "call_outcome_answered_by"
     ]);
   });
 
