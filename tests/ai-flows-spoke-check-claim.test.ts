@@ -908,6 +908,25 @@ describe("round 6 Bugbot: answer-word gate, short label, Will", () => {
     expect(isPlausibleNamedOfferReply("will", pending)).toBe(false);
     expect(isPlausibleNamedOfferReply("will smith", pending)).toBe(false);
     expect(isPlausibleNamedOfferReply("Will Call Later", pending)).toBe(false);
+    for (const reason of [
+      "Will Check",
+      "Will See",
+      "Will Do",
+      "Will Pass",
+      "Will Be There",
+      "Will Get Back",
+      "Will Let You Know",
+      "Will Try Later",
+      "Will Handle It",
+      "Will Confirm",
+      "Will Reply",
+      "Will Respond",
+      "Will Follow Up",
+      "Will Look Into It",
+      "Will check"
+    ]) {
+      expect(isPlausibleNamedOfferReply(reason, pending), reason).toBe(false);
+    }
     expect(isPlausibleNamedOfferReply("Busy", pending)).toBe(false);
     expect(isPlausibleNamedOfferReply("Not Interested", pending)).toBe(false);
   });

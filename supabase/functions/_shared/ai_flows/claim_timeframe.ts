@@ -547,10 +547,34 @@ const PASS_REASON_WORDS = new Set([
  * passing the newest with the name as the reason. Lowercase "will"
  * stays a reason, and a capitalized reason phrase that merely contains
  * it ("2, Will Call Later") still passes, because the other words are
- * reason words that are not names.
+ * reason words that are not names. Title-cased reasons that start with
+ * Will ("2, Will Check", "2, Will Be There", Bugbot round 7) pass too:
+ * Will reads as a name only alone or followed by capitalized words
+ * that are not common verb or reason words, so "2, Will Smith" still
+ * asks again while a verb after Will keeps the pass behavior.
  */
 /** Reason words that are also given names when capitalized (see above). */
 const NAME_CAPABLE_REASON_WORDS = new Set(["will"]);
+
+/** Verb or reason words that turn a leading Will into a pass reason. */
+const WILL_REASON_FOLLOWER_WORDS = new Set([
+  "check",
+  "see",
+  "do",
+  "pass",
+  "be",
+  "there",
+  "call",
+  "get",
+  "let",
+  "try",
+  "handle",
+  "confirm",
+  "reply",
+  "respond",
+  "follow",
+  "look"
+]);
 
 const PASS_REASON_PHRASES = new Set([
   "no way",
@@ -576,6 +600,12 @@ export function isPlausibleNamedOfferReply(
     return false;
   }
   const tokens = normalizeLeadName(text).split(" ").filter(Boolean);
+  if (
+    tokens[0] === "will" &&
+    tokens.slice(1).some((token) => WILL_REASON_FOLLOWER_WORDS.has(token))
+  ) {
+    return false;
+  }
   return (
     tokens.join("").length >= 2 &&
     tokens.every(
