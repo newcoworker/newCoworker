@@ -213,6 +213,35 @@ describe("detectFalseOutBeforeTransfer", () => {
     }
   });
 
+  it("round 4: progressive and indirect refusals never fire", () => {
+    for (const text of [
+      "Amy is out today, so I'm not connecting you with Amy.",
+      "Amy is out today, so I am not going to connect you with Amy.",
+      "Amy is out today, so I'm unable to put you through to her.",
+      "Amy is out today, so there's no way to transfer you to Amy.",
+      "Amy is out today, so I won't be able to connect you with Amy.",
+      "Amy is out today, rather than connecting you with Amy, I can take a message.",
+      "Amy is out today, so I'm not putting you through to her.",
+      "Amy is out today, so I will not be connecting you with Amy.",
+      "Amy is out today, so I won't be connecting you with Amy.",
+      "Amy is out today, instead of connecting you with Amy, I can take a message.",
+      "Amy is out today, so there is no way to connect you with Amy.",
+      "Amy is out today, so I'm not able to connect you with Amy."
+    ]) {
+      expect(detectFalseOutBeforeTransfer(text), text).toBeNull();
+    }
+    // Affirmative progressive and immediate forms still fire, including
+    // when a negation belongs to the availability claim, not the connect.
+    for (const text of [
+      "Amy is not available, I'm connecting you with Amy.",
+      "Amy is out today, I'm now connecting you with Amy.",
+      "Amy is out today, I'll be connecting you with Amy.",
+      "Amy is out today, I'm going to connect you with Amy."
+    ]) {
+      expect(detectFalseOutBeforeTransfer(text), text).not.toBeNull();
+    }
+  });
+
   it("round 3 item 3: capitalized non-names do not hide a pronoun transfer", () => {
     for (const text of [
       "Thanks for calling Acme Realty on Monday. Amy is out, connecting you with her.",
@@ -420,7 +449,15 @@ describe("bridge wiring", () => {
     expect(bridge).toContain("voice_bridge_false_out_suppressed");
     expect(bridge).toContain("translatorActive");
     expect(bridge).toContain("falseOutSuppressedCue({");
-    expect(bridge).toContain("transferInProgress: transferInFlight");
+    // Round 4: a transfer that already succeeded counts as in progress
+    // for the cue, so a late transcript during the handoff never orders
+    // a second transfer_to_owner. A failed attempt sets no such flag, so
+    // a permitted retry is still ordered and the gate decides.
+    expect(bridge).toContain(
+      "transferInProgress: transferInFlight || transferSucceeded"
+    );
+    expect(bridge).toContain("let transferSucceeded = false;");
+    expect(bridge).toContain("if (result.ok) transferSucceeded = true;");
     expect(bridge).not.toContain("transferAlreadyDone: transferAttemptCount > 0");
     expect(bridge).toContain("knownNames");
     const index = readFileSync(

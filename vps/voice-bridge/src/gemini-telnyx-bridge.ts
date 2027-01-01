@@ -1150,6 +1150,13 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
   // transfer_to_owner calls in one Live batch cannot both start. See
   // transfer-gate.ts (Amy Laidlaw, 2026-09-06).
   let transferInFlight = false;
+  // Set when a transfer result is ok. Success clears transferInFlight
+  // when Telnyx accepts the command and starts no cooldown, so without
+  // this flag a late transcript during the handoff could cue another
+  // transfer_to_owner and the gate would allow a second attempt. A
+  // failed attempt never sets it, so a permitted retry can still be
+  // ordered and the gate decides.
+  let transferSucceeded = false;
   let transferAttemptCount = 0;
   let transferLastExhaustedAtMs: number | null = null;
   // Inbound warm forward (see GeminiBridgeOptions.intake.inboundForward).
@@ -1591,8 +1598,8 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
    * it connected the caller to them. Same order as the other firewalls:
    * clear queued audio first, suppress the rest of the turn, then cue the
    * connecting line the caller should have heard. The transfer itself is
-   * untouched: the tool call may already be ringing, and the gate refuses
-   * a duplicate if the cue makes the model call it again.
+   * untouched: the tool call may already be ringing or may already have
+   * succeeded, and in either state the cue orders no duplicate.
    */
   const handleFalseOut = (violation: FalseOutViolation): void => {
     suppressTurnAudio = true;
@@ -1618,7 +1625,7 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
         session.sendRealtimeInput({
           text: falseOutSuppressedCue({
             transferEnabled: Boolean(opts.transfer && (!opts.intake || opts.intake.allowTransfer)),
-            transferInProgress: transferInFlight
+            transferInProgress: transferInFlight || transferSucceeded
           })
         });
       } catch (err) {
@@ -3549,6 +3556,7 @@ export async function createGeminiTelnyxBridge(opts: GeminiBridgeOptions): Promi
               detail: err instanceof Error ? `transfer error: ${err.message}` : "transfer error"
             };
           }
+          if (result.ok) transferSucceeded = true;
           transferInFlight = false;
           if (!result.ok) transferLastExhaustedAtMs = Date.now();
           const ringCompletion = engageDuringRing

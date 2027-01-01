@@ -34,10 +34,11 @@
  *     to the team or another named person reroutes a pronoun or a
  *     generic "connecting you now".
  *   - Refusals, modals, offers and questions ("I can't connect you
- *     with Amy", "would you like me to connect you with her?") never
- *     fire: only an affirmative present or immediate connect counts,
- *     because clearing live audio on a real time-off statement is the
- *     expensive error and a miss only leaves the prompt rule in charge.
+ *     with Amy", "I'm not connecting you with Amy", "would you like me
+ *     to connect you with her?") never fire: only an affirmative
+ *     present or immediate connect counts, because clearing live audio
+ *     on a real time-off statement is the expensive error and a miss
+ *     only leaves the prompt rule in charge.
  *   - Non-person availability ("that time is unavailable") never matches:
  *     the claim subject must be a name, a pronoun, or the owner.
  *
@@ -74,11 +75,15 @@ export const FALSE_OUT_SUPPRESSED_CUE =
 /**
  * Correction cue for the session state. Ordering transfer_to_owner is only
  * valid when this session actually has that tool and no transfer is in
- * progress right now. A past attempt that already ended does not count:
- * the gate decides whether a retry is permitted, so the cue orders the
- * call again. If one is under way, keep the connecting line and do not
- * order a duplicate. If transfer is not enabled, use a neutral help line
- * that claims neither availability nor a transfer.
+ * progress right now. The caller passes transferInProgress true while a
+ * transfer is in flight OR one already succeeded on this call: a success
+ * clears the in-flight flag when Telnyx accepts it and starts no
+ * cooldown, so a late transcript during the handoff must only say the
+ * caller is being connected, never order a second transfer. A past
+ * attempt that failed does not count: the gate decides whether a retry
+ * is permitted, so the cue orders the call again. If transfer is not
+ * enabled, use a neutral help line that claims neither availability nor
+ * a transfer.
  */
 export function falseOutSuppressedCue(opts: {
   transferEnabled: boolean;
@@ -214,11 +219,29 @@ const CONNECT_RES: RegExp[] = [
  * an offer phrase anywhere before the verb or as the modal or negation
  * immediately before it; an earlier "I can help" clause does not govern
  * a later "connecting you with her".
+ *
+ * Progressive and indirect refusals govern the verb just as directly,
+ * with auxiliaries between the negation and the verb: "I'm not
+ * connecting you", "I am not going to connect you", "I'm unable to put
+ * you through", "there's no way to transfer you", "I won't be able to
+ * connect you", "rather than connecting you". The refusal pattern is
+ * anchored to the words immediately before the verb, so a negation
+ * belonging to the availability claim ("Amy is not available, I'm
+ * connecting you with Amy") does not silence a real contradiction.
+ * When the shape is unsure, stay silent: a miss only leaves the prompt
+ * rule in charge.
  */
 const OFFER_BEFORE_CONNECT =
   /\b(?:would you (?:like|want|prefer)|do you want|want me to|like me to|can i|could i|shall i|should i|may i|if you (?:like|want|would)|not possible to)\b/i;
 const MODAL_OR_NEGATION_BEFORE_CONNECT =
   /\b(?:can't|cannot|can not|couldn't|won't|will not|wouldn't|don't|do not|unable|not able|never|can|could|may|might|would|should)(?:\s+(?:to|really|just|now))?\s*$/i;
+const REFUSAL_BEFORE_CONNECT = new RegExp(
+  "(?:\\b(?:not(?!\\s+only\\b)|never|no way|rather than|instead of|without|" +
+    "unable|not able|no longer able|impossible|refuse|refusing|decline|declining)|" +
+    "n't|\\bwill not|\\bwould not)" +
+    "(?:\\s+(?:going to|gonna|be able to|able to|to|be|really|just|now|ever))*\\s*$",
+  "i"
+);
 
 function isAffirmativeConnect(text: string, match: RegExpMatchArray): boolean {
   const before = text.slice(0, match.index!);
@@ -231,6 +254,7 @@ function isAffirmativeConnect(text: string, match: RegExpMatchArray): boolean {
   const governing = before.slice(sentenceStart + 1);
   if (OFFER_BEFORE_CONNECT.test(governing)) return false;
   if (MODAL_OR_NEGATION_BEFORE_CONNECT.test(governing)) return false;
+  if (REFUSAL_BEFORE_CONNECT.test(governing)) return false;
   const after = text.slice(match.index! + match[0].length);
   // "Connecting you with Amy is not possible" and a bare question form
   // ("connecting you with her?") are not commitments either.
