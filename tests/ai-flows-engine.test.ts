@@ -1543,6 +1543,78 @@ describe("buildClassifyPrompt / parseClassifyChoice", () => {
         "Surcharge promo starting Dec 1\nStarting December 1, a 3% surcharge applies. No action is needed. Unsubscribe any time."
       )
     ).toBe("automated_bulk");
+    // Round 3 (Jan 1 2027 Bugbot): clear paid statements are paid even when
+    // the mail repeats an amount due and a due date.
+    for (const paid of [
+      "This invoice has been paid.",
+      "This invoice was paid.",
+      "This invoice is paid.",
+      "Invoice 4021 paid on Friday.",
+      "Payment of 480.00 USD received for invoice 4021.",
+      "Invoice 4021 is marked as paid."
+    ]) {
+      expect(
+        choiceAfterInboxClassifyGuard(
+          "automated_important",
+          inbox,
+          `Invoice 4021\n${paid} Amount due 480.00 USD, due date Friday.`
+        )
+      ).toBe("automated_important");
+    }
+    // A conditional already-paid disclaimer still counts as unpaid.
+    expect(
+      choiceAfterInboxClassifyGuard(
+        "automated_important",
+        inbox,
+        "Invoice 4021\nAmount due 480.00 USD, due date Friday. If this invoice was paid, please disregard this notice."
+      )
+    ).toBe("billing");
+    // Zero due allows intervening words, like the unpaid check does.
+    for (const zero of [
+      "Amount due today: $0.00",
+      "Balance due is 0",
+      "Total due is $0.0"
+    ]) {
+      expect(
+        choiceAfterInboxClassifyGuard(
+          "automated_important",
+          inbox,
+          `Invoice 4021\n${zero}. Due date Friday.`
+        )
+      ).toBe("automated_important");
+    }
+    // Sub-dollar and round-dollar amounts are not zero due.
+    for (const amount of ["$0.50", "$0.05", "$10.00", "$20"]) {
+      expect(
+        choiceAfterInboxClassifyGuard(
+          "automated_important",
+          inbox,
+          `Invoice 4021\nAmount due ${amount}, due date Friday.`
+        )
+      ).toBe("billing");
+    }
+    // Marketing plurals and forms block the rescue; sales as a team name
+    // and prompt still do not.
+    for (const marketing of [
+      "discounts",
+      "discounted pricing",
+      "promos",
+      "promotions",
+      "promotional offers",
+      "newsletters",
+      "sales event",
+      "sale ends Friday",
+      "sales with 20 percent off",
+      "20% off sale"
+    ]) {
+      expect(
+        choiceAfterInboxClassifyGuard(
+          "automated_bulk",
+          inbox,
+          `Surcharge starting Dec 1\nStarting December 1, a 3% surcharge applies. No action is needed. See our ${marketing}.`
+        )
+      ).toBe("automated_bulk");
+    }
   });
 
   it("falls back to unclear on hallucinated values, missing keys, and junk", () => {

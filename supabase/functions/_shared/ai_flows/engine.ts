@@ -1201,9 +1201,13 @@ export function inboxClassifyGuardText(newestText: unknown): string | null {
  * the author's category set, so other flows are untouched. Scans the
  * current message only (see inboxClassifyGuardText); null text rescues
  * nothing. A conditional "if you have already paid, please disregard" is
- * not a paid signal: only real ones (receipt, payment received, processed
- * or successful, paid in full, thanks for your payment, amount due 0.00)
- * exclude a bill.
+ * not a paid signal: only clear paid statements (receipt, payment
+ * received, processed or successful, paid in full, has been / was / is
+ * paid, paid on, payment of an amount received, marked as paid, thanks
+ * for your payment, a true zero amount due) exclude a bill. Zero means
+ * 0, 0.0, or 0.00 with intervening words allowed, never a sub-dollar
+ * amount. Marketing plurals block the notice rescue, but sale or sales
+ * counts only next to a marketing cue, so a sales team never blocks it.
  */
 export function choiceAfterInboxClassifyGuard(
   choice: string,
@@ -1217,11 +1221,22 @@ export function choiceAfterInboxClassifyGuard(
       /\binvoice\b/i.test(text) &&
       /\b(amount|balance|total)\s+due\b[^.\n]*(\d|usd|\$)/i.test(text) &&
       /\b(due\s+(in|on|by)|pay\s+by|payment\s+due|due\s+date)\b/i.test(text);
+    // Strip conditional paid clauses ("if you have already paid, please
+    // disregard", "if this invoice was paid") before looking for a clear
+    // paid statement; a disclaimer is not a payment.
+    const paidText = text.replace(/\bif\b[^.\n]*\bpaid\b[^.\n]*/gi, " ");
     const excluded =
-      /\b(receipt|paid\s+in\s+full|payment\s+(received|processed|successful)|thanks\s+for\s+your\s+payment)\b/i.test(
+      /\b(receipt|paid\s+in\s+full|(has\s+been|was|is|were|are)\s+paid|paid\s+on|marked\s+as\s+paid|payment\s+(received|processed|successful)|thanks\s+for\s+your\s+payment)\b/i.test(
+        paidText
+      ) ||
+      /\bpayment\s+of\s+(?:\$|usd\s*)?[\d,]+(?:\.\d+)?\s*(?:usd\s+)?received\b/i.test(paidText) ||
+      /\bpayment\s+of\b[^.\n]{0,40}\breceived\b/i.test(paidText) ||
+      // Zero due with the same intervening-word gap the unpaid check
+      // allows. The lookbehind keeps the zero inside $10.00 or $20 from
+      // counting, and the lookahead keeps $0.50 sub-dollar, not zero.
+      /\b(amount|balance|total)\s+due\b[^.\n]*?(?<![\d.])(\$|usd\s*)?0(?:\.0{1,2})?(?!\d|\.\d)/i.test(
         text
       ) ||
-      /\b(amount|balance|total)\s+due\s*:?\s*(\$|usd\s*)?0(\.00)?\b/i.test(text) ||
       /\b(add|update)\b[^.\n]*\bpayment\s+method\b/i.test(text) ||
       /\b(hosting|hostinger|kvm|vps|server)\b/i.test(text) ||
       /\b(failed|declined)\b/i.test(text);
@@ -1237,11 +1252,18 @@ export function choiceAfterInboxClassifyGuard(
       /\b(no\s+action\s+(is\s+)?(needed|required)|nothing\s+(for\s+you\s+)?to\s+do)\b/i.test(
         text
       );
-    // Trailing boundaries too: "sales" and "prompt" are not marketing.
+    // Marketing nouns in singular and plural forms block the rescue.
+    // Sale or sales counts only next to a marketing cue (percent, off,
+    // event, ends, and the like), so "sales team" never blocks it, and
+    // the trailing boundaries keep "prompt" out.
     const marketing =
-      /\b(sale|discount|promo|promotion|newsletter|shop\s+now|unsubscribe|save\s+\d+)\b/i.test(
+      /\b(discounts?|discounted|promos?|promotions?|promotional|newsletters?|shop\s+now|unsubscribe|save\s+\d+)\b/i.test(
         text
-      );
+      ) ||
+      /\b(sale|sales)\s+(event|ends|ending|starts|now|today|price|prices)\b/i.test(text) ||
+      /\bon\s+sale\b/i.test(text) ||
+      /\b(sale|sales)\b[^.\n]{0,20}\b\d+\s*(%|percent)\s+off\b/i.test(text) ||
+      /\b\d+\s*(%|percent)\s+off\b[^.\n]{0,20}\bsales?\b/i.test(text);
     if (changeNotice && asksNothing && !marketing) return "automated_notice";
   }
   return choice;
