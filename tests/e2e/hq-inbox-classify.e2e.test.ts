@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
   buildClassifyPrompt,
+  choiceAfterInboxClassifyGuard,
+  inboxClassifyGuardText,
   parseClassifyChoice
 } from "../../supabase/functions/_shared/ai_flows/engine";
 import { buildHqInboxTriageDefinition } from "../../scripts/oneshot/hq-inbox-triage-definition";
@@ -47,7 +49,7 @@ const stage3Step = definition.steps.find((s) => s.id === "s_classify_decide_now"
 const STAGE3_CATEGORIES = stage3Step?.categories ?? [];
 const STAGE3_QUESTION = stage3Step?.question;
 
-async function classify(text: string): Promise<string> {
+async function classify(text: string, currentText: string = text): Promise<string> {
   const raw1 = await geminiJson(
     buildClassifyPrompt(STAGE1_CATEGORIES, text, STAGE1_QUESTION)
   );
@@ -56,7 +58,15 @@ async function classify(text: string): Promise<string> {
   const raw2 = await geminiJson(
     buildClassifyPrompt(STAGE2_CATEGORIES, text, STAGE2_QUESTION)
   );
-  return parseClassifyChoice(raw2, STAGE2_CATEGORIES);
+  // Mirror the worker's deterministic post-classify guard (NCPO-148), so
+  // these rows assert the tier production would file, not the raw model
+  // pick. Like the worker, the guard scans the current message only
+  // (trigger.newestText), never the classify window with prior context.
+  return choiceAfterInboxClassifyGuard(
+    parseClassifyChoice(raw2, STAGE2_CATEGORIES),
+    STAGE2_CATEGORIES,
+    inboxClassifyGuardText(currentText)
+  );
 }
 
 /**
@@ -474,17 +484,18 @@ describe("HQ inbox classify: a conversation we are already in is never routine",
    * hand-writing the marker: if the scope stopped appending it, hand-writing
    * it here would keep passing while production went back to binning.
    */
-  const scoped = (subject: string, body: string, replied: boolean) =>
-    String(
-      emailTriggerScope({
-        id: "m1",
-        fromEmail: "api-oauth-dev-verification@google.com",
-        subject,
-        bodyText: body,
-        threadId: "t-1",
-        weRepliedOnThread: replied
-      }).windowText
-    );
+  // Window for the model, current message for the guard, like production.
+  const scoped = (subject: string, body: string, replied: boolean) => {
+    const scope = emailTriggerScope({
+      id: "m1",
+      fromEmail: "api-oauth-dev-verification@google.com",
+      subject,
+      bodyText: body,
+      threadId: "t-1",
+      weRepliedOnThread: replied
+    });
+    return classify(String(scope.windowText), String(scope.newestText));
+  };
 
   // Deliberately bland: a status note that means nothing on its own. If the
   // body were self-evidently urgent the control below would also come back
@@ -505,7 +516,7 @@ describe("HQ inbox classify: a conversation we are already in is never routine",
       // Either not-routine verdict counts: automated_important is the stage-2
       // read of a live conversation, vendor_partner is the stage-1 read of
       // the same marker as an existing relationship. Both mean "not routine".
-      const kind = await classify(scoped("Developer account update", BLAND_BODY, true));
+      const kind = await scoped("Developer account update", BLAND_BODY, true);
       expect(["automated_important", "vendor_partner"]).toContain(kind);
     }
   );
@@ -516,7 +527,7 @@ describe("HQ inbox classify: a conversation we are already in is never routine",
     async () => {
       // The control. If this also came back important the marker would be
       // proving nothing, and the test above would be measuring the wording.
-      const kind = await classify(scoped("Developer account update", BLAND_BODY, false));
+      const kind = await scoped("Developer account update", BLAND_BODY, false);
       expect(["automated_important", "vendor_partner"]).not.toContain(kind);
     }
   );
@@ -525,8 +536,10 @@ describe("HQ inbox classify: a conversation we are already in is never routine",
     "will not bin a newsletter-shaped message on a live conversation",
     { retry: 1, timeout: 120_000 },
     async () => {
-      const kind = await classify(
-        scoped("Re: your integration review", "Following up on the thread below.", true)
+      const kind = await scoped(
+        "Re: your integration review",
+        "Following up on the thread below.",
+        true
       );
       expect(kind).not.toBe("automated_bulk");
     }
@@ -701,28 +714,28 @@ describe("HQ inbox classify: a known vendor's mail is still judged on content", 
     })
   );
 
-  const vendorMail = (subject: string, body: string) =>
-    String(
-      emailTriggerScope({
-        id: "m-acme",
-        fromEmail: "acme-widgets@example.com",
-        subject,
-        bodyText: body,
-        threadId: "t-acme",
-        weRepliedOnThread: false,
-        threadContext: VENDOR_THREAD_CONTEXT
-      }).windowText
-    );
+  // Window for the model, current message for the guard, like production:
+  // the prior invoice snippet in the context must not decide the new mail.
+  const vendorMail = (subject: string, body: string) => {
+    const scope = emailTriggerScope({
+      id: "m-acme",
+      fromEmail: "acme-widgets@example.com",
+      subject,
+      bodyText: body,
+      threadId: "t-acme",
+      weRepliedOnThread: false,
+      threadContext: VENDOR_THREAD_CONTEXT
+    });
+    return classify(String(scope.windowText), String(scope.newestText));
+  };
 
   it(
     "a known vendor's promo with sender history stays bulk, not vendor_partner",
     { retry: 1, timeout: 120_000 },
     async () => {
-      const kind = await classify(
-        vendorMail(
-          "Our biggest sale of the year starts now",
-          "Save 30% on all widgets this week only. Shop the sale now. Unsubscribe any time."
-        )
+      const kind = await vendorMail(
+        "Our biggest sale of the year starts now",
+        "Save 30% on all widgets this week only. Shop the sale now. Unsubscribe any time."
       );
       expect(kind).toBe("automated_bulk");
     }
@@ -739,11 +752,9 @@ describe("HQ inbox classify: a known vendor's mail is still judged on content", 
       // notice, not a live outage, security problem, or failed payment,
       // and not an invoice we owe. The "Action required" subject is the
       // sender's framing, not a real ask.
-      const kind = await classify(
-        vendorMail(
-          "Action required: surcharge starting Dec 1",
-          "Starting December 1, a 3% surcharge applies to all widget orders to cover rising materials costs. No action is needed from you; the surcharge appears automatically on future invoices."
-        )
+      const kind = await vendorMail(
+        "Action required: surcharge starting Dec 1",
+        "Starting December 1, a 3% surcharge applies to all widget orders to cover rising materials costs. No action is needed from you; the surcharge appears automatically on future invoices."
       );
       expect(kind).toBe("automated_notice");
     }

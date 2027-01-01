@@ -5,6 +5,8 @@ import {
   buildExtractionPrompt,
   CLASSIFY_UNCLEAR,
   parseClassifyChoice,
+  choiceAfterInboxClassifyGuard,
+  inboxClassifyGuardText,
   choiceAfterOutreachReplyGuard,
   OUTREACH_REPLY_MARKER,
   buildNowScope,
@@ -1432,6 +1434,457 @@ describe("buildClassifyPrompt / parseClassifyChoice", () => {
     expect(choiceAfterOutreachReplyGuard("automated_bulk", inbox, "Take me off your list")).toBe(
       "automated_bulk"
     );
+  });
+
+  it("deterministically rescues the two drift-prone HQ inbox tiers", () => {
+    const inbox = [
+      { value: "billing" },
+      { value: "billing_receipt" },
+      { value: "automated_important" },
+      { value: "automated_notice" },
+      { value: "automated_bulk" }
+    ];
+    const bill =
+      "Invoice 4021 due in 3 days\nAmount due 480.00 USD. Please pay by Friday to avoid interruption.";
+    expect(choiceAfterInboxClassifyGuard("automated_important", inbox, bill)).toBe("billing");
+    const surcharge =
+      "Action required: surcharge starting Dec 1\nStarting December 1, a 3% surcharge applies to all widget orders. No action is needed from you; the surcharge appears automatically on future invoices.";
+    expect(choiceAfterInboxClassifyGuard("automated_bulk", inbox, surcharge)).toBe(
+      "automated_notice"
+    );
+    // Neighbours that must not be pulled into billing.
+    for (const text of [
+      "Your receipt from Acme\nThanks for your payment. Amount 200.00 USD.",
+      "Invoice paid\nPayment received. Amount due 0.00 USD, due date was Friday.",
+      "Add a payment method by Friday\nInvoice 4021, amount due 480.00 USD. Add a payment method to avoid interruption.",
+      "Your KVM 2 plan has expired\nInvoice amount due 24.49 USD. Renew now to keep your server.",
+      "Invoice 4021\nAmount due 480.00 USD. Your card was declined, please pay by Friday."
+    ]) {
+      expect(choiceAfterInboxClassifyGuard("automated_important", inbox, text)).toBe(
+        "automated_important"
+      );
+    }
+    // Marketing stays bulk even from a known vendor, and a rate notice that
+    // actually asks for something is not rescued either.
+    expect(
+      choiceAfterInboxClassifyGuard(
+        "automated_bulk",
+        inbox,
+        "Our biggest sale of the year starts now\nSave 30% on all widgets. Shop the sale now. Unsubscribe any time."
+      )
+    ).toBe("automated_bulk");
+    expect(
+      choiceAfterInboxClassifyGuard(
+        "automated_bulk",
+        inbox,
+        "Surcharge starting Dec 1\nPlease reply to accept the new surcharge before it applies."
+      )
+    ).toBe("automated_bulk");
+    // Other choices, and category sets without the target tier, are untouched.
+    expect(choiceAfterInboxClassifyGuard("billing", inbox, bill)).toBe("billing");
+    expect(
+      choiceAfterInboxClassifyGuard(
+        "automated_important",
+        inbox.filter((category) => category.value !== "billing"),
+        bill
+      )
+    ).toBe("automated_important");
+    expect(
+      choiceAfterInboxClassifyGuard(
+        "automated_bulk",
+        inbox.filter((category) => category.value !== "automated_notice"),
+        surcharge
+      )
+    ).toBe("automated_bulk");
+    // Round 2 (Jan 1 2027 Bugbot): a conditional already-paid disclaimer is
+    // not a paid signal, and "unpaid" still counts as unpaid.
+    expect(
+      choiceAfterInboxClassifyGuard(
+        "automated_important",
+        inbox,
+        "Your unpaid invoice 4021\nAmount due 480.00 USD, due date Friday. If you have already paid, please disregard this notice."
+      )
+    ).toBe("billing");
+    // Real paid signals still block the rescue.
+    for (const text of [
+      "Invoice 4021 paid in full\nAmount due 480.00 USD was due Friday.",
+      "Invoice 4021\nPayment successful. Amount due 480.00 USD, due date Friday.",
+      "Invoice 4021\nAmount due: $0.00. Due date Friday."
+    ]) {
+      expect(choiceAfterInboxClassifyGuard("automated_important", inbox, text)).toBe(
+        "automated_important"
+      );
+    }
+    // The guard reads the current message only: a prior paid snippet in the
+    // classify window never reaches it, and with no current text there is
+    // no rescue at all.
+    expect(inboxClassifyGuardText(bill)).toBe(bill);
+    expect(inboxClassifyGuardText("")).toBeNull();
+    expect(inboxClassifyGuardText(undefined)).toBeNull();
+    expect(inboxClassifyGuardText(42)).toBeNull();
+    expect(choiceAfterInboxClassifyGuard("automated_important", inbox, null)).toBe(
+      "automated_important"
+    );
+    expect(choiceAfterInboxClassifyGuard("automated_bulk", inbox, null)).toBe("automated_bulk");
+    // Marketing words need trailing boundaries: sales and prompt are not
+    // marketing, so this surcharge notice is still rescued.
+    expect(
+      choiceAfterInboxClassifyGuard(
+        "automated_bulk",
+        inbox,
+        "Surcharge starting Dec 1\nStarting December 1, a 3% surcharge applies to all orders. No action is needed. Questions? Our sales team offers prompt service."
+      )
+    ).toBe("automated_notice");
+    // A real promo still stays bulk.
+    expect(
+      choiceAfterInboxClassifyGuard(
+        "automated_bulk",
+        inbox,
+        "Surcharge promo starting Dec 1\nStarting December 1, a 3% surcharge applies. No action is needed. Unsubscribe any time."
+      )
+    ).toBe("automated_bulk");
+    // Round 3 (Jan 1 2027 Bugbot): clear paid statements are paid even when
+    // the mail repeats an amount due and a due date.
+    for (const paid of [
+      "This invoice has been paid.",
+      "This invoice was paid.",
+      "This invoice is paid.",
+      "Invoice 4021 paid on Friday.",
+      "Payment of 480.00 USD received for invoice 4021.",
+      "Invoice 4021 is marked as paid."
+    ]) {
+      expect(
+        choiceAfterInboxClassifyGuard(
+          "automated_important",
+          inbox,
+          `Invoice 4021\n${paid} Amount due 480.00 USD, due date Friday.`
+        )
+      ).toBe("automated_important");
+    }
+    // A conditional already-paid disclaimer still counts as unpaid.
+    expect(
+      choiceAfterInboxClassifyGuard(
+        "automated_important",
+        inbox,
+        "Invoice 4021\nAmount due 480.00 USD, due date Friday. If this invoice was paid, please disregard this notice."
+      )
+    ).toBe("billing");
+    // Zero due allows intervening words, like the unpaid check does.
+    for (const zero of [
+      "Amount due today: $0.00",
+      "Balance due is 0",
+      "Total due is $0.0"
+    ]) {
+      expect(
+        choiceAfterInboxClassifyGuard(
+          "automated_important",
+          inbox,
+          `Invoice 4021\n${zero}. Due date Friday.`
+        )
+      ).toBe("automated_important");
+    }
+    // Sub-dollar and round-dollar amounts are not zero due.
+    for (const amount of ["$0.50", "$0.05", "$10.00", "$20"]) {
+      expect(
+        choiceAfterInboxClassifyGuard(
+          "automated_important",
+          inbox,
+          `Invoice 4021\nAmount due ${amount}, due date Friday.`
+        )
+      ).toBe("billing");
+    }
+    // Marketing plurals and forms block the rescue; sales as a team name
+    // and prompt still do not.
+    for (const marketing of [
+      "discounts",
+      "discounted pricing",
+      "promos",
+      "promotions",
+      "promotional offers",
+      "newsletters",
+      "sales event",
+      "sale ends Friday",
+      "sales with 20 percent off",
+      "20% off sale"
+    ]) {
+      expect(
+        choiceAfterInboxClassifyGuard(
+          "automated_bulk",
+          inbox,
+          `Surcharge starting Dec 1\nStarting December 1, a 3% surcharge applies. No action is needed. See our ${marketing}.`
+        )
+      ).toBe("automated_bulk");
+    }
+    // Round 4 (Jan 1 2027 Bugbot): paid wording counts only when it is
+    // affirmative, unconditional, and about this invoice. Negated, future,
+    // conditional, deadline, and other-invoice wording stays billing.
+    for (const unpaid of [
+      "Please ensure this invoice is paid on time.",
+      "This invoice must be paid on or before Friday.",
+      "Payment is due on receipt; this invoice is paid on receipt terms.",
+      "This invoice is paid by Friday.",
+      "Prior invoices were paid.",
+      "Your invoices were paid last month.",
+      "Payment of 480.00 USD was not received.",
+      "Payment of 480.00 USD must still be received.",
+      "Your payment will be received shortly.",
+      "This invoice is not marked as paid.",
+      "This invoice will be marked as paid once payment clears.",
+      "This invoice is yet to be marked as paid.",
+      "This invoice is not paid in full.",
+      "This invoice was never marked as paid.",
+      "No payment received yet.",
+      "Unless this invoice was paid, please pay now.",
+      "When this invoice is paid, we will close it.",
+      "Once payment is received, we will close it.",
+      "Provided that this invoice was paid, please disregard.",
+      "In case this invoice was paid, please disregard.",
+      "Should it be paid already, please disregard."
+    ]) {
+      expect(
+        choiceAfterInboxClassifyGuard(
+          "automated_important",
+          inbox,
+          `Invoice 4021\nAmount due 480.00 USD, due date Friday. ${unpaid}`
+        )
+      ).toBe("billing");
+    }
+    // A conditional clause strip removes only that clause, so later paid
+    // proof on the same line still counts, as do dated paid statements.
+    for (const paid of [
+      "If you have questions about this invoice, it is paid in full.",
+      "If you need help, here is your receipt.",
+      "Invoice 4021 paid on Dec 1.",
+      "Invoice 4021 was paid by Friday.",
+      "These charges were paid."
+    ]) {
+      expect(
+        choiceAfterInboxClassifyGuard(
+          "automated_important",
+          inbox,
+          `Invoice 4021\n${paid} Amount due 480.00 USD, due date Friday.`
+        )
+      ).toBe("automated_important");
+    }
+    // Zero counts only as the due amount value, never a zero elsewhere.
+    for (const text of [
+      "Invoice 4021\nAmount due in 0 days is 480.00 USD, due date Friday.",
+      "Invoice 4021\nAmount due 480.00 USD with 0 late fee, due date Friday."
+    ]) {
+      expect(choiceAfterInboxClassifyGuard("automated_important", inbox, text)).toBe(
+        "billing"
+      );
+    }
+    for (const zero of ["Amount due = $0", "Amount due of 0.00 USD", "Amount due is: $0"]) {
+      expect(
+        choiceAfterInboxClassifyGuard(
+          "automated_important",
+          inbox,
+          `Invoice 4021\n${zero}. Due date Friday.`
+        )
+      ).toBe("automated_important");
+    }
+    // Sale wording is marketing as a noun phrase, but sales as a team,
+    // rep, department, tax, or point of sale never blocks the rescue.
+    for (const marketing of ["holiday sale", "flash sale", "sale of the year"]) {
+      expect(
+        choiceAfterInboxClassifyGuard(
+          "automated_bulk",
+          inbox,
+          `Surcharge starting Dec 1\nStarting December 1, a 3% surcharge applies. No action is needed. See our ${marketing}.`
+        )
+      ).toBe("automated_bulk");
+    }
+    for (const notMarketing of [
+      "sales rep",
+      "sales department",
+      "sales tax",
+      "point of sale"
+    ]) {
+      expect(
+        choiceAfterInboxClassifyGuard(
+          "automated_bulk",
+          inbox,
+          `Surcharge starting Dec 1\nStarting December 1, a 3% surcharge applies. No action is needed. Questions about ${notMarketing} charges are welcome.`
+        )
+      ).toBe("automated_notice");
+    }
+    // Round 5 (Jan 1 2027 Loupe): bare receipt is not paid proof. Unpaid
+    // terms that mention receipt, and receipt records wording, stay
+    // billing, even when a document phrase is vetoed by a preceding
+    // of, from, after, upon, or on, or by due-within or net terms in
+    // the same clause.
+    for (const unpaid of [
+      "Payment due within 30 days of receipt.",
+      "Net 30 from receipt of this invoice.",
+      "Keep this for your receipt records.",
+      "Copy of receipt for this invoice is enclosed.",
+      "Counting from receipt for this invoice, terms apply.",
+      "Pay after receipt for this invoice.",
+      "Pay upon receipt for this invoice.",
+      "Pay on receipt for this invoice.",
+      "Your receipt terms state payment due within 30 days.",
+      "Net 30 terms on your receipt apply.",
+      "Your receipt shows net 30 terms."
+    ]) {
+      expect(
+        choiceAfterInboxClassifyGuard(
+          "automated_important",
+          inbox,
+          `Invoice 4021\nAmount due 480.00 USD, due date Friday. ${unpaid}`
+        )
+      ).toBe("billing");
+    }
+    // Receipt as a document still counts as paid in each listed form.
+    for (const paid of [
+      "Here is your receipt.",
+      "Your receipt is attached.",
+      "Receipt from Acme is attached.",
+      "Receipt for your order is attached.",
+      "Receipt #4021 is attached.",
+      "Payment receipt is attached."
+    ]) {
+      expect(
+        choiceAfterInboxClassifyGuard(
+          "automated_important",
+          inbox,
+          `Invoice 4021\n${paid} Amount due 480.00 USD, due date Friday.`
+        )
+      ).toBe("automated_important");
+    }
+  });
+
+  // Round 6 (Jan 1 2027 Bugbot): one test per unresolved review thread.
+  const round6Inbox = [
+    { value: "billing" },
+    { value: "automated_important" },
+    { value: "automated_notice" },
+    { value: "automated_bulk" }
+  ];
+  const round6Bill = (line: string) =>
+    choiceAfterInboxClassifyGuard(
+      "automated_important",
+      round6Inbox,
+      `Invoice 4021\nAmount due 480.00 USD, due date Friday. ${line}`
+    );
+  const round6Notice = (line: string) =>
+    choiceAfterInboxClassifyGuard(
+      "automated_bulk",
+      round6Inbox,
+      `Surcharge starting Dec 1\nStarting December 1, a 3% surcharge applies. No action is needed. ${line}`
+    );
+
+  it("round 6: Invoice No is a number, not a negation (thread 5117832115)", () => {
+    expect(round6Bill("Invoice No 4021 was paid.")).toBe("automated_important");
+    expect(round6Bill("Invoice No: 4021 is paid in full.")).toBe("automated_important");
+  });
+
+  it("round 6: ordinary sales wording is not marketing (thread 5117832121)", () => {
+    expect(round6Notice("It applies to all sales.")).toBe("automated_notice");
+    expect(round6Notice("It applies to sales orders.")).toBe("automated_notice");
+    expect(round6Notice("Questions: sales@example.com.")).toBe("automated_notice");
+  });
+
+  it("round 6: should-you disclaimer is conditional (thread 5117832124)", () => {
+    expect(round6Bill("Should you have already paid, please disregard this notice.")).toBe(
+      "billing"
+    );
+  });
+
+  it("round 6: zero due after intervening words (thread 5117832127)", () => {
+    expect(round6Bill("Amount due today $0.00.")).toBe("automated_important");
+    expect(round6Bill("Amount due today is $0.00.")).toBe("automated_important");
+  });
+
+  it("round 6: provided participle keeps paid proof (thread 5117832130)", () => {
+    expect(round6Bill("The invoice provided was paid.")).toBe("automated_important");
+  });
+
+  it("round 6: number abbreviations never negate paid proof (thread 5117875287)", () => {
+    for (const line of [
+      "Inv No 4021 was paid.",
+      "Order No 4021 was paid.",
+      "Account No 4021 was paid.",
+      "Ref No 4021 was paid.",
+      "# No 4021 was paid."
+    ]) {
+      expect(round6Bill(line)).toBe("automated_important");
+    }
+    // A real negation still counts.
+    expect(round6Bill("No payment received yet.")).toBe("billing");
+  });
+
+  it("round 6: dated payment deadlines are not settled (thread 5117875293)", () => {
+    for (const line of [
+      "Please ensure this invoice is paid by the 15th.",
+      "Please ensure this invoice is paid by January 15.",
+      "Please ensure this invoice is paid by next Friday."
+    ]) {
+      expect(round6Bill(line)).toBe("billing");
+    }
+  });
+
+  it("round 6: thank you for your payment is paid (thread 5117875298)", () => {
+    expect(round6Bill("Thank you for your payment.")).toBe("automated_important");
+  });
+
+  it("round 6: decimal points do not split clauses (thread 5117875304)", () => {
+    expect(round6Bill("Your previous balance of 480.00 USD was paid.")).toBe("billing");
+    // Clause boundaries at the very start or end of the text still work.
+    expect(
+      choiceAfterInboxClassifyGuard(
+        "automated_important",
+        round6Inbox,
+        ".Paid in full. Invoice 4021 amount due 480 USD, due date Friday."
+      )
+    ).toBe("automated_important");
+    expect(round6Bill("Balance 480.Paid in full.")).toBe("automated_important");
+  });
+
+  it("round 6: paid questions are not settlement (thread 5117875311)", () => {
+    expect(round6Bill("Have you already paid?")).toBe("billing");
+    expect(round6Bill("Was this invoice paid?")).toBe("billing");
+    expect(round6Bill("Is it paid?")).toBe("billing");
+  });
+
+  it("round 6: nonconditional when and provided keep proof (thread 5117875314)", () => {
+    expect(round6Bill("This shows the date when the invoice was paid.")).toBe(
+      "automated_important"
+    );
+    expect(round6Bill("The receipt provided with this note confirms it was paid.")).toBe(
+      "automated_important"
+    );
+    // Conditional forms still strip.
+    expect(round6Bill("When this invoice is paid, we will close it.")).toBe("billing");
+    expect(round6Bill("Provided that this invoice was paid, please disregard.")).toBe(
+      "billing"
+    );
+    expect(round6Bill("Provided you have already paid, please disregard.")).toBe("billing");
+  });
+
+  it("round 6: past due invoice has been paid (thread 5117875316)", () => {
+    expect(round6Bill("Your past due invoice has been paid.")).toBe("automated_important");
+    expect(round6Bill("Your past invoices were paid.")).toBe("billing");
+  });
+
+  it("round 6: parenthesized zero due is zero (thread 5117875323)", () => {
+    expect(round6Bill("Amount due ($0.00).")).toBe("automated_important");
+    expect(round6Bill("Amount due is ($0.00).")).toBe("automated_important");
+  });
+
+  it("round 6: sales orders and sales invoice are not marketing (thread 5117875327)", () => {
+    expect(round6Notice("It appears on sales orders.")).toBe("automated_notice");
+    expect(round6Notice("It appears on each sales invoice.")).toBe("automated_notice");
+    // Promotional sale phrases still block the rescue.
+    for (const line of [
+      "Our holiday sale is on.",
+      "Our flash sale is on.",
+      "The sale ends Friday.",
+      "Widgets are on sale.",
+      "Get 20 percent off."
+    ]) {
+      expect(round6Notice(line)).toBe("automated_bulk");
+    }
   });
 
   it("falls back to unclear on hallucinated values, missing keys, and junk", () => {
