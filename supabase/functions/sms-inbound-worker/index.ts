@@ -82,6 +82,11 @@ import {
 import { escalateToHuman } from "../_shared/needs_human.ts";
 import { sendCustomerReplyAlert } from "../_shared/customer_reply_alert.ts";
 import {
+  decideSmsNotifyOnlyInbound,
+  resolveSmsNotifyOnly,
+  type SmsNotifyOnlyResolution
+} from "../_shared/sms_notify_only.ts";
+import {
   SMS_SUPPRESSED_BACKSTOP_GRACE_MS,
   SMS_SUPPRESSED_BACKSTOP_TASK_TYPE,
   suppressedSmsCallControlIdsFromStepResults,
@@ -2108,6 +2113,17 @@ serve(async (req: Request) => {
       continue;
     }
 
+    // Business-wide notify-only SMS mode, resolved once per customer job
+    // before any reply branch. Staff jobs never read it: their handling
+    // is unchanged. A read failure is carried, not guessed; the gate
+    // below requeues bounded rather than replying while the mode is
+    // unknown, so a settings blip cannot auto-reply for a notify-only
+    // tenant. The burst close still runs first so a coalesced burst
+    // alerts with its full text and closes as one job.
+    const notifyOnly: SmsNotifyOnlyResolution = job.staff_kind
+      ? { enabled: false, readFailed: false }
+      : await resolveSmsNotifyOnly(supabase, job.business_id);
+
     // Quiet window. A burst from one contact is one reply. `wait` means a
     // newer text slid the window and the claim is already back to pending.
     // `skip` means the row is no longer ours. An empty reply (lookup
@@ -2240,7 +2256,8 @@ serve(async (req: Request) => {
             inboundPreview: userText.slice(0, 200),
             jobId: job.id,
             notifyUrl: `${supabaseUrl}/functions/v1/notifications`,
-            bearer: serviceKey
+            bearer: serviceKey,
+            forceNotifyOnly: notifyOnly.enabled
           });
           await telemetryRecord(supabase, "sms_worker_killswitch", {
             job_id: job.id,
@@ -2280,7 +2297,8 @@ serve(async (req: Request) => {
               inboundPreview: userText.slice(0, 200),
               jobId: job.id,
               notifyUrl: `${supabaseUrl}/functions/v1/notifications`,
-              bearer: serviceKey
+              bearer: serviceKey,
+              forceNotifyOnly: notifyOnly.enabled
             });
             processed += 1;
             continue;
@@ -2349,7 +2367,8 @@ serve(async (req: Request) => {
               inboundPreview: userText.slice(0, 200),
               jobId: job.id,
               notifyUrl: `${supabaseUrl}/functions/v1/notifications`,
-              bearer: serviceKey
+              bearer: serviceKey,
+              forceNotifyOnly: notifyOnly.enabled
             });
             processed += 1;
             continue;
@@ -2385,7 +2404,8 @@ serve(async (req: Request) => {
               inboundPreview: userText.slice(0, 200),
               jobId: job.id,
               notifyUrl: `${supabaseUrl}/functions/v1/notifications`,
-              bearer: serviceKey
+              bearer: serviceKey,
+              forceNotifyOnly: notifyOnly.enabled
             });
             if (capped) {
               await sendCapAlertOnce(supabase, {
@@ -2496,8 +2516,10 @@ serve(async (req: Request) => {
             // the Safe-Mode forward above already put the text on the owner's
             // phone (no second "what would you like me to say?" SMS), so just
             // record the routable prompt. Best-effort + idempotent on job id;
-            // the webhook's relay path runs in Safe Mode too.
-            if (!job.staff_kind) {
+            // the webhook's relay path runs in Safe Mode too. Notify-only
+            // creates no relay prompt: the forward above is the owner
+            // notification, and nothing is staged for a customer send.
+            if (!job.staff_kind && !notifyOnly.enabled) {
               const { data: smContact } = await supabase
                 .from("contacts")
                 .select("sms_reply_mode")
@@ -2609,7 +2631,8 @@ serve(async (req: Request) => {
         inboundPreview: userText.slice(0, 200),
         jobId: job.id,
         notifyUrl: `${supabaseUrl}/functions/v1/notifications`,
-        bearer: serviceKey
+        bearer: serviceKey,
+        forceNotifyOnly: notifyOnly.enabled
       });
     }
 
@@ -2626,7 +2649,10 @@ serve(async (req: Request) => {
     // the result, which is how a failed review still produced a "removed
     // you" reply (Susan Nelson, Nov 4).
     let dncReview: DoNotContactPostResult | null = null;
-    if (!explicitStop && !job.staff_kind && fromE164 && userText.trim()) {
+    // Notify-only means no AI turn for this inbound at all, so the
+    // classifier review is skipped too; an explicit-stop regex hit
+    // still settles below because compliance handling is not optional.
+    if (!explicitStop && !notifyOnly.enabled && !job.staff_kind && fromE164 && userText.trim()) {
       const platformBase =
         Deno.env.get("PLATFORM_PUBLIC_BASE_URL") ??
         Deno.env.get("AIFLOW_PLATFORM_URL") ??
@@ -2864,6 +2890,101 @@ serve(async (req: Request) => {
         job_id: job.id,
         business_id: job.business_id,
         persisted
+      });
+      processed += 1;
+      continue;
+    }
+
+    // Business-wide notify-only gate. This is the worker-side backstop
+    // for every path that can still produce a default reply here: the
+    // normal Rowboat turn, a wait_for_reply resume that did not own the
+    // turn, a coalesced burst, a backstop-reopened row, a Safe Mode
+    // deferral that fell through, and a fallback-closed suppressed row
+    // the branch below would requeue for a reply. It sits after the
+    // Safe Mode forward, the owner alert, and explicit-stop compliance,
+    // and before the intent/hold branches and the AiFlow suppression
+    // branch, so the owner is paged once and no requeue or reopen
+    // below can resurrect a reply. The owner was already paged once
+    // above (forced, deduped, coalesced); a Safe Mode forward that
+    // succeeded already put the text on the owner's phone and never
+    // reaches here. Flow runs, cadence parks, and scheduled outbound
+    // are untouched: only this inbound job closes, with no AI turn and
+    // no customer send.
+    if (!job.staff_kind && (notifyOnly.enabled || notifyOnly.readFailed)) {
+      const decision = decideSmsNotifyOnlyInbound({
+        enabled: notifyOnly.enabled,
+        staffKind: job.staff_kind,
+        path: multiPartBurst
+          ? "coalesced_burst"
+          : job.suppress_reply
+            ? "fallback_requeue"
+            : "default_rowboat"
+      });
+      if (notifyOnly.readFailed && job.attempt_count < MAX_ATTEMPTS) {
+        // Mode unknown: hand the job back bounded rather than guessing
+        // either way. A later claim re-reads the setting; the owner
+        // alert above already fired under the normal opt-in rules.
+        await supabase
+          .from("sms_inbound_jobs")
+          .update({
+            status: "pending",
+            processing_started_at: null,
+            last_error: "notify_only_read_failed",
+            updated_at: new Date().toISOString()
+          })
+          .eq("id", job.id)
+          .eq("status", "processing");
+        await telemetryRecord(supabase, "sms_worker_notify_only_read_failed", {
+          job_id: job.id,
+          business_id: job.business_id,
+          attempt: job.attempt_count
+        });
+        processed += 1;
+        continue;
+      }
+      if (notifyOnly.readFailed) {
+        // Out of retry budget with the mode still unknown: page the
+        // owner forced (dedupe/coalesce still bound it to once) and
+        // close without a reply. Silence plus no reply is the one
+        // outcome notify-only exists to prevent.
+        await sendCustomerReplyAlert(supabase, {
+          businessId: job.business_id,
+          contactE164: fromE164,
+          inboundPreview: userText.slice(0, 200),
+          jobId: job.id,
+          notifyUrl: `${supabaseUrl}/functions/v1/notifications`,
+          bearer: serviceKey,
+          forceNotifyOnly: true
+        });
+      }
+      await supabase.rpc("complete_sms_inbound_job", {
+        p_job_id: job.id,
+        p_status: "done",
+        p_telnyx_outbound_message_id: null,
+        p_rowboat_conversation_id: null,
+        p_last_error: notifyOnly.readFailed ? "notify_only_read_failed" : "notify_only_sms"
+      });
+      await clearJobReplyCache(supabase, job.id);
+      if (fromE164) {
+        const { error: stampErr } = await supabase
+          .from("sms_inbound_jobs")
+          .update({ customer_e164: fromE164 })
+          .eq("id", job.id)
+          .is("customer_e164", null);
+        if (stampErr) console.error("notify-only customer_e164 stamp", stampErr);
+        const { error: memErr } = await supabase.rpc("record_customer_interaction", {
+          p_business_id: job.business_id,
+          p_customer_e164: fromE164,
+          p_channel: "sms",
+          p_display_name: null
+        });
+        if (memErr) console.error("record_customer_interaction (notify-only sms)", memErr);
+      }
+      await telemetryRecord(supabase, "sms_worker_notify_only", {
+        job_id: job.id,
+        business_id: job.business_id,
+        suppress_customer_reply: decision.suppressCustomerReply,
+        read_failed: notifyOnly.readFailed
       });
       processed += 1;
       continue;

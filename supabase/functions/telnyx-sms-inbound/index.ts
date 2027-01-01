@@ -245,6 +245,7 @@ import {
   isPromptFresh,
   isRelayableOwnerReply
 } from "../_shared/contact_reply_mode.ts";
+import { resolveSmsNotifyOnly } from "../_shared/sms_notify_only.ts";
 import {
   claimUnownedLeadAlert,
   findLiveUnownedAlertsFor,
@@ -8383,7 +8384,21 @@ serve(async (req: Request) => {
         });
     const suppressingRunQueued = evalOutcome.suppressingRunQueued;
 
-    if (suppressingRunQueued || waitOwnsCoworker) {
+    // Business-wide notify-only SMS mode: deterministic per-business
+    // setting, never trigger matching. A customer inbound for a
+    // notify-only business stamps the reply decision suppressed and
+    // final here, whether or not any flow matched or a wait resumed,
+    // so the unsuppress/reopen branch below never runs for it. Wait
+    // resume, stop/pause on response, goal events, and flow enqueue
+    // above already ran exactly as before: the flow is kept, cadence
+    // parks stay parked, and scheduled outbound is untouched. The
+    // worker pages the owner once and closes the job with no AI turn.
+    // A settings read failure stamps nothing: the row unsuppresses as
+    // today and the worker gate re-reads the setting before any reply,
+    // requeueing bounded while the mode is unknown.
+    const notifyOnly = await resolveSmsNotifyOnly(supabase, businessId);
+
+    if (suppressingRunQueued || waitOwnsCoworker || notifyOnly.enabled) {
       // A flow owns the turn. Stamp the decision final and record the
       // owning runs so the claim gate releases the row and the backstop
       // sweep can verify the owner replied or alerted the team. The row
