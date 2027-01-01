@@ -217,6 +217,7 @@ import {
   buildClassifyPrompt,
   buildExtractionPrompt,
   choiceAfterInboxClassifyGuard,
+  inboxClassifyGuardText,
   choiceAfterOutreachReplyGuard,
   CLASSIFY_UNCLEAR,
   parseClassifyChoice,
@@ -12509,10 +12510,15 @@ async function classifyStep(
       }
     }
   }
+  // The inbox guard scans the current message only (trigger.newestText is
+  // the newest subject plus body), never action.text: that is the classify
+  // window with prior-thread context and attachment names, which could
+  // trigger or veto the rescue for the newest message. No newestText, no
+  // rescue.
   const choice = choiceAfterInboxClassifyGuard(
     choiceAfterOutreachReplyGuard(parsed, action.categories, action.text),
     action.categories,
-    action.text
+    inboxClassifyGuardText(scope.trigger.newestText)
   );
   scope.vars[action.saveAs] = choice;
   const platformIntent = await recordFlowPlatformIntent(

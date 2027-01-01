@@ -6,6 +6,7 @@ import {
   CLASSIFY_UNCLEAR,
   parseClassifyChoice,
   choiceAfterInboxClassifyGuard,
+  inboxClassifyGuardText,
   choiceAfterOutreachReplyGuard,
   OUTREACH_REPLY_MARKER,
   buildNowScope,
@@ -1493,6 +1494,53 @@ describe("buildClassifyPrompt / parseClassifyChoice", () => {
         "automated_bulk",
         inbox.filter((category) => category.value !== "automated_notice"),
         surcharge
+      )
+    ).toBe("automated_bulk");
+    // Round 2 (Jan 1 2027 Bugbot): a conditional already-paid disclaimer is
+    // not a paid signal, and "unpaid" still counts as unpaid.
+    expect(
+      choiceAfterInboxClassifyGuard(
+        "automated_important",
+        inbox,
+        "Your unpaid invoice 4021\nAmount due 480.00 USD, due date Friday. If you have already paid, please disregard this notice."
+      )
+    ).toBe("billing");
+    // Real paid signals still block the rescue.
+    for (const text of [
+      "Invoice 4021 paid in full\nAmount due 480.00 USD was due Friday.",
+      "Invoice 4021\nPayment successful. Amount due 480.00 USD, due date Friday.",
+      "Invoice 4021\nAmount due: $0.00. Due date Friday."
+    ]) {
+      expect(choiceAfterInboxClassifyGuard("automated_important", inbox, text)).toBe(
+        "automated_important"
+      );
+    }
+    // The guard reads the current message only: a prior paid snippet in the
+    // classify window never reaches it, and with no current text there is
+    // no rescue at all.
+    expect(inboxClassifyGuardText(bill)).toBe(bill);
+    expect(inboxClassifyGuardText("")).toBeNull();
+    expect(inboxClassifyGuardText(undefined)).toBeNull();
+    expect(inboxClassifyGuardText(42)).toBeNull();
+    expect(choiceAfterInboxClassifyGuard("automated_important", inbox, null)).toBe(
+      "automated_important"
+    );
+    expect(choiceAfterInboxClassifyGuard("automated_bulk", inbox, null)).toBe("automated_bulk");
+    // Marketing words need trailing boundaries: sales and prompt are not
+    // marketing, so this surcharge notice is still rescued.
+    expect(
+      choiceAfterInboxClassifyGuard(
+        "automated_bulk",
+        inbox,
+        "Surcharge starting Dec 1\nStarting December 1, a 3% surcharge applies to all orders. No action is needed. Questions? Our sales team offers prompt service."
+      )
+    ).toBe("automated_notice");
+    // A real promo still stays bulk.
+    expect(
+      choiceAfterInboxClassifyGuard(
+        "automated_bulk",
+        inbox,
+        "Surcharge promo starting Dec 1\nStarting December 1, a 3% surcharge applies. No action is needed. Unsubscribe any time."
       )
     ).toBe("automated_bulk");
   });

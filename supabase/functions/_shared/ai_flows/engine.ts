@@ -1177,6 +1177,18 @@ export function choiceAfterOutreachReplyGuard(
 }
 
 /**
+ * The text the inbox classify guard may scan: the current message's subject
+ * and body only (trigger.newestText), never the classify window. The window
+ * prepends relationship hints and prior snippets and appends attachment
+ * names, so older mail or a filename could trigger or veto the rescue for
+ * the newest message. Null when the current message text is unavailable,
+ * and the guard then rescues nothing.
+ */
+export function inboxClassifyGuardText(newestText: unknown): string | null {
+  return typeof newestText === "string" && newestText !== "" ? newestText : null;
+}
+
+/**
  * Deterministic rescue for two HQ inbox tiers the live model drifts on
  * (NCPO-148, Dec 31 2026 nightly): an unpaid invoice with an amount due and
  * a due date is billing even when stage 2 said automated_important (stage 3
@@ -1186,13 +1198,19 @@ export function choiceAfterOutreachReplyGuard(
  * construction: paid receipts, add-payment-method deadlines, hosting
  * notices, and failed/declined charges never move into billing here, and
  * marketing never leaves bulk. Only fires when the target tier exists in
- * the author's category set, so other flows are untouched.
+ * the author's category set, so other flows are untouched. Scans the
+ * current message only (see inboxClassifyGuardText); null text rescues
+ * nothing. A conditional "if you have already paid, please disregard" is
+ * not a paid signal: only real ones (receipt, payment received, processed
+ * or successful, paid in full, thanks for your payment, amount due 0.00)
+ * exclude a bill.
  */
 export function choiceAfterInboxClassifyGuard(
   choice: string,
   categories: { value: string }[],
-  text: string
+  text: string | null
 ): string {
+  if (text === null) return choice;
   const has = (value: string) => categories.some((category) => category.value === value);
   if (choice === "automated_important" && has("billing")) {
     const unpaidInvoice =
@@ -1200,9 +1218,10 @@ export function choiceAfterInboxClassifyGuard(
       /\b(amount|balance|total)\s+due\b[^.\n]*(\d|usd|\$)/i.test(text) &&
       /\b(due\s+(in|on|by)|pay\s+by|payment\s+due|due\s+date)\b/i.test(text);
     const excluded =
-      /\b(receipt|paid|payment\s+(received|processed|successful)|thanks\s+for\s+your\s+payment)\b/i.test(
+      /\b(receipt|paid\s+in\s+full|payment\s+(received|processed|successful)|thanks\s+for\s+your\s+payment)\b/i.test(
         text
       ) ||
+      /\b(amount|balance|total)\s+due\s*:?\s*(\$|usd\s*)?0(\.00)?\b/i.test(text) ||
       /\b(add|update)\b[^.\n]*\bpayment\s+method\b/i.test(text) ||
       /\b(hosting|hostinger|kvm|vps|server)\b/i.test(text) ||
       /\b(failed|declined)\b/i.test(text);
@@ -1218,8 +1237,11 @@ export function choiceAfterInboxClassifyGuard(
       /\b(no\s+action\s+(is\s+)?(needed|required)|nothing\s+(for\s+you\s+)?to\s+do)\b/i.test(
         text
       );
+    // Trailing boundaries too: "sales" and "prompt" are not marketing.
     const marketing =
-      /\b(sale|discount|promo|promotion|newsletter|shop\s+now|unsubscribe|save\s+\d)/i.test(text);
+      /\b(sale|discount|promo|promotion|newsletter|shop\s+now|unsubscribe|save\s+\d+)\b/i.test(
+        text
+      );
     if (changeNotice && asksNothing && !marketing) return "automated_notice";
   }
   return choice;
