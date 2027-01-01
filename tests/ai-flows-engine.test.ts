@@ -1709,6 +1709,49 @@ describe("buildClassifyPrompt / parseClassifyChoice", () => {
         )
       ).toBe("automated_notice");
     }
+    // Round 5 (Jan 1 2027 Loupe): bare receipt is not paid proof. Unpaid
+    // terms that mention receipt, and receipt records wording, stay
+    // billing, even when a document phrase is vetoed by a preceding
+    // of, from, after, upon, or on, or by due-within or net terms in
+    // the same clause.
+    for (const unpaid of [
+      "Payment due within 30 days of receipt.",
+      "Net 30 from receipt of this invoice.",
+      "Keep this for your receipt records.",
+      "Copy of receipt for this invoice is enclosed.",
+      "Counting from receipt for this invoice, terms apply.",
+      "Pay after receipt for this invoice.",
+      "Pay upon receipt for this invoice.",
+      "Pay on receipt for this invoice.",
+      "Your receipt terms state payment due within 30 days.",
+      "Net 30 terms on your receipt apply.",
+      "Your receipt shows net 30 terms."
+    ]) {
+      expect(
+        choiceAfterInboxClassifyGuard(
+          "automated_important",
+          inbox,
+          `Invoice 4021\nAmount due 480.00 USD, due date Friday. ${unpaid}`
+        )
+      ).toBe("billing");
+    }
+    // Receipt as a document still counts as paid in each listed form.
+    for (const paid of [
+      "Here is your receipt.",
+      "Your receipt is attached.",
+      "Receipt from Acme is attached.",
+      "Receipt for your order is attached.",
+      "Receipt #4021 is attached.",
+      "Payment receipt is attached."
+    ]) {
+      expect(
+        choiceAfterInboxClassifyGuard(
+          "automated_important",
+          inbox,
+          `Invoice 4021\n${paid} Amount due 480.00 USD, due date Friday.`
+        )
+      ).toBe("automated_important");
+    }
   });
 
   it("falls back to unclear on hallucinated values, missing keys, and junk", () => {

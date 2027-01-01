@@ -1189,7 +1189,7 @@ export function inboxClassifyGuardText(newestText: unknown): string | null {
 }
 
 const PAID_SIGNAL =
-  /\b(?:receipt|paid\s+in\s+full|already\s+paid|(?:has\s+been|have\s+been|was|were|is|are)\s+paid|paid\s+on\s+(?:\d|jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b|marked\s+as\s+paid|payment\b(?:[^.,;\n]|\.(?=\d)){0,40}?\b(?:received|processed|successful)\b|thanks\s+for\s+your\s+payment)\b/gi;
+  /\b(?:your\s+receipt|receipt\s+(?:from|for)|receipt\s+#\s*\d+|payment\s+receipt|paid\s+in\s+full|already\s+paid|(?:has\s+been|have\s+been|was|were|is|are)\s+paid|paid\s+on\s+(?:\d|jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b|marked\s+as\s+paid|payment\b(?:[^.,;\n]|\.(?=\d)){0,40}?\b(?:received|processed|successful)\b|thanks\s+for\s+your\s+payment)\b/gi;
 const PAID_NEGATION =
   /\b(?:not|never|no|yet\s+to\s+be|must\s+still\s+be|will\s+be|to\s+be|should\s+be|must\s+be)\b/i;
 
@@ -1204,6 +1204,12 @@ const PAID_NEGATION =
  * mentioned as terms ("paid on receipt"), or paid wording about prior
  * or other invoices does not count. "Paid on" counts only before a date,
  * never "paid on time", "paid on or before", or "paid on receipt".
+ * Receipt counts as paid only as a document ("your receipt", "receipt
+ * from", "receipt for", "here is your receipt", "receipt #", "payment
+ * receipt"), never bare, never when receipt is preceded by of, from,
+ * after, upon, or on, never as receipt records, and never when a "due
+ * within N days" or "net N" phrase is in the same clause, so unpaid
+ * terms like "due within 30 days of receipt" stay billing.
  */
 function hasAffirmativePaidStatement(text: string): boolean {
   const unconditional = text.replace(
@@ -1240,7 +1246,22 @@ function hasAffirmativePaidStatement(text: string): boolean {
     ) {
       continue;
     }
-    if (/^receipt$/i.test(match[0]) && /\b(?:on|upon)\s+$/i.test(clause)) continue;
+    if (/\breceipt\b/i.test(match[0])) {
+      const receiptAt = match[0].toLowerCase().indexOf("receipt");
+      const beforeReceipt = clause + match[0].slice(0, receiptAt);
+      const afterClause = unconditional
+        .slice(match.index + match[0].length)
+        .split(/[.,;\n]/)[0];
+      if (
+        /\b(?:of|from|after|upon|on)\s+$/i.test(beforeReceipt) ||
+        /^\s+records?\b/i.test(afterClause) ||
+        /\b(?:due\s+within\s+\d+\s+days?|net\s+\d+)\b/i.test(
+          `${clause} ${match[0]}${afterClause}`
+        )
+      ) {
+        continue;
+      }
+    }
     return true;
   }
   return false;
