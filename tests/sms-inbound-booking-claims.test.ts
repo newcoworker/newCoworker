@@ -27,7 +27,7 @@ describe("bare-1 gate", () => {
   it("counts unique leads, not stacked alert rows, into the ambiguity ask-back", () => {
     expect(webhook).toContain("collapseOfferCandidates([");
     expect(webhook).toContain("uniqueLeads.length > 1");
-    expect(webhook).toContain("bareDigitAmbiguityText(askBackLabels(uniqueLeads))");
+    expect(webhook).toContain("bareDigitAmbiguityText(askBackLabels(uniqueLeads), replyKind)");
     expect(webhook).toContain("...bookingCandidates.map((b) => ({");
     expect(webhook).toContain("leadLabel: bookingClaimLabel(b)");
   });

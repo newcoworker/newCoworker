@@ -307,7 +307,10 @@ describe("resolveNameFirstOfferReply requires a whole-word name match", () => {
     });
     expect(resolve("Othon,1", [carlosOffer])).toEqual({ digit: "1", timeframe: "Othon" });
     expect(resolve("Glenn,1", [glennOffer])).toEqual({ digit: "1", timeframe: "Glenn" });
-    expect(resolve("Lee,2", [jamie])).toEqual({ digit: "2", timeframe: "Lee" });
+    // Round 3: a pass resolves only on the full first name or full name,
+    // so a surname alone no longer passes a lead.
+    expect(resolve("Lee,2", [jamie])).toBeNull();
+    expect(resolve("Jamie,2", [jamie])).toEqual({ digit: "2", timeframe: "Jamie" });
     expect(resolve("*Carlos, 1*", [carlosOffer])).toEqual({ digit: "1", timeframe: "Carlos" });
   });
 
@@ -558,7 +561,7 @@ describe("telnyx-sms-inbound wiring (source pins)", () => {
     // The flattening digit-first matcher is only for digit-first replies;
     // a reversed reply's match comes from its whole-word matched ids.
     expect(webhook).toContain("? resolvedNameFirstMatch(combined, nameFirstMatchedRunIds)");
-    expect(webhook).toContain(": matchOfferByLeadName(combined, claimTf.timeframe)");
+    expect(webhook).toContain(": matchNamedOfferReply(combined, claimTf.timeframe, \"1\")");
     expect(webhook).toContain("nameFirstMatchedRunIds !== null");
   });
 

@@ -706,6 +706,11 @@ import {
 } from "../_shared/ai_flows/offer_reminders.ts";
 import { ownerDirectNudgeText } from "../_shared/ai_flows/owner_direct.ts";
 import {
+  claimedTemplateAssertsSpoke,
+  decideClaimOutcome,
+  isSpokeCheckStep
+} from "../_shared/ai_flows/spoke_check.ts";
+import {
   formatContactSaid,
   loadContactSaid,
   SAID_CLAIM_MAX_ITEMS,
@@ -18920,6 +18925,11 @@ async function routeToTeamStep(
     ? (routing.tried as unknown[]).filter((x): x is string => typeof x === "string")
     : [];
   routing.tried = tried;
+  // Stamp what this step asks onto the parked run: the inbound webhook has
+  // no flow definition, and it needs to know a pending spoke check from a
+  // claim offer to word its ambiguity prompt (spoke wording, never claim
+  // wording) and to require a name on a bare "2" (see spoke_check.ts).
+  routing.spoke_check = isSpokeCheckStep(action);
 
   // Owner-direct nudge park resume: this run's awaiting_agent state is the
   // OWNER acknowledging a high-value keep-for-owner alert, not a teammate
@@ -18981,6 +18991,8 @@ async function routeToTeamStep(
     delete routing.claimed_at_ms;
     delete routing.late_claimed;
     delete routing.claim_timeframe;
+    delete routing.claim_named;
+    delete routing.spoke_check;
     scope.vars.claimed_agent = "none";
     scope.vars.claimed_agent_phone = "none";
     scope.vars.claimed_agent_eta_minutes = "0";
@@ -19019,6 +19031,18 @@ async function routeToTeamStep(
     // finalize WITHOUT replaying the steps after route_to_team. ("86" is the
     // OPPOSITE, a retroactive unclaim, handled above.)
     const lateClaim = routing.late_claim === true;
+    // A claim only means ownership. What a "1" means depends on the step
+    // it answered, never on the reply form: on a spoke-check step it is a
+    // spoke yes, bare or named ("1, <name>" picks which lead when several
+    // spoke checks are pending); on a claim offer it sets ownership only,
+    // with a neutral owner notice and claimed_agent left "none" when the
+    // claimed template asserts they spoke (Dec 25 2026). See spoke_check.ts.
+    const claimOutcome = decideClaimOutcome({
+      spokeCheck: isSpokeCheckStep(action),
+      claimedAssertsSpoke: claimedTemplateAssertsSpoke(action),
+      namedClaim: routing.claim_named === true,
+      lateClaim
+    });
     // Who the claim finalizes as: the claim record outranks the park
     // fields (see resolveClaimAttribution in _shared/ai_flows/routing.ts).
     // A dashboard claim on a still-live single offer leaves the original
@@ -19055,7 +19079,9 @@ async function routeToTeamStep(
     // Engine-provided var so LATER steps can gate on "a teammate accepted" via
     // `when: { var: "claimed_agent", notEquals: "none" }`. Mirrors routing into
     // scope.vars (which `when` guards read). Name preferred, phone as fallback.
-    scope.vars.claimed_agent = claimedName || claimedBy || "none";
+    scope.vars.claimed_agent = claimOutcome.claimedAgentIsNone
+      ? "none"
+      : claimedName || claimedBy || "none";
     // The claimer's E.164 (so a later wait_for_reply can park on THEIR next
     // text) and their stated ETA as whole minutes ("0" when absent/vague),
     // parsed here, while the timeframe is still in hand before it's cleared.
@@ -19071,6 +19097,8 @@ async function routeToTeamStep(
     delete routing.late_claim;
     delete routing.step_index;
     delete routing.claim_timeframe;
+    delete routing.claim_named;
+    delete routing.spoke_check;
     // Legacy per-flow reply digits (tf_digit / late_digit) are gone: "1"
     // claims and "2" passes universally. Scrub any stamp left by an old
     // deploy so no stored run keeps a digit the webhook no longer honors.
@@ -19084,18 +19112,19 @@ async function routeToTeamStep(
     // notice and its email twin, so a custom template that over-claims
     // ("the AI has stopped working this lead") is corrected at send time.
     const claimNoticeFacts = await readClaimNoticeFacts(supabase, run, scope, claimedBy);
-    // A late claim must not render the flow's spoke-check template. That
-    // copy ("confirmed they spoke") is only true for an on-time live claim.
+    // A late claim, and a claim offer whose template asserts they spoke,
+    // must not render that template. That copy ("confirmed they spoke")
+    // is only true for a "1" answering the spoke question on time.
     // The platform line is neutral, and it still goes out when the flow has
     // no template, so the owner hears that the lead was taken.
-    if (lateClaim) {
+    if (claimOutcome.neutralNotice) {
       let body = lateClaimOwnerNotice(claimerLabel, leadLabel);
       if (claimTimeframe) body += `\nETA to contact lead: ${claimTimeframe}`;
       await sendOwnerSms(
         supabase,
         run,
         correctClaimNotice(body, claimNoticeFacts),
-        `aiflow-late-claimed:${run.id}`
+        lateClaim ? `aiflow-late-claimed:${run.id}` : `aiflow-claimed:${run.id}`
       );
     } else if (action.claimedNotifyTemplate) {
       let body = renderTemplate(
@@ -19117,7 +19146,7 @@ async function routeToTeamStep(
     // BOTH on-time and late claims, so the inbox record is corrected even
     // when the earlier "no one claimed" notice already went out.
     if (action.claimedNotifyEmail) {
-      let emailBody = lateClaim
+      let emailBody = claimOutcome.neutralNotice
         ? lateClaimOwnerNotice(claimerLabel, leadLabel)
         : action.claimedNotifyTemplate
           ? renderTemplate(
@@ -19218,6 +19247,9 @@ async function routeToTeamStep(
       // arrives as a "1" on a lapsed offer. The old label taught owners the
       // wrong digit.
       `lead ${lateClaim ? "claimed late by" : "claimed by"} ${claimedName || claimedBy}` +
+        (claimOutcome.claimedAgentIsNone
+          ? " (ownership only, spoke not confirmed)"
+          : "") +
         (claimTimeframe ? ` (ETA: ${claimTimeframe})` : "")
     );
     // Goal Events: a claim may jump the lead's OTHER parked/queued runs (e.g.
@@ -20012,6 +20044,10 @@ async function remindOrOwnerFallback(
     // A HomeLight reminder while the contact details are still missing says
     // they are pending from HomeLight, never "none", and names the confirmed
     // claim so the team knows the lead is already theirs to work.
+    // A spoke-check step asks whether they spoke, so its reminder repeats
+    // that question. The generic claim copy here invited a claim reply to
+    // a spoke question (Dec 25 2026): a claim only means ownership.
+    const spokeCheck = isSpokeCheckStep(action);
     let reminder = reminderText({
       leadLabel,
       leadPhone,
@@ -20020,7 +20056,8 @@ async function remindOrOwnerFallback(
       intervalMinutes: config.intervalMinutes,
       ownerLabel,
       details,
-      claimHint: reminderClaimHint(pendingForAgent, leadShortLabel(leadLabel))
+      claimHint: reminderClaimHint(pendingForAgent, leadShortLabel(leadLabel)),
+      kind: spokeCheck ? "spoke_check" : "claim"
     });
     // The authored detailsTemplate is rendered into the reminder above,
     // so it rides along as the template: a details line referencing one

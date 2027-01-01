@@ -15,7 +15,8 @@ import {
   askBackLabels,
   leadLabelFromVars,
   leadPhoneFromVars,
-  matchOfferByLeadName,
+  isOfferAnswerText,
+  matchNamedOfferReply,
   normalizeLeadName,
   type OfferCandidate
 } from "./offer_identity.ts";
@@ -50,6 +51,13 @@ export type ExpiredClaimHit = {
   /** True when CALL can rewind this run onto the warm-call step. */
   warmRestart: boolean;
   stepIndex: number;
+  /**
+   * The parked step asked "did you speak". Name matching for it keeps
+   * the strict full first-name or full-name rule, so a prefix or
+   * surname the live strict matcher rejected cannot resolve the same
+   * lead here (Bugbot, PR #2599 round 4).
+   */
+  spokeCheck: boolean;
 };
 
 export type ExpiredClaimResolution =
@@ -111,6 +119,7 @@ export function applyWarmCallRestart(routing: OfferRouting, from: string): numbe
   routing.reply_from = from;
   routing.offered = from;
   delete routing.claim_timeframe;
+  delete routing.claim_named;
   delete routing.pass_reason;
   delete routing.expired_call_prompt_at_ms;
   delete routing.expired_call_owner_e164;
@@ -179,7 +188,8 @@ function candidateOf(
     phone: leadPhoneFromVars(varsOf(context)).replace(/\D/g, ""),
     expiredAtMs,
     warmRestart: routing.warm_call === true && stepIndex >= 0,
-    stepIndex
+    stepIndex,
+    spokeCheck: routing.spoke_check === true
   };
 }
 
@@ -226,7 +236,12 @@ function storedNameIsPrefix(label: string, query: string): boolean {
 }
 
 function toOffer(hit: ExpiredClaimHit): OfferCandidate {
-  return { runId: hit.run.id, leadLabel: hit.label, leadPhone: hit.phone };
+  return {
+    runId: hit.run.id,
+    leadLabel: hit.label,
+    leadPhone: hit.phone,
+    spokeCheck: hit.spokeCheck
+  };
 }
 
 function pickNamed(
@@ -236,9 +251,10 @@ function pickNamed(
   | { kind: "one"; hit: ExpiredClaimHit }
   | { kind: "ambiguous"; labels: string[] }
   | { kind: "none" } {
-  const named = matchOfferByLeadName(
+  const named = matchNamedOfferReply(
     list.map((hit, index) => ({ ...toOffer(hit), runId: String(index) })),
-    typed
+    typed,
+    "1"
   );
   if (named.kind === "ambiguous") return { kind: "ambiguous", labels: named.labels };
   if (named.kind === "one") {
@@ -274,7 +290,9 @@ export function matchExpiredClaimReply(args: {
 }): ExpiredClaimResolution {
   if (args.digit !== "1") return { outcome: "none" };
   const typed = args.timeframe.trim();
-  if (!typed || looksLikeTimeframe(typed)) return { outcome: "none" };
+  if (!typed || looksLikeTimeframe(typed) || isOfferAnswerText(typed)) {
+    return { outcome: "none" };
+  }
   const matchedIds = args.matchedRunIds;
   const runs = matchedIds ? args.runs.filter((row) => matchedIds.includes(row.id)) : args.runs;
   const hits: ExpiredClaimHit[] = [];

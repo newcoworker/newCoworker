@@ -25,7 +25,8 @@ import {
   askBackLabels,
   leadLabelFromVars,
   leadPhoneFromVars,
-  matchOfferByLeadName,
+  isOfferAnswerText,
+  matchNamedOfferReply,
   normalizeLeadName,
   type OfferCandidate
 } from "./offer_identity.ts";
@@ -339,7 +340,13 @@ function offerCandidateOf(m: LateClaimMatch): OfferCandidate & { leadPhone: stri
   return {
     runId: m.row.id,
     leadLabel: leadLabelFromVars(vars),
-    leadPhone: leadPhoneFromVars(vars)
+    leadPhone: leadPhoneFromVars(vars),
+    // Carry the spoke flag into name matching: a spoke check resolves
+    // only on a full first-name or full-name match here too, so a
+    // prefix or surname the live strict matcher rejected cannot claim
+    // or spoke-confirm the same lead through the late path (Bugbot,
+    // PR #2599 round 4). An ordinary claim keeps partial matching.
+    spokeCheck: routingOfContext(m.row.context)?.spoke_check === true
   };
 }
 
@@ -484,6 +491,15 @@ export function matchLateClaimReply(args: {
    * match no run row.
    */
   matchedRunIds?: readonly string[] | null;
+  /**
+   * The webhook already judged this named reply against the sender's
+   * live offers and it matched none (namedNoMatch). The late path may
+   * still resolve a DIFFERENT lapsed lead by name, but when it cannot,
+   * it must decline ("none") instead of consuming the reply with its
+   * own unmatched text or ranking the newest live offer: the webhook's
+   * ask-again text owns that case, in pass or spoke wording.
+   */
+  liveNamedNoMatch?: boolean;
 }): LateClaimResolution {
   const { from, digit, timeframe, nowMs, windowMs, otherPendingSurfaces } = args;
   const matchedIds = args.matchedRunIds;
@@ -491,7 +507,12 @@ export function matchLateClaimReply(args: {
     ? args.candidates.filter((row) => matchedIds.includes(row.id))
     : args.candidates;
   const surfaceClocks = args.otherSurfacePromptAtMs;
-  const typed = timeframe.trim();
+  // An answer word ("1, yes") names nobody and is not an ETA: it
+  // behaves exactly like a bare "1" here, including the bare-digit
+  // ambiguity ask when several lapsed leads or another surface are
+  // pending, instead of late-claiming the newest lapsed lead and
+  // stamping "yes" as the contact ETA (Bugbot, PR #2599 round 5).
+  const typed = isOfferAnswerText(timeframe) ? "" : timeframe.trim();
 
   if (typed) {
     const eligible = collapseByLead(
@@ -548,12 +569,16 @@ export function matchLateClaimReply(args: {
         match: { ...hit, namedLabel: offerCandidateOf(hit).leadLabel || typed }
       };
     }
-    const named = matchOfferByLeadName(
+    const named = matchNamedOfferReply(
       // The matcher treats the id as opaque, so the position in `eligible` is
       // the most useful thing to put there: it makes the lookup back a total
       // index rather than a search that would need an impossible miss handled.
+      // matchNamedOfferReply, not the partial matcher: spoke-check
+      // candidates in this scan (live or lapsed) keep the strict full
+      // first-name or full-name rule the live path applied.
       eligible.map((m, i) => ({ ...offerCandidateOf(m), runId: String(i) })),
-      typed
+      typed,
+      "1"
     );
     if (named.kind === "ambiguous") return { outcome: "ambiguous", labels: named.labels };
     if (named.kind === "one") {
@@ -564,12 +589,38 @@ export function matchLateClaimReply(args: {
         ...(eligible.length > 1 ? { ackLabel: named.label } : {})
       };
     }
+    // The live strict matcher already judged this name and the webhook
+    // owns the ask-again text. Decline rather than consume it here or
+    // fall into the precedence ranking below, which would claim the
+    // newest live offer the named form ruled out. One exception: when
+    // the named lead was already claimed by someone else, say who took
+    // it instead of "not found" (Bugbot, PR #2599 round 5), so return
+    // the unmatched outcome carrying claimedElsewhere.
+    if (args.liveNamedNoMatch) {
+      const claimedElsewhere = findClaimedElsewhere({
+        candidates,
+        from,
+        query: typed,
+        nowMs,
+        windowMs
+      });
+      if (!claimedElsewhere) return { outcome: "none" };
+      const labels =
+        digit === "2"
+          ? livePendingLabels(candidates, from)
+          : eligible
+              .filter((m) => m.kind !== "mine" && m.kind !== "owner_ack")
+              .map(
+                (m, i) => offerCandidateOf(m).leadLabel || `lead ${i + 1} (no name on file)`
+              );
+      return { outcome: "unmatched", query: typed, labels, claimedElsewhere };
+    }
     // Named nothing. Two very different replies land here: an ETA ("1, 20
     // min"), which must fall through and be stamped, and a lead name we
     // cannot offer them, which must NOT. Reading the second as an ETA is how
     // "1,Sandy" claimed an unrelated lead and told the owner the teammate had
     // spoken to someone they had never heard of (Amy Laidlaw, Aug 2026).
-    if (!looksLikeTimeframe(typed)) {
+    if (!looksLikeTimeframe(typed) && !isOfferAnswerText(typed)) {
       // A lead the sender already holds is not on offer, so it never joins
       // the "here is what you can take" list.
       const claimable = eligible.filter((m) => m.kind !== "mine" && m.kind !== "owner_ack");
@@ -599,7 +650,7 @@ export function matchLateClaimReply(args: {
     }
   }
 
-  const ranked = rankMatches({ candidates, from, digit, timeframe, nowMs, windowMs });
+  const ranked = rankMatches({ candidates, from, digit, timeframe: typed, nowMs, windowMs });
   // A bare "1" with only late leads does not say which one. Ask, unless
   // there is exactly one grace lead and no other claim surface is pending.
   const surfacesPending =
@@ -709,6 +760,8 @@ export async function matchInboundLateClaim(args: {
   windowMs: number;
   /** Reversed-reply constraint, see matchLateClaimReply. */
   matchedRunIds?: readonly string[] | null;
+  /** Live named no-match, see matchLateClaimReply. */
+  liveNamedNoMatch?: boolean;
 }): Promise<LateClaimResolution> {
   const nowIso = new Date(args.nowMs).toISOString();
   const decide = (otherPendingSurfaces: boolean): LateClaimResolution =>
@@ -720,6 +773,7 @@ export async function matchInboundLateClaim(args: {
       nowMs: args.nowMs,
       windowMs: args.windowMs,
       matchedRunIds: args.matchedRunIds,
+      liveNamedNoMatch: args.liveNamedNoMatch,
       otherPendingSurfaces
     });
 
@@ -754,6 +808,7 @@ export async function matchInboundLateClaim(args: {
     nowMs: args.nowMs,
     windowMs: args.windowMs,
     matchedRunIds: args.matchedRunIds,
+    liveNamedNoMatch: args.liveNamedNoMatch,
     otherSurfacePromptAtMs: surfacePrompts
   });
 }
@@ -941,6 +996,27 @@ function findMatchedClaimedElsewhere(args: {
   };
 }
 
+/**
+ * Labels of the sender's live pending offers, for the claimed-elsewhere
+ * answer on a named pass ("2, Jane"): the eligible set is empty for a
+ * "2" because only a "1" ever (late-)claims, but the teammate still
+ * has those leads waiting and the ask-again text lists them.
+ */
+function livePendingLabels(
+  candidates: readonly LateClaimCandidate[],
+  from: string
+): string[] {
+  const live = candidates.filter((row) => {
+    if (row.status !== "awaiting_agent" && row.status !== "queued") return false;
+    const routing = routingOfContext(row.context);
+    if (!routing || routing.claimed_by) return false;
+    return routing.offered === from || (routing.offered_all ?? []).includes(from);
+  });
+  return collapseByLead(
+    live.map((row) => ({ kind: "late" as const, row, stepIndex: -1 }))
+  ).map((m, i) => offerCandidateOf(m).leadLabel || `lead ${i + 1} (no name on file)`);
+}
+
 function findClaimedElsewhere(args: {
   candidates: readonly LateClaimCandidate[];
   from: string;
@@ -950,11 +1026,14 @@ function findClaimedElsewhere(args: {
 }): { label: string; claimedName: string } | null {
   const { candidates, from, query, nowMs, windowMs } = args;
   const taken = claimedTaken({ candidates, from, nowMs, windowMs });
-  const hit = matchOfferByLeadName(
+  const hit = matchNamedOfferReply(
     // The matcher treats the id as opaque, so the position is the most useful
-    // thing to put there, exactly as the eligible-set lookup does.
+    // thing to put there, exactly as the eligible-set lookup does. Strict
+    // for spoke checks, same as the eligible set: a prefix must not even
+    // report a spoke-check lead as taken by someone else.
     taken.map((m, i) => ({ ...offerCandidateOf(m), runId: String(i) })),
-    query
+    query,
+    "1"
   );
   if (hit.kind !== "one") return null;
   const routing = routingOfContext(taken[Number(hit.runId)].row.context);
